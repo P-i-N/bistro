@@ -1,0 +1,126 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+#include <utility>
+
+#include "./base.hpp"
+
+namespace bistro {
+
+/// Fixed-capacity sequence that keeps up to `N` items inline. Does not allocate.
+template <typename T, size_t N>
+struct repeated
+{
+	static_assert( N >= 1, "bistro::repeated capacity must be >= 1" );
+	static constexpr size_t max_size = N;
+
+	constexpr repeated() noexcept( std::is_nothrow_default_constructible_v<T> ) = default;
+
+	template <size_t M>
+		requires( M <= N )
+	constexpr repeated( const T ( &items )[M] ) : _count( static_cast<count_type>( M ) )
+	{
+		std::copy_n( items, M, _items.data() );
+	}
+
+	template <size_t M>
+		requires( M <= N )
+	constexpr repeated( const std::array<T, M>& items ) : _count( static_cast<count_type>( M ) )
+	{
+		std::copy_n( items.data(), M, _items.data() );
+	}
+
+	[[nodiscard]] constexpr size_t size() const noexcept { return _count; }
+	[[nodiscard]] constexpr size_t capacity() const noexcept { return N; }
+	[[nodiscard]] constexpr bool empty() const noexcept { return _count == 0; }
+
+	[[nodiscard]] constexpr T* data() noexcept { return _items.data(); }
+	[[nodiscard]] constexpr const T* data() const noexcept { return _items.data(); }
+
+	[[nodiscard]] constexpr T* begin() noexcept { return _items.data(); }
+	[[nodiscard]] constexpr T* end() noexcept { return _items.data() + _count; }
+	[[nodiscard]] constexpr const T* begin() const noexcept { return _items.data(); }
+	[[nodiscard]] constexpr const T* end() const noexcept { return _items.data() + _count; }
+
+	/// `index` must be less than `size()`.
+	[[nodiscard]] constexpr T& operator[]( size_t index ) noexcept { return _items[index]; }
+	[[nodiscard]] constexpr const T& operator[]( size_t index ) const noexcept { return _items[index]; }
+
+	[[nodiscard]] constexpr std::span<T> span() noexcept { return { _items.data(), _count }; }
+	[[nodiscard]] constexpr std::span<const T> span() const noexcept { return { _items.data(), _count }; }
+	[[nodiscard]] constexpr operator std::span<const T>() const noexcept { return span(); }
+
+	/// Appends `item`; returns `false` without modifying the sequence when full.
+	[[nodiscard]] constexpr bool push_back( const T& item )
+	{
+		if ( _count == N )
+			return false;
+
+		_items[_count++] = item;
+		return true;
+	}
+
+	/// Constructs an element in-place at the end; returns `nullptr` when full.
+	template <typename... Args>
+		requires std::is_constructible_v<T, Args...>
+	[[nodiscard]] constexpr T* emplace_back( Args&&... args )
+	{
+		if ( _count == N )
+			return nullptr;
+
+		T& slot = _items[_count++];
+		slot = T( std::forward<Args>( args )... );
+		return &slot;
+	}
+
+	/// Copies `items` into the buffer. Returns `false` without changing the buffer when `items.size() > N`.
+	[[nodiscard]] constexpr bool assign( std::span<const T> items )
+	{
+		if ( items.size() > N )
+			return false;
+
+		std::copy_n( items.data(), items.size(), _items.data() );
+		_count = static_cast<count_type>( items.size() );
+		return true;
+	}
+
+	constexpr void clear() noexcept { _count = 0; }
+
+	template <size_t M>
+	[[nodiscard]] constexpr bool operator==( const repeated<T, M>& other ) const
+	{
+		return _count == other.size() && std::equal( begin(), end(), other.begin() );
+	}
+
+protected:
+	using count_type = detail::count_type_t<N>;
+
+	std::array<T, N> _items{};
+	count_type _count = 0;
+};
+
+/// Fixed-capacity byte sequence that keeps up to `N` bytes inline. Does not allocate.
+template <size_t N>
+struct bytes : repeated<uint8_t, N>
+{
+	using base_type = repeated<uint8_t, N>;
+	using base_type::base_type;
+
+	template <size_t M>
+	[[nodiscard]] constexpr bool operator==( const bytes<M>& other ) const noexcept
+	{
+		return this->size() == other.size() && std::equal( this->begin(), this->end(), other.begin() );
+	}
+
+	[[nodiscard]] friend constexpr bool operator==( const bytes& a, std::span<const uint8_t> b ) noexcept
+	{
+		return a.size() == b.size() && std::equal( a.begin(), a.end(), b.begin() );
+	}
+};
+
+} // namespace bistro

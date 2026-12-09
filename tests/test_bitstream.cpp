@@ -1,0 +1,319 @@
+#include <array>
+#include <bit>
+#include <limits>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <bistro/bitstream.hpp>
+
+using namespace bistro;
+
+namespace {
+
+constexpr bool test_ceil_log2()
+{
+	return detail::ceil_log2( 1 ) == 0 && detail::ceil_log2( 2 ) == 1 && detail::ceil_log2( 3 ) == 2 &&
+	       detail::ceil_log2( 4 ) == 2 && detail::ceil_log2( 5 ) == 3 && detail::ceil_log2( 15 ) == 4 &&
+	       detail::ceil_log2( 16 ) == 4 && detail::ceil_log2( 17 ) == 5 && detail::ceil_log2( 256 ) == 8;
+}
+
+constexpr bool test_zigzag()
+{
+	constexpr int16_t i16_min = std::numeric_limits<int16_t>::min();
+	constexpr int16_t i16_max = std::numeric_limits<int16_t>::max();
+	constexpr int32_t i32_min = std::numeric_limits<int32_t>::min();
+	constexpr int32_t i32_max = std::numeric_limits<int32_t>::max();
+	constexpr int64_t i64_min = std::numeric_limits<int64_t>::min();
+	constexpr int64_t i64_max = std::numeric_limits<int64_t>::max();
+
+	if ( detail::zigzag_encode( int16_t{ 0 } ) != 0 || detail::zigzag_encode( int16_t{ -1 } ) != 1 ||
+	     detail::zigzag_encode( int16_t{ 1 } ) != 2 || detail::zigzag_encode( int16_t{ -128 } ) != 255 ||
+	     detail::zigzag_encode( int16_t{ 127 } ) != 254 )
+		return false;
+
+	for ( int16_t v : { int16_t{ 0 }, int16_t{ -1 }, int16_t{ 1 }, int16_t{ -128 }, int16_t{ 127 }, i16_min, i16_max } )
+		if ( detail::zigzag_decode( detail::zigzag_encode( v ) ) != v )
+			return false;
+	for ( int32_t v : { int32_t{ 0 }, int32_t{ -1 }, int32_t{ 1 }, i32_min, i32_max } )
+		if ( detail::zigzag_decode( detail::zigzag_encode( v ) ) != v )
+			return false;
+	for ( int64_t v : { int64_t{ 0 }, int64_t{ -1 }, int64_t{ 1 }, i64_min, i64_max } )
+		if ( detail::zigzag_decode( detail::zigzag_encode( v ) ) != v )
+			return false;
+	return true;
+}
+
+constexpr bool test_lsb_bit_packing()
+{
+	std::array<uint8_t, 4> buf{};
+	bit_writer w( buf );
+	if ( !w.write_bits( 0b101, 3 ) )
+		return false;
+	if ( !w.write_bits( 0b11001, 5 ) )
+		return false;
+	if ( !w.write_bits( 0b1011, 4 ) )
+		return false;
+	const auto written = w.finish();
+	if ( !written || *written != 2 )
+		return false;
+	if ( buf[0] != 0xCDu || buf[1] != 0x0Bu )
+		return false;
+
+	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	const auto a = r.read_bits( 3 );
+	const auto b = r.read_bits( 5 );
+	const auto c = r.read_bits( 4 );
+	const auto read = r.finish();
+	return a && *a == 0b101 && b && *b == 0b11001 && c && *c == 0b1011 && read && *read == 2;
+}
+
+constexpr bool test_64bit_unaligned()
+{
+	constexpr uint64_t pattern = 0xFEDCBA9876543210ULL;
+	std::array<uint8_t, 16> buf{};
+	bit_writer w( buf );
+	if ( !w.write_bits( 0b101, 3 ) )
+		return false;
+	if ( !w.write_bits( pattern, 64 ) )
+		return false;
+	if ( !w.write_bits( 0x1FFFFFFFFFFFFFFULL, 57 ) )
+		return false;
+	const auto written = w.finish();
+	if ( !written || *written != 16 )
+		return false;
+
+	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	const auto p0 = r.read_bits( 3 );
+	const auto p1 = r.read_bits( 64 );
+	const auto p2 = r.read_bits( 57 );
+	const auto read = r.finish();
+	return p0 && *p0 == 0b101 && p1 && *p1 == pattern && p2 && *p2 == 0x1FFFFFFFFFFFFFFULL && read && *read == 16;
+}
+
+constexpr bool test_ubits_sbits()
+{
+	std::array<uint8_t, 32> buf{};
+	bit_writer w( buf );
+	if ( !w.write_ubits( 0, 1 ) || !w.write_ubits( 1, 1 ) || !w.write_ubits( 63, 6 ) )
+		return false;
+	if ( w.write_ubits( 64, 6 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( !w.write_sbits( -2, 2 ) || !w.write_sbits( 1, 2 ) )
+		return false;
+	if ( w.write_sbits( 2, 2 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_sbits( -3, 2 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( !w.write_sbits( -512, 10 ) || !w.write_sbits( 511, 10 ) )
+		return false;
+	if ( !w.write_sbits( std::numeric_limits<int64_t>::min(), 64 ) )
+		return false;
+	if ( !w.write_ubits( std::numeric_limits<uint64_t>::max(), 64 ) )
+		return false;
+	const auto written = w.finish();
+	if ( !written )
+		return false;
+
+	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	const auto u0 = r.read_ubits( 1 );
+	const auto u1 = r.read_ubits( 1 );
+	const auto u6 = r.read_ubits( 6 );
+	const auto s2a = r.read_sbits( 2 );
+	const auto s2b = r.read_sbits( 2 );
+	const auto s10a = r.read_sbits( 10 );
+	const auto s10b = r.read_sbits( 10 );
+	const auto s64 = r.read_sbits( 64 );
+	const auto u64 = r.read_ubits( 64 );
+	const auto read = r.finish();
+	return u0 && *u0 == 0 && u1 && *u1 == 1 && u6 && *u6 == 63 && s2a && *s2a == -2 && s2b && *s2b == 1 && s10a &&
+	       *s10a == -512 && s10b && *s10b == 511 && s64 && *s64 == std::numeric_limits<int64_t>::min() && u64 &&
+	       *u64 == std::numeric_limits<uint64_t>::max() && read && *read == *written;
+}
+
+constexpr bool test_prefix_varint()
+{
+	// Bit counts match SPEC.md §3.1
+	if ( detail::varuint_bits( 0, 2 ) != 9 || detail::varuint_bits( 255, 2 ) != 9 ||
+	     detail::varuint_bits( 256, 2 ) != 17 || detail::varuint_bits( 65535, 2 ) != 17 )
+		return false;
+	if ( detail::varuint_bits( 0, 4 ) != 9 || detail::varuint_bits( 0xFFu, 4 ) != 9 ||
+	     detail::varuint_bits( 0x100u, 4 ) != 18 || detail::varuint_bits( 0xFFFFu, 4 ) != 18 ||
+	     detail::varuint_bits( 0x10000u, 4 ) != 27 || detail::varuint_bits( 0xFFFFFFu, 4 ) != 27 ||
+	     detail::varuint_bits( 0x1000000u, 4 ) != 35 || detail::varuint_bits( 0xFFFFFFFFu, 4 ) != 35 )
+		return false;
+	if ( detail::varuint_bits( 0, 8 ) != 9 || detail::varuint_bits( 0x00FFFFFFFFFFFFFFULL, 8 ) != 63 ||
+	     detail::varuint_bits( 0x0100000000000000ULL, 8 ) != 71 ||
+	     detail::varuint_bits( std::numeric_limits<uint64_t>::max(), 8 ) != 71 )
+		return false;
+
+	// Round-trip boundary values
+	constexpr uint64_t vals[]{
+		0, 1, 255, 256, 65535, 65536, 0xFFFFFFu, 0x1000000u, 0xFFFFFFFFu, 0x100000000ULL, 0xFFFFFFFFFFFFFFFFULL
+	};
+	for ( uint64_t v : vals )
+	{
+		std::array<uint8_t, 16> buf{};
+		bit_writer w( buf );
+		if ( !w.write_varuint( v, 8 ) )
+			return false;
+		const auto written = w.finish();
+		if ( !written )
+			return false;
+		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+		const auto dec = r.read_varuint( 8 );
+		const auto read = r.finish();
+		if ( !dec || *dec != v || !read || *read != *written )
+			return false;
+	}
+
+	// Non-canonical varint must fail with INVALID_VARINT: prefix `1` (2 bytes for uint16) + value `0`
+	{
+		std::array<uint8_t, 3> buf{};
+		bit_writer w( buf );
+		if ( !w.write_bits( 1, 1 ) || !w.write_bits( 0, 16 ) )
+			return false;
+		const auto written = w.finish();
+		if ( !written )
+			return false;
+		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+		const auto dec = r.read_varuint( 2 );
+		if ( dec.has_value() || dec.error() != error::INVALID_VARINT )
+			return false;
+	}
+
+	return true;
+}
+
+constexpr bool test_padding_and_eof()
+{
+	// Non-zero end padding must fail with INVALID_PADDING
+	const std::array<uint8_t, 1> bad_pad{ 0x85u }; // 3 bits read = 5, top bit set
+	{
+		bit_reader r( bad_pad );
+		const auto v = r.read_bits( 3 );
+		const auto fin = r.finish();
+		if ( !v || *v != 5 || fin.has_value() || fin.error() != error::INVALID_PADDING )
+			return false;
+	}
+
+	// Extra trailing bytes are allowed and untouched
+	const std::array<uint8_t, 3> with_trail{ 0x05u, 0xFFu, 0xAAu };
+	{
+		bit_reader r( with_trail );
+		const auto v = r.read_bits( 3 );
+		const auto fin = r.finish();
+		if ( !v || *v != 5 || !fin || *fin != 1 )
+			return false;
+	}
+
+	// EOF when reading past end
+	{
+		bit_reader r{ bad_pad };
+		const auto v = r.read_bits( 9 );
+		if ( v.has_value() || v.error() != error::UNEXPECTED_EOF )
+			return false;
+	}
+
+	// BufferTooSmall when writing past end
+	{
+		std::array<uint8_t, 1> small{};
+		bit_writer w( small );
+		if ( w.write_bits( 0x1FFu, 9 ) )
+			return false;
+		const auto fin = w.finish();
+		if ( fin.has_value() || fin.error() != error::BUFFER_TOO_SMALL )
+			return false;
+	}
+
+	return true;
+}
+
+constexpr bool test_float16()
+{
+	if ( float16{}.to_bits() != 0 || !float16{}.is_zero() )
+		return false;
+	if ( float16::from_float( -0.0f ).to_bits() != 0x8000u || !float16::from_float( -0.0f ).is_zero() )
+		return false;
+	if ( float16::from_float( 1.0f ).to_bits() != 0x3C00u || float16::from_bits( 0x3C00u ).to_float() != 1.0f )
+		return false;
+	if ( float16::from_float( -2.0f ).to_bits() != 0xC000u || float16::from_bits( 0xC000u ).to_float() != -2.0f )
+		return false;
+	if ( float16::from_float( 65504.0f ).to_bits() != 0x7BFFu || float16::from_bits( 0x7BFFu ).to_float() != 65504.0f )
+		return false;
+	if ( float16::from_float( 65520.0f ).to_bits() != 0x7C00u )
+		return false;
+	// Smallest positive subnormal: 2^-24
+	constexpr float sub_min = 1.0f / 16777216.0f;
+	if ( float16::from_float( sub_min ).to_bits() != 0x0001u || float16::from_bits( 0x0001u ).to_float() != sub_min )
+		return false;
+	// Numeric equality treats +0.0 == -0.0
+	if ( !( float16::from_bits( 0x0000u ) == float16::from_bits( 0x8000u ) ) )
+		return false;
+	return true;
+}
+
+constexpr bool test_unorm_snorm()
+{
+	std::array<uint8_t, 16> buf{};
+	bit_writer w( buf );
+	if ( !w.write_unorm( 0.0f, 4 ) || !w.write_unorm( 1.0f, 4 ) || !w.write_unorm( 0.5f, 4 ) )
+		return false;
+	if ( !w.write_snorm( -1.0f, 5 ) || !w.write_snorm( 0.0f, 5 ) || !w.write_snorm( 1.0f, 5 ) )
+		return false;
+	if ( w.write_unorm( -0.1f, 4 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_unorm( 1.1f, 4 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_unorm( std::numeric_limits<float>::quiet_NaN(), 4 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_snorm( -1.1f, 5 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_snorm( 1.1f, 5 ).error() != error::OUT_OF_RANGE )
+		return false;
+	if ( w.write_snorm( std::numeric_limits<float>::quiet_NaN(), 5 ).error() != error::OUT_OF_RANGE )
+		return false;
+
+	const auto written = w.finish();
+	if ( !written )
+		return false;
+
+	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	const auto u0 = r.read_unorm( 4 );
+	const auto u1 = r.read_unorm( 4 );
+	const auto u5 = r.read_unorm( 4 ); // 0.5 * 15 = 7.5 -> round half away from zero -> 8 -> 8/15
+	const auto sn = r.read_snorm( 5 );
+	const auto s0 = r.read_snorm( 5 );
+	const auto sp = r.read_snorm( 5 );
+	const auto fin = r.finish();
+	if ( !u0 || *u0 != 0.0f || !u1 || *u1 != 1.0f || !u5 || *u5 != ( 8.0f / 15.0f ) )
+		return false;
+	if ( !sn || *sn != -1.0f || !s0 || *s0 != 0.0f || !sp || *sp != 1.0f || !fin )
+		return false;
+
+	// Forbidden -2^(W-1) bit pattern in snorm5 (0b10000 = -16) must return OUT_OF_RANGE
+	const std::array<uint8_t, 1> bad_snorm{ 0x10u };
+	bit_reader r2( bad_snorm );
+	const auto bad = r2.read_snorm( 5 );
+	return !bad.has_value() && bad.error() == error::OUT_OF_RANGE;
+}
+
+static_assert( test_ceil_log2() );
+static_assert( test_zigzag() );
+static_assert( test_lsb_bit_packing() );
+static_assert( test_64bit_unaligned() );
+static_assert( test_ubits_sbits() );
+static_assert( test_prefix_varint() );
+static_assert( test_padding_and_eof() );
+static_assert( test_float16() );
+static_assert( test_unorm_snorm() );
+
+} // namespace
+
+int main()
+{
+	return ( test_ceil_log2() && test_zigzag() && test_lsb_bit_packing() && test_64bit_unaligned() &&
+	         test_ubits_sbits() && test_prefix_varint() && test_padding_and_eof() && test_float16() &&
+	         test_unorm_snorm() )
+	         ? 0
+	         : 1;
+}

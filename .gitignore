@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.build/
+.build-*/
+src/Bistro.NET/bin/
+src/Bistro.NET/obj/
+tests/Bistro.NET.Tests/bin/
+tests/Bistro.NET.Tests/obj/
+tests/Bistro.NET.Tests/generated/

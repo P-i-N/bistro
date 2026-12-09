@@ -1,0 +1,958 @@
+#!/usr/bin/env python3
+"""bistroc - Minimal zero-dependency compiler for BISTRO v1 (.bistro) schemas."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib
+import re
+import sys
+from pathlib import Path
+from typing import Literal, Union
+
+# ---------------------------------------------------------------------------
+# AST & Compiled IR
+# ---------------------------------------------------------------------------
+
+PRIMITIVE_FIXED_RE = re.compile(r"^(ubits|sbits|unorm|snorm)(\d+)$")
+VARINT_BYTES: dict[str, int] = {
+    "uint16": 2, "int16": 2,
+    "uint32": 4, "int32": 4,
+    "uint64": 8, "int64": 8,
+}
+FLOAT_BITS: dict[str, int] = {"float16": 16, "float": 32, "double": 64}
+RESERVED_BASES = {
+    "bool", "uint8", "int8", "bytes",
+    *VARINT_BYTES, *FLOAT_BITS,
+}
+KEYWORDS = {"syntax", "package", "import", "enum", "struct", "message", "union", "optional"}
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceLoc:
+    file: Path
+    line: int
+    col: int
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.line}:{self.col}"
+
+
+class BistroError(Exception):
+    def __init__(self, message: str, loc: SourceLoc | None = None) -> None:
+        self.loc = loc
+        super().__init__(f"{loc}: {message}" if loc else message)
+
+
+@dataclasses.dataclass
+class TypeRef:
+    base: str
+    array_kind: Literal["none", "fixed", "bounded"] = "none"
+    array_size: int | None = None
+    optional: bool = False
+    loc: SourceLoc | None = None
+    resolved: Decl | None = None  # populated during semantic pass for named types
+
+    @property
+    def is_primitive(self) -> bool:
+        return self.resolved is None
+
+
+@dataclasses.dataclass
+class EnumItem:
+    name: str
+    value: int
+    loc: SourceLoc
+
+
+@dataclasses.dataclass
+class EnumDecl:
+    name: str
+    fqn: str
+    package: str
+    width: int
+    items: list[EnumItem]
+    loc: SourceLoc
+    schema_hash: int = 0
+
+    @property
+    def max_bits(self) -> int:
+        return self.width
+
+    @property
+    def has_zero(self) -> bool:
+        return any(it.value == 0 for it in self.items)
+
+
+@dataclasses.dataclass
+class Field:
+    name: str
+    type: TypeRef
+    loc: SourceLoc
+    maskable: bool = False
+    mask_index: int | None = None
+
+
+@dataclasses.dataclass
+class StructDecl:
+    name: str
+    fqn: str
+    package: str
+    fields: list[Field]
+    loc: SourceLoc
+    max_bits: int = 0
+    can_be_zero: bool = True
+    schema_hash: int = 0
+
+
+@dataclasses.dataclass
+class MessageDecl:
+    name: str
+    fqn: str
+    package: str
+    fields: list[Field]
+    loc: SourceLoc
+    max_bits: int = 0
+    mask_bits: int = 0
+    can_be_zero: bool = True
+    schema_hash: int = 0
+
+
+@dataclasses.dataclass
+class UnionVariant:
+    name: str
+    type: TypeRef | None  # None for unit variant
+    loc: SourceLoc
+
+
+@dataclasses.dataclass
+class UnionDecl:
+    name: str
+    fqn: str
+    package: str
+    variants: list[UnionVariant]
+    loc: SourceLoc
+    tag_bits: int = 0
+    max_bits: int = 0
+    schema_hash: int = 0
+
+
+Decl = Union[EnumDecl, StructDecl, MessageDecl, UnionDecl]
+
+
+@dataclasses.dataclass
+class SchemaFile:
+    path: Path
+    package: str
+    imports: list[tuple[str, SourceLoc]]
+    decls: list[Decl]
+    resolved_imports: list[Path] = dataclasses.field(default_factory=list)
+    package_loc: SourceLoc | None = None
+
+
+@dataclasses.dataclass
+class CompiledUnit:
+    root: SchemaFile
+    files: dict[Path, SchemaFile]
+    types: dict[str, Decl]
+    topo_order: list[Decl]
+    schema_hash: int
+    canonical_desc: str
+    warnings: list[str] = dataclasses.field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Bit-Width & Helper Utilities (also shared by generators)
+# ---------------------------------------------------------------------------
+
+def ceil_log2(n: int) -> int:
+    return (n - 1).bit_length() if n > 1 else 0
+
+
+def parse_fixed_prim(base: str) -> tuple[str, int] | None:
+    m = PRIMITIVE_FIXED_RE.match(base)
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def is_builtin_base(base: str) -> bool:
+    return base in RESERVED_BASES or parse_fixed_prim(base) is not None
+
+
+def base_max_bits(t: TypeRef) -> int:
+    if t.resolved is not None:
+        return t.resolved.max_bits
+    b = t.base
+    if b == "bool":
+        return 1
+    if b == "bytes":
+        return 8
+    if b in FLOAT_BITS:
+        return FLOAT_BITS[b]
+    if b in VARINT_BYTES:
+        nb = VARINT_BYTES[b]
+        return (nb - 1) + nb * 8  # prefix (B-1) + payload (8*B)
+    fp = parse_fixed_prim(b)
+    if fp:
+        return fp[1]
+    raise AssertionError(f"Unknown base type: {b}")
+
+
+def type_max_bits(t: TypeRef) -> int:
+    elem = base_max_bits(t)
+    if t.array_kind == "fixed":
+        assert t.array_size is not None
+        bits = t.array_size * elem
+    elif t.array_kind == "bounded":
+        assert t.array_size is not None
+        bits = t.array_size.bit_length() + t.array_size * elem
+    else:
+        bits = elem
+    return bits + (1 if t.optional else 0)
+
+
+def max_bytes(bits: int) -> int:
+    return (bits + 7) // 8
+
+
+def fnv1a_32(data: bytes) -> int:
+    h = 0x811C9DC5
+    for b in data:
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+# ---------------------------------------------------------------------------
+# Lexer
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Token:
+    kind: str
+    value: str
+    loc: SourceLoc
+
+
+def tokenize(text: str, path: Path) -> list[Token]:
+    tokens: list[Token] = []
+    i, n = 0, len(text)
+    line, col = 1, 1
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r":
+            i += 1
+            col += 1
+        elif ch == "\n":
+            i += 1
+            line += 1
+            col = 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            col += 2
+            while i < n and text[i] != "\n":
+                i += 1
+                col += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start_loc = SourceLoc(path, line, col)
+            i += 2
+            col += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                i += 1
+            if i + 1 >= n:
+                raise BistroError("Unterminated block comment", start_loc)
+            i += 2
+            col += 2
+        elif ch == "." and i + 1 < n and text[i + 1] == ".":
+            tokens.append(Token("DOTDOT", "..", SourceLoc(path, line, col)))
+            i += 2
+            col += 2
+        elif ch in ";.:={}[]":
+            tokens.append(Token(ch, ch, SourceLoc(path, line, col)))
+            i += 1
+            col += 1
+        elif ch == '"':
+            start_loc = SourceLoc(path, line, col)
+            i += 1
+            col += 1
+            buf: list[str] = []
+            while i < n and text[i] != '"':
+                if text[i] == "\n":
+                    raise BistroError("Unterminated string literal", start_loc)
+                if text[i] == "\\" and i + 1 < n:
+                    i += 1
+                    col += 1
+                buf.append(text[i])
+                i += 1
+                col += 1
+            if i >= n:
+                raise BistroError("Unterminated string literal", start_loc)
+            i += 1
+            col += 1
+            tokens.append(Token("STRING", "".join(buf), start_loc))
+        elif ch.isdigit():
+            start_loc = SourceLoc(path, line, col)
+            j = i
+            if ch == "0" and i + 1 < n and text[i + 1] in "xX":
+                j += 2
+                while j < n and text[j] in "0123456789abcdefABCDEF_":
+                    j += 1
+            else:
+                while j < n and (text[j].isdigit() or text[j] == "_"):
+                    j += 1
+            val = text[i:j]
+            tokens.append(Token("INT", val, start_loc))
+            col += j - i
+            i = j
+        elif ch.isalpha() or ch == "_":
+            start_loc = SourceLoc(path, line, col)
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(Token("IDENT", text[i:j], start_loc))
+            col += j - i
+            i = j
+        else:
+            raise BistroError(f"Unexpected character {ch!r}", SourceLoc(path, line, col))
+
+    tokens.append(Token("EOF", "", SourceLoc(path, line, col)))
+    return tokens
+
+
+# ---------------------------------------------------------------------------
+# Recursive-Descent Parser
+# ---------------------------------------------------------------------------
+
+class Parser:
+    def __init__(self, tokens: list[Token], path: Path) -> None:
+        self.tokens = tokens
+        self.path = path
+        self.pos = 0
+
+    def peek(self, offset: int = 0) -> Token:
+        idx = min(self.pos + offset, len(self.tokens) - 1)
+        return self.tokens[idx]
+
+    def advance(self) -> Token:
+        tok = self.tokens[self.pos]
+        if self.pos < len(self.tokens) - 1:
+            self.pos += 1
+        return tok
+
+    def expect(self, kind: str, value: str | None = None) -> Token:
+        tok = self.peek()
+        if tok.kind != kind or (value is not None and tok.value != value):
+            want = repr(value) if value is not None else kind
+            raise BistroError(f"Expected {want}, got {tok.kind} ({tok.value!r})", tok.loc)
+        return self.advance()
+
+    def parse_uint(self) -> tuple[int, SourceLoc]:
+        tok = self.expect("INT")
+        try:
+            val = int(tok.value.replace("_", ""), 0)
+        except ValueError as e:
+            raise BistroError(f"Invalid integer literal {tok.value!r}", tok.loc) from e
+        return val, tok.loc
+
+    def parse_qual_ident(self) -> tuple[str, SourceLoc]:
+        first = self.expect("IDENT")
+        parts = [first.value]
+        while self.peek().kind == ".":
+            self.advance()
+            parts.append(self.expect("IDENT").value)
+        return ".".join(parts), first.loc
+
+    def parse_file(self) -> SchemaFile:
+        # syntax = "bistro1";
+        self.expect("IDENT", "syntax")
+        self.expect("=")
+        syn = self.expect("STRING")
+        if syn.value != "bistro1":
+            raise BistroError(f"Unsupported syntax {syn.value!r} (expected 'bistro1')", syn.loc)
+        self.expect(";")
+
+        # package a.b.c;
+        self.expect("IDENT", "package")
+        pkg, pkg_loc = self.parse_qual_ident()
+        self.expect(";")
+
+        # imports
+        imports: list[tuple[str, SourceLoc]] = []
+        while self.peek().kind == "IDENT" and self.peek().value == "import":
+            self.advance()
+            s = self.expect("STRING")
+            self.expect(";")
+            imports.append((s.value, s.loc))
+
+        # declarations
+        decls: list[Decl] = []
+        while self.peek().kind != "EOF":
+            tok = self.peek()
+            if tok.kind == "IDENT" and tok.value == "enum":
+                decls.append(self.parse_enum(pkg))
+            elif tok.kind == "IDENT" and tok.value == "struct":
+                decls.append(self.parse_struct(pkg))
+            elif tok.kind == "IDENT" and tok.value == "message":
+                decls.append(self.parse_message(pkg))
+            elif tok.kind == "IDENT" and tok.value == "union":
+                decls.append(self.parse_union(pkg))
+            else:
+                raise BistroError(f"Expected declaration, got {tok.value!r}", tok.loc)
+
+        return SchemaFile(path=self.path, package=pkg, imports=imports, decls=decls, package_loc=pkg_loc)
+
+    def _expect_decl_name(self, kind: str) -> str:
+        tok = self.expect("IDENT")
+        if tok.value in KEYWORDS or is_builtin_base(tok.value):
+            raise BistroError(f"Invalid {kind} name {tok.value!r} (reserved keyword or built-in type)", tok.loc)
+        return tok.value
+
+    def parse_enum(self, pkg: str) -> EnumDecl:
+        kw = self.expect("IDENT", "enum")
+        name = self._expect_decl_name("enum")
+        self.expect(":")
+        w_tok = self.expect("IDENT")
+        fp = parse_fixed_prim(w_tok.value)
+        if not fp or fp[0] != "ubits" or not (1 <= fp[1] <= 64):
+            raise BistroError(f"Enum width must be ubits1..ubits64, got {w_tok.value!r}", w_tok.loc)
+        width = fp[1]
+        self.expect("{")
+        items: list[EnumItem] = []
+        while self.peek().kind != "}":
+            it_tok = self.expect("IDENT")
+            if it_tok.value in KEYWORDS:
+                raise BistroError(f"Enumerator name {it_tok.value!r} is a reserved keyword", it_tok.loc)
+            self.expect("=")
+            val, _ = self.parse_uint()
+            self.expect(";")
+            items.append(EnumItem(name=it_tok.value, value=val, loc=it_tok.loc))
+        self.expect("}")
+        return EnumDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, width=width, items=items, loc=kw.loc)
+
+    def parse_type(self, allow_optional: bool = True) -> TypeRef:
+        opt = False
+        loc = self.peek().loc
+        if allow_optional and self.peek().kind == "IDENT" and self.peek().value == "optional":
+            self.advance()
+            opt = True
+            if self.peek().kind == "IDENT" and self.peek().value == "optional":
+                raise BistroError("Nested 'optional' is not allowed", self.peek().loc)
+
+        base, base_loc = self.parse_qual_ident()
+        if not opt:
+            loc = base_loc
+
+        array_kind: Literal["none", "fixed", "bounded"] = "none"
+        array_size: int | None = None
+        if self.peek().kind == "[":
+            self.advance()
+            if self.peek().kind == "DOTDOT":
+                self.advance()
+                array_kind = "bounded"
+                array_size, _ = self.parse_uint()
+            else:
+                array_kind = "fixed"
+                array_size, _ = self.parse_uint()
+            self.expect("]")
+
+        return TypeRef(base=base, array_kind=array_kind, array_size=array_size, optional=opt, loc=loc)
+
+    def parse_field(self) -> Field:
+        t = self.parse_type(allow_optional=True)
+        name_tok = self.expect("IDENT")
+        if name_tok.value in KEYWORDS:
+            raise BistroError(f"Field name {name_tok.value!r} is a reserved keyword", name_tok.loc)
+        self.expect(";")
+        return Field(name=name_tok.value, type=t, loc=name_tok.loc)
+
+    def parse_struct(self, pkg: str) -> StructDecl:
+        kw = self.expect("IDENT", "struct")
+        name = self._expect_decl_name("struct")
+        self.expect("{")
+        fields: list[Field] = []
+        while self.peek().kind != "}":
+            fields.append(self.parse_field())
+        self.expect("}")
+        return StructDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
+
+    def parse_message(self, pkg: str) -> MessageDecl:
+        kw = self.expect("IDENT", "message")
+        name = self._expect_decl_name("message")
+        self.expect("{")
+        fields: list[Field] = []
+        while self.peek().kind != "}":
+            fields.append(self.parse_field())
+        self.expect("}")
+        return MessageDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
+
+    def parse_union(self, pkg: str) -> UnionDecl:
+        kw = self.expect("IDENT", "union")
+        name = self._expect_decl_name("union")
+        self.expect("{")
+        variants: list[UnionVariant] = []
+        while self.peek().kind != "}":
+            if self.peek().kind == "IDENT" and self.peek(1).kind == ";":
+                v_tok = self.advance()
+                if v_tok.value in KEYWORDS or is_builtin_base(v_tok.value):
+                    raise BistroError(f"Invalid unit variant name {v_tok.value!r}", v_tok.loc)
+                self.expect(";")
+                variants.append(UnionVariant(name=v_tok.value, type=None, loc=v_tok.loc))
+            else:
+                t = self.parse_type(allow_optional=True)
+                v_tok = self.expect("IDENT")
+                if v_tok.value in KEYWORDS:
+                    raise BistroError(f"Variant name {v_tok.value!r} is a reserved keyword", v_tok.loc)
+                self.expect(";")
+                variants.append(UnionVariant(name=v_tok.value, type=t, loc=v_tok.loc))
+        self.expect("}")
+        return UnionDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, variants=variants, loc=kw.loc)
+
+
+# ---------------------------------------------------------------------------
+# Import Loading, Semantic Validation, Topological Sort, & SchemaHash
+# ---------------------------------------------------------------------------
+
+def _find_import(rel: str, from_file: Path, include_dirs: list[Path], loc: SourceLoc) -> Path:
+    candidates = [from_file.parent / rel, *(d / rel for d in include_dirs)]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    raise BistroError(f"Cannot resolve import {rel!r}", loc)
+
+
+MAX_ARRAY_BOUND = 65535
+
+
+def _validate_and_normalize_type(
+    t: TypeRef,
+    file: SchemaFile,
+    all_types: dict[str, Decl],
+    decl_file: dict[str, SchemaFile],
+    visible_files: set[Path],
+) -> None:
+    # Normalize uint8/int8 aliases to ubits8/sbits8
+    if t.base == "uint8":
+        t.base = "ubits8"
+    elif t.base == "int8":
+        t.base = "sbits8"
+
+    # Validate array bounds
+    if t.array_kind != "none":
+        if t.array_size is None or not (1 <= t.array_size <= MAX_ARRAY_BOUND):
+            raise BistroError(f"Array bound must be in 1..{MAX_ARRAY_BOUND}", t.loc)
+
+    # Validate built-in vs user-defined base type
+    fp = parse_fixed_prim(t.base)
+    if fp:
+        kind, w = fp
+        lo, hi = {
+            "ubits": (1, 64),
+            "sbits": (2, 64),
+            "unorm": (2, 24),
+            "snorm": (2, 24),
+        }[kind]
+        if not (lo <= w <= hi):
+            raise BistroError(f"Invalid bit width in {t.base!r} (allowed {kind}{lo}..{kind}{hi})", t.loc)
+        return
+
+    if t.base == "bytes":
+        if t.array_kind != "bounded":
+            raise BistroError("'bytes' must have a bounded length (bytes[..Max])", t.loc)
+        return
+
+    if t.base in ("bool", *VARINT_BYTES, *FLOAT_BITS):
+        return
+
+    # Named type resolution (restricted to current file + direct imports)
+    if "." in t.base:
+        decl = all_types.get(t.base)
+        if decl is None:
+            raise BistroError(f"Unknown type {t.base!r}", t.loc)
+        owner = decl_file[decl.fqn]
+        if owner.path not in visible_files:
+            raise BistroError(
+                f"Type {decl.fqn!r} is not visible in {file.path.name} (missing import {owner.path.name!r})",
+                t.loc,
+            )
+        t.resolved = decl
+        t.base = decl.fqn
+        return
+
+    # Unqualified: prefer visible type in current package, else unique match in direct imports
+    same_pkg = all_types.get(f"{file.package}.{t.base}")
+    if same_pkg is not None and decl_file[same_pkg.fqn].path in visible_files:
+        t.resolved = same_pkg
+        t.base = same_pkg.fqn
+        return
+
+    matches = [d for d in all_types.values() if d.name == t.base and decl_file[d.fqn].path in visible_files]
+    if len(matches) == 1:
+        t.resolved = matches[0]
+        t.base = matches[0].fqn
+        return
+    if len(matches) > 1:
+        fqns = ", ".join(m.fqn for m in matches)
+        raise BistroError(f"Ambiguous type {t.base!r} (matches: {fqns}); qualify with package", t.loc)
+    if same_pkg is not None:
+        owner = decl_file[same_pkg.fqn]
+        raise BistroError(
+            f"Type {same_pkg.fqn!r} is not visible in {file.path.name} (missing import {owner.path.name!r})",
+            t.loc,
+        )
+    raise BistroError(f"Unknown type {t.base!r}", t.loc)
+
+
+def _type_can_be_zero(t: TypeRef) -> bool:
+    if t.optional or t.array_kind == "bounded":
+        return True
+    if t.resolved is None:
+        return True
+    if isinstance(t.resolved, UnionDecl):
+        return False
+    if isinstance(t.resolved, (StructDecl, MessageDecl)):
+        return t.resolved.can_be_zero
+    return t.resolved.has_zero  # EnumDecl
+
+
+def _field_is_maskable(f: Field) -> bool:
+    t = f.type
+    if t.optional or t.array_kind == "bounded":
+        return True
+    if not _type_can_be_zero(t):
+        return False
+    if t.array_kind == "none":
+        if t.base in ("bool", "ubits1"):
+            return False
+        if isinstance(t.resolved, EnumDecl) and t.resolved.width == 1:
+            return False
+    return True
+
+
+def _canonical_type_sig(t: TypeRef) -> str:
+    b = t.base
+    if t.resolved is not None:
+        prefix = {EnumDecl: "E", StructDecl: "S", MessageDecl: "M", UnionDecl: "U"}[type(t.resolved)]
+        sig = f"{prefix}({t.resolved.fqn})"
+    elif b == "bool":
+        sig = "b"
+    elif b == "bytes":
+        sig = "bytes"
+    elif b in VARINT_BYTES:
+        sig = f"v{'u' if b.startswith('u') else 's'}{VARINT_BYTES[b] * 8}"
+    elif b in FLOAT_BITS:
+        sig = f"f{FLOAT_BITS[b]}"
+    else:
+        fp = parse_fixed_prim(b)
+        assert fp is not None
+        tag = {"ubits": "u", "sbits": "s", "unorm": "un", "snorm": "sn"}[fp[0]]
+        sig = f"{tag}{fp[1]}"
+
+    if t.array_kind == "fixed":
+        sig = f"{sig}[{t.array_size}]"
+    elif t.array_kind == "bounded":
+        sig = f"{sig}[..{t.array_size}]"
+    if t.optional:
+        sig = f"?{sig}"
+    return sig
+
+
+def _compute_canonical_desc(all_types: dict[str, Decl]) -> str:
+    parts: list[str] = []
+    for fqn in sorted(all_types):
+        d = all_types[fqn]
+        if isinstance(d, EnumDecl):
+            items = ",".join(f"{it.name}={it.value}" for it in sorted(d.items, key=lambda x: x.value))
+            parts.append(f"E:{fqn}:u{d.width}:{items};")
+        elif isinstance(d, StructDecl):
+            fs = ",".join(f"{f.name}:{_canonical_type_sig(f.type)}" for f in d.fields)
+            parts.append(f"S:{fqn}:{fs};")
+        elif isinstance(d, MessageDecl):
+            fs = ",".join(f"{f.name}:{_canonical_type_sig(f.type)}" for f in d.fields)
+            parts.append(f"M:{fqn}:{fs};")
+        elif isinstance(d, UnionDecl):
+            vs = ",".join(
+                f"{v.name}:{_canonical_type_sig(v.type) if v.type else 'unit'}"
+                for v in d.variants
+            )
+            parts.append(f"U:{fqn}:{vs};")
+    return "".join(parts)
+
+
+_LOWER_SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+_UPPER_CAMEL_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
+_UPPER_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+
+
+def _check_naming_warnings(files: dict[Path, SchemaFile]) -> list[str]:
+    warnings: list[str] = []
+    for sf in files.values():
+        pkg_loc = sf.package_loc or SourceLoc(sf.path, 1, 1)
+        for seg in sf.package.split("."):
+            if not _LOWER_SNAKE_RE.match(seg):
+                warnings.append(f"{pkg_loc}: package segment {seg!r} should be lower_snake_case")
+        for d in sf.decls:
+            kind = type(d).__name__.removesuffix("Decl").lower()
+            if not _UPPER_CAMEL_RE.match(d.name):
+                warnings.append(f"{d.loc}: {kind} name {d.name!r} should be CamelCase")
+            if isinstance(d, EnumDecl):
+                for it in d.items:
+                    if not _UPPER_SNAKE_RE.match(it.name):
+                        warnings.append(f"{it.loc}: enum value {it.name!r} in {d.fqn} should be UPPER_SNAKE_CASE")
+            elif isinstance(d, (StructDecl, MessageDecl)):
+                for f in d.fields:
+                    if not _LOWER_SNAKE_RE.match(f.name):
+                        warnings.append(f"{f.loc}: field {f.name!r} in {d.fqn} should be lower_snake_case")
+            elif isinstance(d, UnionDecl):
+                for v in d.variants:
+                    if v.type is None:
+                        if not _UPPER_CAMEL_RE.match(v.name):
+                            warnings.append(f"{v.loc}: unit variant {v.name!r} in {d.fqn} should be CamelCase")
+                    else:
+                        if not _LOWER_SNAKE_RE.match(v.name):
+                            warnings.append(f"{v.loc}: variant {v.name!r} in {d.fqn} should be lower_snake_case")
+    return warnings
+
+
+def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> CompiledUnit:
+    include_dirs = [p.resolve() for p in (include_dirs or [])]
+    root_resolved = root_path.resolve()
+
+    files: dict[Path, SchemaFile] = {}
+    loading: list[Path] = []
+
+    def load_file(path: Path) -> SchemaFile:
+        if path in files:
+            return files[path]
+        if path in loading:
+            chain = " -> ".join(str(p.name) for p in [*loading, path])
+            raise BistroError(f"Cyclic import detected: {chain}")
+        loading.append(path)
+        text = path.read_text(encoding="utf-8")
+        sf = Parser(tokenize(text, path), path).parse_file()
+        for rel, loc in sf.imports:
+            imp_path = _find_import(rel, path, include_dirs, loc)
+            sf.resolved_imports.append(imp_path)
+            load_file(imp_path)
+        loading.pop()
+        files[path] = sf
+        return sf
+
+    root = load_file(root_resolved)
+
+    # Index all declarations and check output stem collisions
+    all_types: dict[str, Decl] = {}
+    decl_file: dict[str, SchemaFile] = {}
+    seen_stems: dict[str, Path] = {}
+    for sf in files.values():
+        stem_key = sf.path.stem.lower()
+        if stem_key in seen_stems and seen_stems[stem_key] != sf.path:
+            raise BistroError(
+                f"Conflicting schema file names {sf.path.name!r} and {seen_stems[stem_key].name!r}",
+                sf.package_loc,
+            )
+        seen_stems[stem_key] = sf.path
+        for d in sf.decls:
+            if d.fqn in all_types:
+                raise BistroError(f"Duplicate declaration {d.fqn!r}", d.loc)
+            all_types[d.fqn] = d
+            decl_file[d.fqn] = sf
+
+    # Validate individual declarations & resolve type references
+    for sf in files.values():
+        visible_files = {sf.path, *sf.resolved_imports}
+        for d in sf.decls:
+            if isinstance(d, EnumDecl):
+                if not d.items:
+                    raise BistroError(f"Enum {d.fqn} must have at least 1 enumerator", d.loc)
+                max_val = (1 << d.width) - 1
+                seen_names: set[str] = set()
+                seen_vals: set[int] = set()
+                for it in d.items:
+                    if it.name in seen_names:
+                        raise BistroError(f"Duplicate enumerator {it.name!r} in {d.fqn}", it.loc)
+                    if it.value in seen_vals:
+                        raise BistroError(f"Duplicate enum value {it.value} in {d.fqn}", it.loc)
+                    if not (0 <= it.value <= max_val):
+                        raise BistroError(
+                            f"Enum value {it.value} exceeds ubits{d.width} max ({max_val})", it.loc
+                        )
+                    seen_names.add(it.name)
+                    seen_vals.add(it.value)
+                if not d.has_zero:
+                    raise BistroError(f"Enum {d.fqn} must define an enumerator with value 0", d.loc)
+            elif isinstance(d, (StructDecl, MessageDecl)):
+                if isinstance(d, MessageDecl) and len(d.fields) > 64:
+                    raise BistroError(f"Message {d.fqn} has {len(d.fields)} fields (max 64)", d.loc)
+                if isinstance(d, StructDecl) and len(d.fields) > 255:
+                    raise BistroError(f"Struct {d.fqn} has {len(d.fields)} fields (max 255)", d.loc)
+                seen_fields: set[str] = set()
+                for f in d.fields:
+                    if f.name in seen_fields:
+                        raise BistroError(f"Duplicate field {f.name!r} in {d.fqn}", f.loc)
+                    seen_fields.add(f.name)
+                    _validate_and_normalize_type(f.type, sf, all_types, decl_file, visible_files)
+            elif isinstance(d, UnionDecl):
+                if not d.variants:
+                    raise BistroError(f"Union {d.fqn} must have at least 1 variant", d.loc)
+                if len(d.variants) > 255:
+                    raise BistroError(f"Union {d.fqn} has {len(d.variants)} variants (max 255)", d.loc)
+                seen_vars: set[str] = set()
+                for v in d.variants:
+                    if v.name in seen_vars:
+                        raise BistroError(f"Duplicate variant {v.name!r} in {d.fqn}", v.loc)
+                    seen_vars.add(v.name)
+                    if v.type is not None:
+                        _validate_and_normalize_type(v.type, sf, all_types, decl_file, visible_files)
+
+    # Topological sort + cycle check
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    topo: list[Decl] = []
+
+    def deps_of(d: Decl) -> list[Decl]:
+        out: list[Decl] = []
+        if isinstance(d, (StructDecl, MessageDecl)):
+            for f in d.fields:
+                if f.type.resolved is not None:
+                    out.append(f.type.resolved)
+        elif isinstance(d, UnionDecl):
+            for v in d.variants:
+                if v.type is not None and v.type.resolved is not None:
+                    out.append(v.type.resolved)
+        return out
+
+    def visit(d: Decl) -> None:
+        st = state.get(d.fqn, 0)
+        if st == 2:
+            return
+        if st == 1:
+            raise BistroError(f"Cyclic type dependency involving {d.fqn}", d.loc)
+        state[d.fqn] = 1
+        for dep in deps_of(d):
+            visit(dep)
+        state[d.fqn] = 2
+        topo.append(d)
+
+    for d in all_types.values():
+        visit(d)
+
+    # Compute zero-ability, maskability, tag_bits, max_bits, and per-type schema_hash in topological order
+    reachable: dict[str, dict[str, Decl]] = {}
+    for d in topo:
+        if isinstance(d, (StructDecl, MessageDecl)):
+            for f in d.fields:
+                if f.type.array_kind != "none" and base_max_bits(f.type) == 0:
+                    raise BistroError(f"Array element type {f.type.base!r} cannot have 0 wire bits", f.loc)
+        elif isinstance(d, UnionDecl):
+            for v in d.variants:
+                if v.type is not None and v.type.array_kind != "none" and base_max_bits(v.type) == 0:
+                    raise BistroError(f"Array element type {v.type.base!r} cannot have 0 wire bits", v.loc)
+
+        if isinstance(d, StructDecl):
+            d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
+            d.max_bits = sum(type_max_bits(f.type) for f in d.fields)
+        elif isinstance(d, MessageDecl):
+            d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
+            m_idx = 0
+            for f in d.fields:
+                f.maskable = _field_is_maskable(f)
+                if f.maskable:
+                    f.mask_index = m_idx
+                    m_idx += 1
+                else:
+                    f.mask_index = None
+            d.mask_bits = m_idx
+            header = 1 if d.mask_bits > 0 else 0
+            d.max_bits = header + sum(type_max_bits(f.type) for f in d.fields)
+        elif isinstance(d, UnionDecl):
+            d.tag_bits = ceil_log2(len(d.variants))
+            d.max_bits = d.tag_bits + max((type_max_bits(v.type) if v.type else 0) for v in d.variants)
+
+        closure: dict[str, Decl] = {d.fqn: d}
+        for dep in deps_of(d):
+            closure.update(reachable[dep.fqn])
+        reachable[d.fqn] = closure
+        d.schema_hash = fnv1a_32(_compute_canonical_desc(closure).encode("utf-8"))
+
+    canonical = _compute_canonical_desc(all_types)
+    schema_hash = fnv1a_32(canonical.encode("utf-8"))
+    warnings = _check_naming_warnings(files)
+
+    return CompiledUnit(
+        root=root,
+        files=files,
+        types=all_types,
+        topo_order=topo,
+        schema_hash=schema_hash,
+        canonical_desc=canonical,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+VERSION = "1.0.0"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="bistroc", description="BISTRO v1 schema compiler")
+    ap.add_argument("--version", action="version", version=f"bistroc {VERSION}")
+    ap.add_argument("schema", type=Path, help="Input .bistro schema file")
+    ap.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[],
+                    help="Additional import search directory")
+    ap.add_argument("--cpp-out", type=Path, help="Output directory for C++23 headers")
+    ap.add_argument("--csharp-out", type=Path, help="Output directory for C# (.NET 8+) files")
+    ap.add_argument("--python-out", type=Path, help="Output directory for Python modules")
+    ap.add_argument("--print-info", action="store_true", help="Print resolved schema summary and SchemaHash")
+    ap.add_argument("--Werror", action="store_true", help="Treat naming warnings as errors")
+    args = ap.parse_args(argv)
+
+    try:
+        unit = compile_schema(args.schema, args.includes)
+    except (BistroError, OSError) as exc:
+        print(f"bistroc: error: {exc}", file=sys.stderr)
+        return 1
+
+    for w in unit.warnings:
+        prefix = "error" if args.Werror else "warning"
+        print(f"bistroc: {prefix}: {w}", file=sys.stderr)
+    if args.Werror and unit.warnings:
+        return 1
+
+    if args.print_info:
+        print(f"Package:    {unit.root.package}")
+        print(f"SchemaHash: 0x{unit.schema_hash:08X}")
+        for d in unit.topo_order:
+            kind = type(d).__name__.removesuffix("Decl").lower()
+            extra = f", mask={d.mask_bits}b" if isinstance(d, MessageDecl) else ""
+            print(
+                f"  {kind:7s} {d.fqn:32s} hash=0x{d.schema_hash:08X} "
+                f"max={d.max_bits}b ({max_bytes(d.max_bits)}B{extra})"
+            )
+
+    targets = [
+        (args.cpp_out, "bistroc_generator_cpp"),
+        (args.csharp_out, "bistroc_generator_csharp"),
+        (args.python_out, "bistroc_generator_python"),
+    ]
+    for out_dir, mod_name in targets:
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            gen = importlib.import_module(mod_name)
+            written = gen.generate(unit, out_dir)
+            for p in written:
+                print(f"Generated {p}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.modules.setdefault("bistroc", sys.modules[__name__])
+    raise SystemExit(main())

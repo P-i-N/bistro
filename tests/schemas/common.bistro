@@ -1,0 +1,19 @@
+syntax = "bistro1";
+package bist.common;
+
+// 3D normalized acceleration vector
+struct AccelVec {
+  snorm10 x;
+  snorm10 y;
+  snorm10 z;
+}
+
+struct EmptyStruct {
+}
+
+message EmptyMessage {
+}
+
+union SingleVariant {
+  Only;
+}
