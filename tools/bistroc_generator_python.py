@@ -267,16 +267,32 @@ def _r_snorm(r: _BitReader, bits: int) -> float:
     return struct.unpack("<f", struct.pack("<f", val))[0]
 
 
-def _w_enum(w: _BitWriter, v: int, cls: type[enum.IntEnum], bits: int) -> None:
+def _w_enum(w: _BitWriter, v: int, cls: type[enum.IntEnum], kind: str, param: int) -> None:
+    if isinstance(v, bool):
+        raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"{cls.__name__}: {v}")
     try:
         iv = int(cls(v))
     except ValueError as e:
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"{cls.__name__}: {v}") from e
-    w.write_bits(iv, bits)
+    if kind == "u":
+        _w_ubits(w, iv, param)
+    elif kind == "s":
+        _w_sbits(w, iv, param)
+    elif kind == "vu":
+        _w_varuint(w, iv, param)
+    else:
+        _w_varsint(w, iv, param)
 
 
-def _r_enum(r: _BitReader, cls: type[enum.IntEnum], bits: int) -> enum.IntEnum:
-    raw = r.read_bits(bits)
+def _r_enum(r: _BitReader, cls: type[enum.IntEnum], kind: str, param: int) -> enum.IntEnum:
+    if kind == "u":
+        raw = _r_ubits(r, param)
+    elif kind == "s":
+        raw = _r_sbits(r, param)
+    elif kind == "vu":
+        raw = _r_varuint(r, param)
+    else:
+        raw = _r_varsint(r, param)
     try:
         return cls(raw)
     except ValueError as e:
@@ -400,9 +416,20 @@ def _is_zero_field_py(t: TypeRef, expr: str) -> str:
     return _is_zero_base_py(t, expr)
 
 
+def _enum_wire_py(d: EnumDecl) -> tuple[str, int]:
+    if d.is_varint:
+        return ("vs" if d.is_signed else "vu", VARINT_BYTES[d.base_type])
+    return ("s" if d.is_signed else "u", d.width)
+
+
 def _measure_base_py(t: TypeRef, expr: str) -> str:
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
+            if t.resolved.is_varint:
+                nb = VARINT_BYTES[t.resolved.base_type]
+                if t.resolved.is_signed:
+                    return f"_varuint_bits(_zigzag_enc(int({expr}), {nb * 8}), {nb})"
+                return f"_varuint_bits(int({expr}), {nb})"
             return str(t.resolved.width)
         return f"{expr}._measure_bits()"
     b = t.base
@@ -448,7 +475,8 @@ def _write_base_py(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
     if t.resolved is not None:
         ref = _ref_py(t.resolved, sf, fbd)
         if isinstance(t.resolved, EnumDecl):
-            return f"_w_enum(w, {expr}, {ref}, {t.resolved.width})"
+            kind, param = _enum_wire_py(t.resolved)
+            return f"_w_enum(w, {expr}, {ref}, {kind!r}, {param})"
         return f"{expr}._write_to(w)"
     b = t.base
     if b == "bool":
@@ -506,7 +534,8 @@ def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
     if t.resolved is not None:
         ref = _ref_py(t.resolved, sf, fbd)
         if isinstance(t.resolved, EnumDecl):
-            return f"_r_enum(r, {ref}, {t.resolved.width})"
+            kind, param = _enum_wire_py(t.resolved)
+            return f"_r_enum(r, {ref}, {kind!r}, {param})"
         return f"{ref}._read_from(r)"
     b = t.base
     if b == "bool":
@@ -802,8 +831,16 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
 
 
 def generate(unit: CompiledUnit, out_dir: Path) -> list[Path]:
+    seen_mods: dict[str, Path] = {}
     fbd: dict[str, SchemaFile] = {}
     for sf in unit.files.values():
+        mod_key = _mod_stem(sf).lower()
+        if mod_key in seen_mods and seen_mods[mod_key] != sf.path:
+            raise BistroError(
+                f"Conflicting Python module name for {sf.path.name!r} and {seen_mods[mod_key].name!r}",
+                sf.package_loc,
+            )
+        seen_mods[mod_key] = sf.path
         for d in sf.decls:
             fbd[d.fqn] = sf
     rt_path = out_dir / "bistro_runtime.py"

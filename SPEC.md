@@ -11,7 +11,10 @@ file         = "syntax" "=" "\"bistro1\"" ";"
                { decl } ;
 
 decl         = enum_decl | struct_decl | message_decl | union_decl ;
-enum_decl    = "enum" ident ":" ubits_type "{" { ident "=" uint ";" } "}" ;
+enum_decl    = "enum" ident ":" enum_type "{" { ident "=" [ "-" ] uint ";" } "}" ;
+enum_type    = ubits_type | sbits_type
+             | "uint8" | "uint16" | "uint32" | "uint64"
+             | "int8"  | "int16"  | "int32"  | "int64" ;
 struct_decl  = "struct" ident "{" { field } "}" ;
 message_decl = "message" ident "{" { field } "}" ;
 union_decl   = "union" ident "{" { ( type ident | ident ) ";" } "}" ;
@@ -36,7 +39,7 @@ snorm_type   = "snorm2" .. "snorm24" ;
 * No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types must be declared in the current file or a direct `import`).
 * `uint8` / `int8` are exact aliases for fixed 8-bit `ubits8` / `sbits8`.
 * `bytes[..Max]` requires a bound and is wire-identical to `ubits8[..Max]`.
-* `enum`: explicit `ubits1..ubits64`; `>= 1` enumerators; unique values in `[0, 2^W - 1]`; MUST define an enumerator with value `0`.
+* `enum`: explicit integer underlying type (`ubits1..ubits64`, `sbits2..sbits64`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`); `>= 1` enumerators; unique values within the underlying type's range (negative values allowed for signed types); MUST define an enumerator with value `0`.
 * `struct`: max **255 fields**. `message`: max **64 fields**. `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
 * `optional T` is allowed on any type except nested `optional`. Array bounds `1 <= N, Max <= 65535`; array element types MUST have `MaxBits >= 1`.
 
@@ -62,7 +65,7 @@ snorm_type   = "snorm2" .. "snorm24" ;
 | `float16` / `float` / `double` | 16 / 32 / 64 | IEEE 754 binary16/32/64 raw bits, LSB-first |
 | `unormW` | `W` | `[0.0, 1.0]` quantized as `ubitsW` (§3.2) |
 | `snormW` | `W` | `[-1.0, 1.0]` quantized as `sbitsW` (§3.2) |
-| `enum : ubitsW` | `W` | Raw `ubitsW`; undefined value on encode → `OutOfRange`, on decode → `InvalidEnum` |
+| `enum : T` | Same as `T` | Encoded as its underlying integer type `T` (`ubitsW`/`sbitsW` fixed, `uint8`/`int8` fixed 8-bit, `uint16..64`/`int16..64` prefix varint); undefined value on encode → `OutOfRange`, on decode → `InvalidEnum` |
 | `T[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
 | `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` |
 | `optional T` *(normal)* | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
@@ -130,7 +133,7 @@ All other fields (`M <= 64`) are **maskable**. *(If `M == 0`, omit header; ident
    * **Unit `SchemaHash`** (`kSchemaHash` / `BistroSchema.SchemaHash` / module `SCHEMA_HASH`): all types declared in the compiled root unit + imports.
    * **Per-Type `SchemaHash`** (`bistro::traits<T>::schema_hash` / `T.SchemaHash` / `T.SCHEMA_HASH`): `T` plus all types transitively reachable from `T`.
 2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, imports, or top-level order; preserving member names, order, kinds, widths, bounds, and sorted enum values):
-   * `E:<fqn>:u<W>:<name>=<val>,...;`
+   * `E:<fqn>:<uW|sW|vu16|vu32|vu64|vs16|vs32|vs64>:<name>=<val>,...;`
    * `S:<fqn>:<name>:<type_sig>,...;`
    * `M:<fqn>:<name>:<type_sig>,...;`
    * `U:<fqn>:<name>:<type_sig|unit>,...;`

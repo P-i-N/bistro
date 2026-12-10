@@ -73,14 +73,39 @@ class EnumDecl:
     name: str
     fqn: str
     package: str
+    base_type: str  # normalized: ubits1..64, sbits2..64, uint16/32/64, int16/32/64
     width: int
     items: list[EnumItem]
     loc: SourceLoc
     schema_hash: int = 0
 
     @property
+    def is_signed(self) -> bool:
+        return self.base_type.startswith("sbits") or self.base_type.startswith("int")
+
+    @property
+    def is_varint(self) -> bool:
+        return self.base_type in VARINT_BYTES
+
+    @property
     def max_bits(self) -> int:
+        if self.base_type in VARINT_BYTES:
+            nb = VARINT_BYTES[self.base_type]
+            return (nb - 1) + nb * 8
         return self.width
+
+    @property
+    def value_range(self) -> tuple[int, int]:
+        if self.is_signed:
+            half = 1 << (self.width - 1)
+            return (-half, half - 1)
+        return (0, (1 << self.width) - 1)
+
+    @property
+    def canonical_type_sig(self) -> str:
+        if self.base_type in VARINT_BYTES:
+            return f"v{'u' if self.base_type.startswith('u') else 's'}{self.width}"
+        return f"{'s' if self.is_signed else 'u'}{self.width}"
 
     @property
     def has_zero(self) -> bool:
@@ -151,6 +176,7 @@ class SchemaFile:
     decls: list[Decl]
     resolved_imports: list[Path] = dataclasses.field(default_factory=list)
     package_loc: SourceLoc | None = None
+    rel_path: Path | None = None
 
 
 @dataclasses.dataclass
@@ -275,7 +301,7 @@ def tokenize(text: str, path: Path) -> list[Token]:
             tokens.append(Token("DOTDOT", "..", SourceLoc(path, line, col)))
             i += 2
             col += 2
-        elif ch in ";.:={}[]":
+        elif ch in ";.:={}[]-":
             tokens.append(Token(ch, ch, SourceLoc(path, line, col)))
             i += 1
             col += 1
@@ -362,6 +388,15 @@ class Parser:
             raise BistroError(f"Invalid integer literal {tok.value!r}", tok.loc) from e
         return val, tok.loc
 
+    def parse_int(self) -> tuple[int, SourceLoc]:
+        neg = False
+        loc = self.peek().loc
+        if self.peek().kind == "-":
+            self.advance()
+            neg = True
+        val, tok_loc = self.parse_uint()
+        return (-val if neg else val), (loc if neg else tok_loc)
+
     def parse_qual_ident(self) -> tuple[str, SourceLoc]:
         first = self.expect("IDENT")
         parts = [first.value]
@@ -420,10 +455,25 @@ class Parser:
         name = self._expect_decl_name("enum")
         self.expect(":")
         w_tok = self.expect("IDENT")
-        fp = parse_fixed_prim(w_tok.value)
-        if not fp or fp[0] != "ubits" or not (1 <= fp[1] <= 64):
-            raise BistroError(f"Enum width must be ubits1..ubits64, got {w_tok.value!r}", w_tok.loc)
-        width = fp[1]
+        raw_base = w_tok.value
+        if raw_base == "uint8":
+            base_type, width = "ubits8", 8
+        elif raw_base == "int8":
+            base_type, width = "sbits8", 8
+        elif raw_base in VARINT_BYTES:
+            base_type, width = raw_base, VARINT_BYTES[raw_base] * 8
+        else:
+            fp = parse_fixed_prim(raw_base)
+            if fp and fp[0] == "ubits" and 1 <= fp[1] <= 64:
+                base_type, width = raw_base, fp[1]
+            elif fp and fp[0] == "sbits" and 2 <= fp[1] <= 64:
+                base_type, width = raw_base, fp[1]
+            else:
+                raise BistroError(
+                    f"Enum underlying type must be ubits1..ubits64, sbits2..sbits64, "
+                    f"uint8/16/32/64, or int8/16/32/64, got {raw_base!r}",
+                    w_tok.loc,
+                )
         self.expect("{")
         items: list[EnumItem] = []
         while self.peek().kind != "}":
@@ -431,11 +481,13 @@ class Parser:
             if it_tok.value in KEYWORDS:
                 raise BistroError(f"Enumerator name {it_tok.value!r} is a reserved keyword", it_tok.loc)
             self.expect("=")
-            val, _ = self.parse_uint()
+            val, _ = self.parse_int()
             self.expect(";")
             items.append(EnumItem(name=it_tok.value, value=val, loc=it_tok.loc))
         self.expect("}")
-        return EnumDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, width=width, items=items, loc=kw.loc)
+        return EnumDecl(
+            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items, loc=kw.loc
+        )
 
     def parse_type(self, allow_optional: bool = True) -> TypeRef:
         opt = False
@@ -526,6 +578,15 @@ def _find_import(rel: str, from_file: Path, include_dirs: list[Path], loc: Sourc
         if c.is_file():
             return c.resolve()
     raise BistroError(f"Cannot resolve import {rel!r}", loc)
+
+
+def _compute_rel_path(path: Path, root_dir: Path, include_dirs: list[Path]) -> Path:
+    for base in (*include_dirs, root_dir):
+        try:
+            return path.relative_to(base)
+        except ValueError:
+            pass
+    return Path(path.name)
 
 
 MAX_ARRAY_BOUND = 65535
@@ -631,7 +692,7 @@ def _field_is_maskable(f: Field) -> bool:
     if t.array_kind == "none":
         if t.base in ("bool", "ubits1"):
             return False
-        if isinstance(t.resolved, EnumDecl) and t.resolved.width == 1:
+        if isinstance(t.resolved, EnumDecl) and t.resolved.max_bits == 1:
             return False
     return True
 
@@ -670,7 +731,7 @@ def _compute_canonical_desc(all_types: dict[str, Decl]) -> str:
         d = all_types[fqn]
         if isinstance(d, EnumDecl):
             items = ",".join(f"{it.name}={it.value}" for it in sorted(d.items, key=lambda x: x.value))
-            parts.append(f"E:{fqn}:u{d.width}:{items};")
+            parts.append(f"E:{fqn}:{d.canonical_type_sig}:{items};")
         elif isinstance(d, StructDecl):
             fs = ",".join(f"{f.name}:{_canonical_type_sig(f.type)}" for f in d.fields)
             parts.append(f"S:{fqn}:{fs};")
@@ -747,18 +808,19 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
 
     root = load_file(root_resolved)
 
-    # Index all declarations and check output stem collisions
+    # Index all declarations and check output path collisions
     all_types: dict[str, Decl] = {}
     decl_file: dict[str, SchemaFile] = {}
-    seen_stems: dict[str, Path] = {}
+    seen_rel: dict[str, Path] = {}
     for sf in files.values():
-        stem_key = sf.path.stem.lower()
-        if stem_key in seen_stems and seen_stems[stem_key] != sf.path:
+        sf.rel_path = _compute_rel_path(sf.path, root_resolved.parent, include_dirs)
+        rel_key = sf.rel_path.with_suffix("").as_posix().lower()
+        if rel_key in seen_rel and seen_rel[rel_key] != sf.path:
             raise BistroError(
-                f"Conflicting schema file names {sf.path.name!r} and {seen_stems[stem_key].name!r}",
+                f"Conflicting schema file paths {sf.rel_path.as_posix()!r} and {seen_rel[rel_key].name!r}",
                 sf.package_loc,
             )
-        seen_stems[stem_key] = sf.path
+        seen_rel[rel_key] = sf.path
         for d in sf.decls:
             if d.fqn in all_types:
                 raise BistroError(f"Duplicate declaration {d.fqn!r}", d.loc)
@@ -772,7 +834,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             if isinstance(d, EnumDecl):
                 if not d.items:
                     raise BistroError(f"Enum {d.fqn} must have at least 1 enumerator", d.loc)
-                max_val = (1 << d.width) - 1
+                lo_val, hi_val = d.value_range
                 seen_names: set[str] = set()
                 seen_vals: set[int] = set()
                 for it in d.items:
@@ -780,9 +842,10 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         raise BistroError(f"Duplicate enumerator {it.name!r} in {d.fqn}", it.loc)
                     if it.value in seen_vals:
                         raise BistroError(f"Duplicate enum value {it.value} in {d.fqn}", it.loc)
-                    if not (0 <= it.value <= max_val):
+                    if not (lo_val <= it.value <= hi_val):
                         raise BistroError(
-                            f"Enum value {it.value} exceeds ubits{d.width} max ({max_val})", it.loc
+                            f"Enum value {it.value} out of range for {d.base_type} ([{lo_val}, {hi_val}])",
+                            it.loc,
                         )
                     seen_names.add(it.name)
                     seen_vals.add(it.value)

@@ -77,6 +77,16 @@ def _sint_cs(bits: int) -> str:
     return "long"
 
 
+def _enum_cs_type(d: EnumDecl) -> str:
+    return _sint_cs(d.width) if d.is_signed else _uint_cs(d.width)
+
+
+def _cs_int_lit(val: int, is_signed: bool) -> str:
+    if not is_signed and val > (1 << 63) - 1:
+        return f"{val}UL"
+    return str(val)
+
+
 def _base_cs_type(t: TypeRef, cur_pkg: str) -> str:
     if t.resolved is not None:
         return _fqn_cs(t.resolved, cur_pkg)
@@ -175,6 +185,11 @@ def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], in
 def _measure_base(t: TypeRef, expr: str) -> str:
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
+            if t.resolved.is_varint:
+                nb = VARINT_BYTES[t.resolved.base_type]
+                if t.resolved.is_signed:
+                    return f"BitCodec.MeasureVarSInt((long){expr}, {nb})"
+                return f"BitCodec.MeasureVarUInt((ulong){expr}, {nb})"
             return str(t.resolved.width)
         return f"{expr}.MeasureBits()"
     b = t.base
@@ -237,7 +252,16 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
         if isinstance(t.resolved, EnumDecl):
             fn = f"{_fqn_cs(t.resolved, cur_pkg)}Ext.IsValid"
             lines.append(f"{ind}if (!{fn}({expr})) return BistroError.OutOfRange;")
-            lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
+            if t.resolved.is_varint:
+                nb = VARINT_BYTES[t.resolved.base_type]
+                if t.resolved.is_signed:
+                    lines.append(f"{ind}if ((_err = w.WriteVarSInt((long){expr}, {nb})) != BistroError.Ok) return _err;")
+                else:
+                    lines.append(f"{ind}if ((_err = w.WriteVarUInt((ulong){expr}, {nb})) != BistroError.Ok) return _err;")
+            elif t.resolved.is_signed:
+                lines.append(f"{ind}if ((_err = w.WriteSBits((long){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
+            else:
+                lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
         else:
             lines.append(f"{ind}if ((_err = {expr}.WriteTo(ref w)) != BistroError.Ok) return _err;")
         return
@@ -326,7 +350,16 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
         fqn = _fqn_cs(t.resolved, cur_pkg)
         if isinstance(t.resolved, EnumDecl):
             lines.append(f"{ind}{{")
-            lines.append(f"{ind}    if ((_err = r.ReadUBits({t.resolved.width}, out ulong _ev)) != BistroError.Ok) return _err;")
+            if t.resolved.is_varint:
+                nb = VARINT_BYTES[t.resolved.base_type]
+                if t.resolved.is_signed:
+                    lines.append(f"{ind}    if ((_err = r.ReadVarSInt({nb}, out long _ev)) != BistroError.Ok) return _err;")
+                else:
+                    lines.append(f"{ind}    if ((_err = r.ReadVarUInt({nb}, out ulong _ev)) != BistroError.Ok) return _err;")
+            elif t.resolved.is_signed:
+                lines.append(f"{ind}    if ((_err = r.ReadSBits({t.resolved.width}, out long _ev)) != BistroError.Ok) return _err;")
+            else:
+                lines.append(f"{ind}    if ((_err = r.ReadUBits({t.resolved.width}, out ulong _ev)) != BistroError.Ok) return _err;")
             lines.append(f"{ind}    {target} = ({fqn})_ev;")
             lines.append(f"{ind}    if (!{fqn}Ext.IsValid({target})) return BistroError.InvalidEnum;")
             lines.append(f"{ind}}}")
@@ -736,12 +769,12 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile) -> str:
 
     for d in ordered_decls:
         if isinstance(d, EnumDecl):
-            ut = _uint_cs(d.width)
+            ut = _enum_cs_type(d)
             cs_name = _pascal(d.name)
             lines.append(f"public enum {cs_name} : {ut}")
             lines.append("{")
             for it in d.items:
-                lines.append(f"    {_pascal(it.name)} = {it.value},")
+                lines.append(f"    {_pascal(it.name)} = {_cs_int_lit(it.value, d.is_signed)},")
             lines += ["}", ""]
             cond = " or ".join(
                 f"{cs_name}.{_pascal(it.name)}" for it in sorted(d.items, key=lambda x: x.value)
@@ -765,7 +798,9 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile) -> str:
 def generate(unit: CompiledUnit, out_dir: Path) -> list[Path]:
     written: list[Path] = []
     for sf in unit.files.values():
-        out_path = out_dir / f"{_pascal(sf.path.stem)}.Bistro.g.cs"
+        rel = sf.rel_path or Path(sf.path.name)
+        out_path = out_dir / rel.with_name(f"{_pascal(rel.stem)}.Bistro.g.cs")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(_emit_file(unit, sf), encoding="utf-8")
         written.append(out_path)
     return written

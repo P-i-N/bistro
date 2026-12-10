@@ -54,6 +54,9 @@ enum op_kind : uint8_t
 	OP_F64     = 10,
 	OP_ENUM    = 11,
 	OP_NESTED  = 12,
+	OP_ENUM_S  = 13,
+	OP_ENUM_VU = 14,
+	OP_ENUM_VS = 15,
 };
 
 inline constexpr uint8_t FL_MASKABLE = 0x10u;
@@ -74,12 +77,21 @@ template <typename E>
 [[nodiscard]] bool enum_valid_wrap( uint64_t raw ) noexcept
 {
 	using U = std::underlying_type_t<E>;
-	if constexpr ( sizeof( U ) < sizeof( uint64_t ) )
+	if constexpr ( std::is_signed_v<U> )
 	{
-		if ( raw > static_cast<uint64_t>( static_cast<U>( ~U{ 0 } ) ) )
+		const auto s = static_cast<int64_t>( raw );
+		const auto narrowed = static_cast<U>( s );
+		if ( static_cast<int64_t>( narrowed ) != s )
 			return false;
+		return enum_traits<E>::is_valid( narrowed );
 	}
-	return enum_traits<E>::is_valid( static_cast<U>( raw ) );
+	else
+	{
+		const auto narrowed = static_cast<U>( raw );
+		if ( static_cast<uint64_t>( narrowed ) != raw )
+			return false;
+		return enum_traits<E>::is_valid( narrowed );
+	}
 }
 
 struct type_desc;
@@ -180,6 +192,8 @@ inline void elem_layout( const type_desc& td, const field_desc& fd, size_t& esz,
 			return;
 		case OP_VARUINT:
 		case OP_VARSINT:
+		case OP_ENUM_VU:
+		case OP_ENUM_VS:
 			esz = fd.param;
 			ealign = fd.param == 2 ? alignof( uint16_t ) : ( fd.param == 4 ? alignof( uint32_t ) : alignof( uint64_t ) );
 			return;
@@ -189,7 +203,7 @@ inline void elem_layout( const type_desc& td, const field_desc& fd, size_t& esz,
 			ealign = static_cast<size_t>( sub->align_flags >> 1u );
 			return;
 		}
-		default: // OP_UBITS, OP_SBITS, OP_ENUM
+		default: // OP_UBITS, OP_SBITS, OP_ENUM, OP_ENUM_S
 			esz = fd.param <= 8 ? 1 : ( fd.param <= 16 ? 2 : ( fd.param <= 32 ? 4 : 8 ) );
 			ealign = esz == 1 ? 1 : ( esz == 2 ? alignof( uint16_t ) : ( esz == 4 ? alignof( uint32_t ) : alignof( uint64_t ) ) );
 			return;
@@ -350,10 +364,10 @@ struct engine
 			if ( kind == OP_NESTED )
 				return measure_type( *td.subs[fd.sub_idx].td, p );
 		if constexpr ( ( F & FEAT_VARUINT ) != 0 )
-			if ( kind == OP_VARUINT )
+			if ( kind == OP_VARUINT || ( ( F & FEAT_ENUM ) != 0 && kind == OP_ENUM_VU ) )
 				return varuint_bits( load_le( p, esz ), fd.param );
 		if constexpr ( ( F & FEAT_VARSINT ) != 0 )
-			if ( kind == OP_VARSINT )
+			if ( kind == OP_VARSINT || ( ( F & FEAT_ENUM ) != 0 && kind == OP_ENUM_VS ) )
 				return varuint_bits( zigzag_enc_raw( load_le_s( p, esz ), esz ), fd.param );
 		return fd.param;
 	}
@@ -467,12 +481,25 @@ struct engine
 				break;
 			case OP_VARUINT:
 			case OP_VARSINT:
+			case OP_ENUM_VU:
+			case OP_ENUM_VS:
 				if constexpr ( ( F & ( FEAT_VARUINT | FEAT_VARSINT ) ) != 0 )
 				{
+					const bool is_enum = ( kind == OP_ENUM_VU || kind == OP_ENUM_VS );
+					const bool is_signed = ( kind == OP_VARSINT || kind == OP_ENUM_VS );
 					uint64_t v = load_le( p, esz );
 					if constexpr ( ( F & FEAT_VARSINT ) != 0 )
-						if ( kind == OP_VARSINT )
-							v = zigzag_enc_raw( load_le_s( p, esz ), esz );
+						if ( is_signed )
+						{
+							const int64_t sv = load_le_s( p, esz );
+							if constexpr ( ( F & FEAT_ENUM ) != 0 )
+								if ( is_enum && !td.subs[fd.sub_idx].fn( static_cast<uint64_t>( sv ) ) )
+									return error::OUT_OF_RANGE;
+							v = zigzag_enc_raw( sv, esz );
+						}
+					if constexpr ( ( F & FEAT_ENUM ) != 0 )
+						if ( is_enum && !is_signed && !td.subs[fd.sub_idx].fn( v ) )
+							return error::OUT_OF_RANGE;
 					const uint8_t max_b = fd.param;
 					if ( max_b < 8 && v >= ( uint64_t{ 1 } << ( 8u * max_b ) ) )
 						return error::OUT_OF_RANGE;
@@ -502,9 +529,12 @@ struct engine
 					return write_u( w, load_le( p, esz ), fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
 				break;
 			case OP_ENUM:
+			case OP_ENUM_S:
 				if constexpr ( ( F & FEAT_ENUM ) != 0 )
 				{
-					const uint64_t raw = load_le( p, esz );
+					const uint64_t raw = ( ( F & FEAT_SBITS ) != 0 && kind == OP_ENUM_S )
+					                       ? static_cast<uint64_t>( load_le_s( p, esz ) )
+					                       : load_le( p, esz );
 					if ( !td.subs[fd.sub_idx].fn( raw ) )
 						return error::OUT_OF_RANGE;
 					return write_u( w, raw, fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
@@ -645,6 +675,8 @@ struct engine
 				break;
 			case OP_VARUINT:
 			case OP_VARSINT:
+			case OP_ENUM_VU:
+			case OP_ENUM_VS:
 				if constexpr ( ( F & ( FEAT_VARUINT | FEAT_VARSINT ) ) != 0 )
 				{
 					const uint8_t max_b = fd.param;
@@ -665,8 +697,11 @@ struct engine
 					if ( k > 0 && u < ( uint64_t{ 1 } << ( 8u * k ) ) )
 						return error::INVALID_VARINT;
 					if constexpr ( ( F & FEAT_VARSINT ) != 0 )
-						if ( kind == OP_VARSINT )
+						if ( kind == OP_VARSINT || kind == OP_ENUM_VS )
 							u = ( u >> 1 ) ^ ( ~( u & 1u ) + 1u );
+					if constexpr ( ( F & FEAT_ENUM ) != 0 )
+						if ( ( kind == OP_ENUM_VU || kind == OP_ENUM_VS ) && !td.subs[fd.sub_idx].fn( u ) )
+							return error::INVALID_ENUM;
 					store_le( p, esz, u );
 					return ok_sentinel();
 				}
@@ -692,14 +727,20 @@ struct engine
 				}
 				break;
 			case OP_ENUM:
+			case OP_ENUM_S:
 				if constexpr ( ( F & FEAT_ENUM ) != 0 )
 				{
-					const auto raw = read_u( r, fd.param );
-					if ( !raw )
-						return raw.error();
-					if ( !td.subs[fd.sub_idx].fn( *raw ) )
+					const auto v = read_u( r, fd.param );
+					if ( !v )
+						return v.error();
+					uint64_t raw = *v;
+					if constexpr ( ( F & FEAT_SBITS ) != 0 )
+						if ( kind == OP_ENUM_S && fd.param < 64 &&
+						     ( raw & ( uint64_t{ 1 } << ( fd.param - 1u ) ) ) != 0 )
+							raw |= ~( ( uint64_t{ 1 } << fd.param ) - 1u );
+					if ( !td.subs[fd.sub_idx].fn( raw ) )
 						return error::INVALID_ENUM;
-					store_le( p, esz, *raw );
+					store_le( p, esz, raw );
 					return ok_sentinel();
 				}
 				break;

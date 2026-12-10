@@ -47,6 +47,26 @@ def _sint_cpp(bits: int) -> str:
     return "int64_t"
 
 
+def _enum_cpp_type(d: EnumDecl) -> str:
+    return _sint_cpp(d.width) if d.is_signed else _uint_cpp(d.width)
+
+
+def _cpp_int_lit(val: int, is_signed: bool) -> str:
+    if is_signed:
+        if val == -(1 << 63):
+            return "(-9223372036854775807LL - 1)"
+        if val < -(1 << 31) or val > (1 << 31) - 1:
+            return f"{val}LL"
+        if val == -(1 << 31):
+            return "(-2147483647 - 1)"
+        return str(val)
+    if val > (1 << 32) - 1:
+        return f"{val}ULL"
+    if val > (1 << 31) - 1:
+        return f"{val}u"
+    return str(val)
+
+
 def _base_cpp_type(t: TypeRef, cur_pkg: str) -> str:
     if t.resolved is not None:
         return t.resolved.name if t.resolved.package == cur_pkg else _fqn_cpp(t.resolved)
@@ -184,6 +204,10 @@ def _compute_unit_features(unit: CompiledUnit) -> str:
         if t.resolved is not None:
             if isinstance(t.resolved, EnumDecl):
                 feats.add("FEAT_ENUM")
+                if t.resolved.is_varint:
+                    feats.add("FEAT_VARSINT" if t.resolved.is_signed else "FEAT_VARUINT")
+                elif t.resolved.is_signed:
+                    feats.add("FEAT_SBITS")
                 if t.resolved.width > 32:
                     feats.add("FEAT_BITS64")
             else:
@@ -259,8 +283,15 @@ def _field_op_info(
         if t.resolved is not None:
             fqn = _fqn_cpp(t.resolved)
             if isinstance(t.resolved, EnumDecl):
-                base_op = "detail::OP_ENUM"
-                param = t.resolved.width
+                if t.resolved.is_varint:
+                    base_op = "detail::OP_ENUM_VS" if t.resolved.is_signed else "detail::OP_ENUM_VU"
+                    param = VARINT_BYTES[t.resolved.base_type]
+                elif t.resolved.is_signed:
+                    base_op = "detail::OP_ENUM_S"
+                    param = t.resolved.width
+                else:
+                    base_op = "detail::OP_ENUM"
+                    param = t.resolved.width
                 key = f"detail::sub_ref{{ .fn = &detail::enum_valid_wrap<{fqn}> }}"
             else:
                 base_op = "detail::OP_NESTED"
@@ -317,8 +348,10 @@ def _emit_file(
         "#include <stdint.h>",
         "#include <bistro/bistro.hpp>",
     ]
-    for imp in sf.resolved_imports:
-        lines.append(f'#include "{imp.stem}.bistro.hpp"')
+    for rel_imp, _loc in sf.imports:
+        inc = Path(rel_imp.replace("\\", "/"))
+        inc_hdr = inc.with_name(f"{inc.stem}.bistro.hpp").as_posix()
+        lines.append(f'#include "{inc_hdr}"')
 
     ns = _ns_cpp(sf.package)
     lines += [
@@ -332,10 +365,10 @@ def _emit_file(
     # Emit plain C++23 types
     for d in ordered_decls:
         if isinstance(d, EnumDecl):
-            ut = _uint_cpp(d.width)
+            ut = _enum_cpp_type(d)
             lines.append(f"enum class {d.name} : {ut} {{")
             for it in d.items:
-                lines.append(f"  {it.name} = {it.value},")
+                lines.append(f"  {it.name} = {_cpp_int_lit(it.value, d.is_signed)},")
             lines += ["};", ""]
         elif isinstance(d, (StructDecl, MessageDecl)):
             lines.append(f"struct {d.name} {{")
@@ -408,8 +441,10 @@ def _emit_file(
     for d in ordered_decls:
         fqn = _fqn_cpp(d)
         if isinstance(d, EnumDecl):
-            ut = _uint_cpp(d.width)
-            cases = " ".join(f"case {it.value}:" for it in sorted(d.items, key=lambda x: x.value))
+            ut = _enum_cpp_type(d)
+            cases = " ".join(
+                f"case {_cpp_int_lit(it.value, d.is_signed)}:" for it in sorted(d.items, key=lambda x: x.value)
+            )
             lines += [
                 "template <>",
                 f"struct enum_traits<{fqn}> {{",
@@ -526,7 +561,9 @@ def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = False) -
     decl_align = _compute_decl_alignments(unit)
     written: list[Path] = []
     for sf in unit.files.values():
-        out_path = out_dir / f"{sf.path.stem}.bistro.hpp"
+        rel = sf.rel_path or Path(sf.path.name)
+        out_path = out_dir / rel.with_name(f"{rel.stem}.bistro.hpp")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
             _emit_file(unit, sf, unit_features_expr, decl_align, strict_order),
             encoding="utf-8",

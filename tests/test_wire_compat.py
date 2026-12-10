@@ -847,6 +847,451 @@ int main()
             )
             subprocess.run([str(exe_p)], check=True)
 
+        # Verify enum underlying types: uint8/16/32/64, int8/16/32/64, sbits2..64 (Python + C++ + C#)
+        expect_compile_error(
+            "enum_neg_unsigned",
+            'syntax = "bistro1"; package t; enum E : uint8 { ZERO = 0; NEG = -1; }',
+            "out of range",
+        )
+        expect_compile_error(
+            "enum_sbits5_low",
+            'syntax = "bistro1"; package t; enum E : sbits5 { ZERO = 0; BAD = -17; }',
+            "out of range",
+        )
+        expect_compile_error(
+            "enum_sbits5_high",
+            'syntax = "bistro1"; package t; enum E : sbits5 { ZERO = 0; BAD = 16; }',
+            "out of range",
+        )
+        expect_compile_error(
+            "enum_bad_type",
+            'syntax = "bistro1"; package t; enum E : float { ZERO = 0; }',
+            "Enum underlying type",
+        )
+        expect_compile_error(
+            "enum_sbits1",
+            'syntax = "bistro1"; package t; enum E : sbits1 { ZERO = 0; }',
+            "Enum underlying type",
+        )
+
+        # Verify uint8 == ubits8 and int8 == sbits8 exact alias SchemaHash equivalence
+        alias_a = tmp / "alias_a.bistro"
+        alias_b = tmp / "alias_b.bistro"
+        alias_a.write_text(
+            'syntax = "bistro1"; package alias.test;\n'
+            'enum U : uint8 { ZERO = 0; HI = 255; }\n'
+            'enum S : int8 { MIN = -128; ZERO = 0; MAX = 127; }\n',
+            encoding="utf-8",
+        )
+        alias_b.write_text(
+            'syntax = "bistro1"; package alias.test;\n'
+            'enum U : ubits8 { ZERO = 0; HI = 255; }\n'
+            'enum S : sbits8 { MIN = -128; ZERO = 0; MAX = 127; }\n',
+            encoding="utf-8",
+        )
+        assert bistroc.compile_schema(alias_a).schema_hash == bistroc.compile_schema(alias_b).schema_hash
+
+        enum_schema = tmp / "enum_types.bistro"
+        enum_schema.write_text('''\
+syntax = "bistro1";
+package enum_types.test;
+
+enum Eu8 : uint8 {
+  ZERO = 0;
+  MAX = 255;
+}
+
+enum Ei8 : int8 {
+  MIN = -128;
+  NEG = -1;
+  ZERO = 0;
+  MAX = 127;
+}
+
+enum Es5 : sbits5 {
+  MIN = -16;
+  NEG = -1;
+  ZERO = 0;
+  MAX = 15;
+}
+
+enum Eu16 : uint16 {
+  ZERO = 0;
+  SMALL = 200;
+  MAX = 65535;
+}
+
+enum Ei16 : int16 {
+  MIN = -32768;
+  NEG = -1;
+  ZERO = 0;
+  MAX = 32767;
+}
+
+enum Eu32 : uint32 {
+  ZERO = 0;
+  BIG = 4000000000;
+}
+
+enum Ei32 : int32 {
+  MIN = -2147483648;
+  NEG = -5;
+  ZERO = 0;
+  MAX = 2147483647;
+}
+
+enum Eu64 : uint64 {
+  ZERO = 0;
+  MAX = 18446744073709551615;
+}
+
+enum Ei64 : int64 {
+  MIN = -9223372036854775808;
+  NEG = -1;
+  ZERO = 0;
+  MAX = 9223372036854775807;
+}
+
+message AllEnums {
+  Eu8 u8;
+  Ei8 i8;
+  Es5 s5;
+  Eu16 u16;
+  Ei16 i16;
+  Eu32 u32;
+  Ei32 i32;
+  Eu64 u64;
+  Ei64 i64;
+}
+
+struct SingleVarEnum {
+  Eu16 val;
+}
+
+struct SingleSignedEnum {
+  Es5 val;
+}
+''', encoding="utf-8")
+        enum_cpp = tmp / "enum_cpp"
+        enum_cs = tmp / "enum_cs"
+        enum_py = tmp / "enum_py"
+        subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(enum_schema),
+             "--cpp-out", str(enum_cpp), "--csharp-out", str(enum_cs), "--python-out", str(enum_py)],
+            check=True,
+        )
+        sys.path.insert(0, str(enum_py))
+        import enum_types_bistro as et_mod
+
+        ev_zero = et_mod.AllEnums().encode()
+        ev_small = et_mod.AllEnums(
+            u8=et_mod.Eu8.MAX,
+            i8=et_mod.Ei8.NEG,
+            s5=et_mod.Es5.NEG,
+            u16=et_mod.Eu16.SMALL,
+            i16=et_mod.Ei16.NEG,
+            u32=et_mod.Eu32.ZERO,
+            i32=et_mod.Ei32.NEG,
+            u64=et_mod.Eu64.ZERO,
+            i64=et_mod.Ei64.NEG,
+        ).encode()
+        ev_extreme = et_mod.AllEnums(
+            u8=et_mod.Eu8.MAX,
+            i8=et_mod.Ei8.MIN,
+            s5=et_mod.Es5.MIN,
+            u16=et_mod.Eu16.MAX,
+            i16=et_mod.Ei16.MIN,
+            u32=et_mod.Eu32.BIG,
+            i32=et_mod.Ei32.MIN,
+            u64=et_mod.Eu64.MAX,
+            i64=et_mod.Ei64.MIN,
+        ).encode()
+
+        # Verify Python round-trip + error checks
+        for obj, wire in [
+            (et_mod.AllEnums(), ev_zero),
+            (et_mod.AllEnums(u8=et_mod.Eu8.MAX, i8=et_mod.Ei8.NEG, s5=et_mod.Es5.NEG,
+                             u16=et_mod.Eu16.SMALL, i16=et_mod.Ei16.NEG, u32=et_mod.Eu32.ZERO,
+                             i32=et_mod.Ei32.NEG, u64=et_mod.Eu64.ZERO, i64=et_mod.Ei64.NEG), ev_small),
+            (et_mod.AllEnums(u8=et_mod.Eu8.MAX, i8=et_mod.Ei8.MIN, s5=et_mod.Es5.MIN,
+                             u16=et_mod.Eu16.MAX, i16=et_mod.Ei16.MIN, u32=et_mod.Eu32.BIG,
+                             i32=et_mod.Ei32.MIN, u64=et_mod.Eu64.MAX, i64=et_mod.Ei64.MIN), ev_extreme),
+        ]:
+            dec, n = et_mod.AllEnums.decode(wire)
+            assert dec == obj and n == len(wire)
+
+        # Non-canonical uint16 varint: prefix=1 (2 bytes), value=200 (< 256) -> 17 bits
+        w_noncanon = et_mod._BitWriter()
+        w_noncanon.write_bits(1, 1)
+        w_noncanon.write_bits(200, 16)
+        noncanon_wire = w_noncanon.finish()
+        try:
+            et_mod.SingleVarEnum.decode(noncanon_wire)
+            raise AssertionError("Expected INVALID_VARINT in Python")
+        except et_mod.BistroCodecError as exc:
+            assert exc.code == et_mod.BistroErrorCode.INVALID_VARINT
+
+        # Invalid enum value on SingleSignedEnum: -2 in 5-bit two's complement (0b11110)
+        w_bad_s5 = et_mod._BitWriter()
+        w_bad_s5.write_bits(0b11110, 5)
+        bad_s5_wire = w_bad_s5.finish()
+        try:
+            et_mod.SingleSignedEnum.decode(bad_s5_wire)
+            raise AssertionError("Expected INVALID_ENUM in Python")
+        except et_mod.BistroCodecError as exc:
+            assert exc.code == et_mod.BistroErrorCode.INVALID_ENUM
+
+        # Verify C++ bit-identical encode/decode + errors + -Wsign-conversion
+        enum_cpp_src = tmp / "check_enums.cpp"
+        enum_cpp_exe = tmp / "check_enums"
+        enum_cpp_src.write_text(f'''\
+#include <array>
+#include <span>
+#include <type_traits>
+#include "enum_types.bistro.hpp"
+
+using namespace enum_types::test;
+
+static_assert( std::is_same_v<std::underlying_type_t<Eu8>, uint8_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Ei8>, int8_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Es5>, int8_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Eu16>, uint16_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Ei16>, int16_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Eu32>, uint32_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Ei32>, int32_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Eu64>, uint64_t> );
+static_assert( std::is_same_v<std::underlying_type_t<Ei64>, int64_t> );
+static_assert( kSchemaHash == 0x{et_mod.SCHEMA_HASH:08X}u );
+
+static bool check_vec( const AllEnums& tx, std::span<const uint8_t> exp )
+{{
+	std::array<uint8_t, bistro::traits<AllEnums>::max_bytes> wire{{}};
+	const auto w = bistro::encode( tx, wire );
+	if ( !w || *w != exp.size() )
+		return false;
+	for ( size_t i = 0; i < exp.size(); ++i )
+		if ( wire[i] != exp[i] )
+			return false;
+	AllEnums rx{{}};
+	const auto r = bistro::decode( exp, rx );
+	return r && *r == exp.size() && rx == tx;
+}}
+
+int main()
+{{
+	const std::array<uint8_t, {len(ev_zero)}> exp_zero{{ {hex_array(ev_zero)} }};
+	const std::array<uint8_t, {len(ev_small)}> exp_small{{ {hex_array(ev_small)} }};
+	const std::array<uint8_t, {len(ev_extreme)}> exp_extreme{{ {hex_array(ev_extreme)} }};
+
+	AllEnums v_zero{{}};
+	AllEnums v_small{{}};
+	v_small.u8 = Eu8::MAX; v_small.i8 = Ei8::NEG; v_small.s5 = Es5::NEG;
+	v_small.u16 = Eu16::SMALL; v_small.i16 = Ei16::NEG; v_small.u32 = Eu32::ZERO;
+	v_small.i32 = Ei32::NEG; v_small.u64 = Eu64::ZERO; v_small.i64 = Ei64::NEG;
+
+	AllEnums v_extreme{{}};
+	v_extreme.u8 = Eu8::MAX; v_extreme.i8 = Ei8::MIN; v_extreme.s5 = Es5::MIN;
+	v_extreme.u16 = Eu16::MAX; v_extreme.i16 = Ei16::MIN; v_extreme.u32 = Eu32::BIG;
+	v_extreme.i32 = Ei32::MIN; v_extreme.u64 = Eu64::MAX; v_extreme.i64 = Ei64::MIN;
+
+	if ( !check_vec( v_zero, exp_zero ) ) return 1;
+	if ( !check_vec( v_small, exp_small ) ) return 2;
+	if ( !check_vec( v_extreme, exp_extreme ) ) return 3;
+
+	// Out-of-range encode for signed & varint enums
+	std::array<uint8_t, 16> tmp{{}};
+	SingleSignedEnum bad_s{{ .val = static_cast<Es5>( -2 ) }};
+	if ( const auto e = bistro::encode( bad_s, tmp ); e || e.error() != bistro::error::OUT_OF_RANGE )
+		return 4;
+	SingleVarEnum bad_v{{ .val = static_cast<Eu16>( 42 ) }};
+	if ( const auto e = bistro::encode( bad_v, tmp ); e || e.error() != bistro::error::OUT_OF_RANGE )
+		return 5;
+
+	// Non-canonical varint decode -> INVALID_VARINT
+	const std::array<uint8_t, {len(noncanon_wire)}> nc_wire{{ {hex_array(noncanon_wire)} }};
+	SingleVarEnum dec_v{{}};
+	if ( const auto r = bistro::decode( nc_wire, dec_v ); r || r.error() != bistro::error::INVALID_VARINT )
+		return 6;
+
+	// Invalid signed enum decode -> INVALID_ENUM
+	const std::array<uint8_t, {len(bad_s5_wire)}> bs_wire{{ {hex_array(bad_s5_wire)} }};
+	SingleSignedEnum dec_s{{}};
+	if ( const auto r = bistro::decode( bs_wire, dec_s ); r || r.error() != bistro::error::INVALID_ENUM )
+		return 7;
+
+	return 0;
+}}
+''', encoding="utf-8")
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror", "-Wsign-conversion",
+             f"-I{repo / 'src'}", f"-I{enum_cpp}", str(enum_cpp_src), "-o", str(enum_cpp_exe)],
+            check=True,
+        )
+        subprocess.run([str(enum_cpp_exe)], check=True)
+
+        # Verify C# bit-identical encode/decode + errors for all new enum underlying types
+        if args.dotnet and Path(args.dotnet).exists():
+            tfm = _detect_dotnet_tfm(args.dotnet)
+            cs_enum_dir = tmp / "cs_enum_proj"
+            cs_enum_dir.mkdir()
+            (cs_enum_dir / "CsEnums.csproj").write_text(f'''\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>{tfm}</TargetFramework>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="{repo / 'src' / 'Bistro.NET' / 'Bistro.NET.csproj'}" />
+    <Compile Include="{enum_cs / '*.cs'}" />
+  </ItemGroup>
+</Project>
+''', encoding="utf-8")
+            (cs_enum_dir / "Program.cs").write_text(f'''\
+using System;
+using Bistro;
+using EnumTypes.Test;
+
+static class Program
+{{
+    static bool Verify(string name, AllEnums tx, byte[] exp)
+    {{
+        Span<byte> wire = stackalloc byte[AllEnums.MaxBytes];
+        var e = tx.Encode(wire, out int written);
+        if (e != BistroError.Ok || written != exp.Length || !wire.Slice(0, written).SequenceEqual(exp))
+        {{
+            Console.Error.WriteLine($"FAIL encode {{name}}: err={{e}} written={{written}}");
+            return false;
+        }}
+        var d = AllEnums.Decode(exp, out var rx, out int read);
+        if (d != BistroError.Ok || read != exp.Length || !rx.Equals(tx))
+        {{
+            Console.Error.WriteLine($"FAIL decode {{name}}: err={{d}} read={{read}}");
+            return false;
+        }}
+        return true;
+    }}
+
+    static int Main()
+    {{
+        uint schemaHash = BistroSchema.SchemaHash;
+        if (schemaHash != 0x{et_mod.SCHEMA_HASH:08X}u) return 1;
+        bool ok = true;
+        ok &= Verify("zero", default, new byte[] {{ {hex_array_cs(ev_zero)} }});
+        ok &= Verify("small", new AllEnums
+        {{
+            U8 = Eu8.Max, I8 = Ei8.Neg, S5 = Es5.Neg,
+            U16 = Eu16.Small, I16 = Ei16.Neg, U32 = Eu32.Zero,
+            I32 = Ei32.Neg, U64 = Eu64.Zero, I64 = Ei64.Neg,
+        }}, new byte[] {{ {hex_array_cs(ev_small)} }});
+        ok &= Verify("extreme", new AllEnums
+        {{
+            U8 = Eu8.Max, I8 = Ei8.Min, S5 = Es5.Min,
+            U16 = Eu16.Max, I16 = Ei16.Min, U32 = Eu32.Big,
+            I32 = Ei32.Min, U64 = Eu64.Max, I64 = Ei64.Min,
+        }}, new byte[] {{ {hex_array_cs(ev_extreme)} }});
+
+        Span<byte> buf = stackalloc byte[16];
+        var badS = new SingleSignedEnum {{ Val = (Es5)(-2) }};
+        if (badS.Encode(buf, out _) != BistroError.OutOfRange) return 2;
+        var badV = new SingleVarEnum {{ Val = (Eu16)42 }};
+        if (badV.Encode(buf, out _) != BistroError.OutOfRange) return 3;
+
+        var ncWire = new byte[] {{ {hex_array_cs(noncanon_wire)} }};
+        if (SingleVarEnum.Decode(ncWire, out _, out _) != BistroError.InvalidVarint) return 4;
+        var bsWire = new byte[] {{ {hex_array_cs(bad_s5_wire)} }};
+        if (SingleSignedEnum.Decode(bsWire, out _, out _) != BistroError.InvalidEnum) return 5;
+
+        return ok ? 0 : 6;
+    }}
+}}
+''', encoding="utf-8")
+            build_cmd = [
+                args.dotnet, "build", str(cs_enum_dir / "CsEnums.csproj"),
+                "-c", "Release",
+                f"-p:BistroTargetFramework={tfm}",
+                "-p:UseAppHost=false",
+                "-p:NuGetAudit=false",
+                f"-p:CustomAfterMicrosoftCommonTargets={offline_targets}",
+            ]
+            packs_dir = Path("/usr/share/dotnet/packs")
+            if packs_dir.is_dir():
+                build_cmd.append(f"-p:RestoreSources={packs_dir}")
+            subprocess.run(build_cmd, check=True, env=env)
+            subprocess.run(
+                [args.dotnet, str(cs_enum_dir / "bin" / "Release" / tfm / "CsEnums.dll")],
+                check=True,
+                env=env,
+            )
+
+        # Verify subdirectory imports preserve relative paths in C++ #include and output tree
+        sub_root = tmp / "sub_schemas"
+        (sub_root / "legacy").mkdir(parents=True)
+        (sub_root / "legacy" / "types.bistro").write_text('''\
+syntax = "bistro1";
+package legacy;
+
+enum Mode : uint8 {
+  IDLE = 0;
+  RUN = 1;
+}
+''', encoding="utf-8")
+        (sub_root / "legacy" / "commands.bistro").write_text('''\
+syntax = "bistro1";
+package legacy;
+import "types.bistro";
+
+struct LegacyCmd {
+  Mode mode;
+  uint8 arg;
+}
+''', encoding="utf-8")
+        (sub_root / "bist.bistro").write_text('''\
+syntax = "bistro1";
+package bist;
+import "legacy/commands.bistro";
+
+message Wrapper {
+  legacy.LegacyCmd cmd;
+}
+''', encoding="utf-8")
+        sub_cpp = tmp / "sub_cpp"
+        subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"),
+             str(sub_root / "bist.bistro"), "--cpp-out", str(sub_cpp)],
+            check=True,
+        )
+        bist_hpp = (sub_cpp / "bist.bistro.hpp").read_text(encoding="utf-8")
+        legacy_hpp = (sub_cpp / "legacy" / "commands.bistro.hpp").read_text(encoding="utf-8")
+        assert '#include "legacy/commands.bistro.hpp"' in bist_hpp, bist_hpp
+        assert '#include "types.bistro.hpp"' in legacy_hpp, legacy_hpp
+        assert (sub_cpp / "legacy" / "types.bistro.hpp").is_file()
+
+        sub_check_src = tmp / "check_sub_inc.cpp"
+        sub_check_exe = tmp / "check_sub_inc"
+        sub_check_src.write_text('''\
+#include <array>
+#include "bist.bistro.hpp"
+
+int main()
+{
+	bist::Wrapper tx{ .cmd = { .mode = legacy::Mode::RUN, .arg = 42 } };
+	std::array<uint8_t, bistro::traits<bist::Wrapper>::max_bytes> wire{};
+	const auto w = bistro::encode( tx, wire );
+	if ( !w ) return 1;
+	bist::Wrapper rx{};
+	const auto r = bistro::decode( std::span<const uint8_t>( wire.data(), *w ), rx );
+	return ( r && *r == *w && rx == tx ) ? 0 : 2;
+}
+''', encoding="utf-8")
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror",
+             f"-I{repo / 'src'}", f"-I{sub_cpp}", str(sub_check_src), "-o", str(sub_check_exe)],
+            check=True,
+        )
+        subprocess.run([str(sub_check_exe)], check=True)
+
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
