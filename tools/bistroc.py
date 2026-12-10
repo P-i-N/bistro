@@ -7,6 +7,8 @@ import argparse
 import dataclasses
 import importlib
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Literal, Union
@@ -912,6 +914,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--python-out", type=Path, help="Output directory for Python modules")
     ap.add_argument("--print-info", action="store_true", help="Print resolved schema summary and SchemaHash")
     ap.add_argument("--Werror", action="store_true", help="Treat naming warnings as errors")
+    ap.add_argument("--clang-format", action="store_true",
+                    help="Format generated C++ headers in-place with clang-format (if available)")
+    ap.add_argument("--strict-order", action="store_true",
+                    help="Keep C++ struct fields in .bistro schema order instead of reordering to minimize padding")
     args = ap.parse_args(argv)
 
     try:
@@ -946,7 +952,22 @@ def main(argv: list[str] | None = None) -> int:
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             gen = importlib.import_module(mod_name)
-            written = gen.generate(unit, out_dir)
+            if mod_name == "bistroc_generator_cpp":
+                written = gen.generate(unit, out_dir, strict_order=args.strict_order)
+            else:
+                written = gen.generate(unit, out_dir)
+            if args.clang_format and mod_name == "bistroc_generator_cpp" and written:
+                clang_fmt = shutil.which("clang-format")
+                if clang_fmt is None:
+                    print(
+                        "bistroc: warning: --clang-format requested, but 'clang-format' was not found on PATH; skipping",
+                        file=sys.stderr,
+                    )
+                else:
+                    res = subprocess.run([clang_fmt, "-i", *(str(p) for p in written)], check=False)
+                    if res.returncode != 0:
+                        print(f"bistroc: error: clang-format failed with exit code {res.returncode}", file=sys.stderr)
+                        return 1
             for p in written:
                 print(f"Generated {p}")
 

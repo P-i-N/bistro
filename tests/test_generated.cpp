@@ -66,15 +66,17 @@ bool test_bootloader_golden_bytes()
 
 bool test_weapon_status_and_quantized_zero()
 {
+	static_assert( sizeof( WeaponStatus ) == 44 ); // Reordered by alignment (48 without reordering)
+
 	// Sparse telemetry with 16 values: Mode 1 saves 1 bit on length (4b instead of 5b)
 	WeaponStatus tx{
-		.shot_counter = 12,
 		.accel = std::nullopt,
 		.battery = 1.0f,
-		.charging = true,
-		.ammo = 30,
 		.flags = 0,
 		.last_shot_delta = 255,
+		.shot_counter = 12,
+		.charging = true,
+		.ammo = 30,
 		.values = { { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
 	};
 

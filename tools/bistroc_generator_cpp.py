@@ -87,6 +87,74 @@ def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
     return f"bistro::optional<{inner}>" if t.optional else inner
 
 
+def _uint_align(bits: int) -> int:
+    if bits <= 8:
+        return 1
+    if bits <= 16:
+        return 2
+    if bits <= 32:
+        return 4
+    return 8
+
+
+def _count_align(cap: int) -> int:
+    if cap <= 255:
+        return 1
+    if cap <= 65535:
+        return 2
+    return 8
+
+
+def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
+    if t.resolved is not None:
+        return decl_align[t.resolved.fqn]
+    b = t.base
+    if b in ("bool", "bytes"):
+        return 1
+    if b == "float16":
+        return 2
+    if b == "float":
+        return 4
+    if b == "double":
+        return 8
+    if b in VARINT_BYTES:
+        return VARINT_BYTES[b]
+    fp = parse_fixed_prim(b)
+    if fp:
+        kind, w = fp
+        if kind in ("ubits", "sbits"):
+            return _uint_align(w)
+        if kind in ("unorm", "snorm"):
+            return 4
+    raise AssertionError(f"Unhandled C++ base alignment: {b}")
+
+
+def _field_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
+    if t.base == "bytes":
+        assert t.array_size is not None
+        return _count_align(t.array_size)
+    elem_a = _base_cpp_align(t, decl_align)
+    if t.array_kind == "bounded":
+        assert t.array_size is not None
+        return max(elem_a, _count_align(t.array_size))
+    return elem_a
+
+
+def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
+    decl_align: dict[str, int] = {}
+    for d in unit.topo_order:
+        if isinstance(d, EnumDecl):
+            decl_align[d.fqn] = _uint_align(d.width)
+        elif isinstance(d, (StructDecl, MessageDecl)):
+            decl_align[d.fqn] = max((_field_cpp_align(f.type, decl_align) for f in d.fields), default=1)
+        elif isinstance(d, UnionDecl):
+            decl_align[d.fqn] = max(
+                (_field_cpp_align(v.type, decl_align) for v in d.variants if v.type is not None),
+                default=1,
+            )
+    return decl_align
+
+
 def _default_init_cpp(t: TypeRef) -> str:
     if t.optional or t.array_kind != "none" or t.resolved is not None:
         return "{}"
@@ -230,7 +298,13 @@ def _field_op_info(
     return " | ".join([base_op, *flags]), param, sub_idx, bound
 
 
-def _emit_file(unit: CompiledUnit, sf: SchemaFile, unit_features_expr: str) -> str:
+def _emit_file(
+    unit: CompiledUnit,
+    sf: SchemaFile,
+    unit_features_expr: str,
+    decl_align: dict[str, int],
+    strict_order: bool,
+) -> str:
     file_decl_fqns = {d.fqn for d in sf.decls}
     ordered_decls = [d for d in unit.topo_order if d.fqn in file_decl_fqns]
 
@@ -265,7 +339,12 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, unit_features_expr: str) -> s
             lines += ["};", ""]
         elif isinstance(d, (StructDecl, MessageDecl)):
             lines.append(f"struct {d.name} {{")
-            for f in d.fields:
+            emit_fields = (
+                d.fields
+                if strict_order
+                else sorted(d.fields, key=lambda f: -_field_cpp_align(f.type, decl_align))
+            )
+            for f in emit_fields:
                 ct = _field_cpp_type(f.type, sf.package)
                 di = _default_init_cpp(f.type)
                 lines.append(f"  {ct} {f.name} = {di};")
@@ -442,11 +521,15 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, unit_features_expr: str) -> s
     return "\n".join(lines)
 
 
-def generate(unit: CompiledUnit, out_dir: Path) -> list[Path]:
+def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = False) -> list[Path]:
     unit_features_expr = _compute_unit_features(unit)
+    decl_align = _compute_decl_alignments(unit)
     written: list[Path] = []
     for sf in unit.files.values():
         out_path = out_dir / f"{sf.path.stem}.bistro.hpp"
-        out_path.write_text(_emit_file(unit, sf, unit_features_expr), encoding="utf-8")
+        out_path.write_text(
+            _emit_file(unit, sf, unit_features_expr, decl_align, strict_order),
+            encoding="utf-8",
+        )
         written.append(out_path)
     return written

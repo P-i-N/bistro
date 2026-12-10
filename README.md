@@ -66,7 +66,7 @@ union Packet {
 Compile schemas with `tools/bistroc.py` (Python 3 standard library only, zero external dependencies):
 
 ```sh
-python3 tools/bistroc.py sensor_node.bistro -I ./schemas --print-info \
+python3 tools/bistroc.py sensor_node.bistro -I ./schemas --print-info --clang-format \
   --cpp-out gen/cpp \
   --csharp-out gen/cs \
   --python-out gen/py
@@ -149,7 +149,7 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
 
 ## C++23 (`src/bistro/`)
 
-Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a single compact `constexpr` ROM-table interpreter with automatic schema-level compile-time feature pruning (~1.5 KB Flash for a single command, ~6.1 KB Flash for a 20-message protocol on Arm Cortex-M4F).
+Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a single compact `constexpr` ROM-table interpreter with automatic schema-level compile-time feature pruning (~1.5 KB Flash for a single command, ~6.1 KB Flash for a 20-message protocol on Arm Cortex-M4F). By default, `bistroc` reorders C++ struct members by descending alignment to eliminate internal padding without affecting wire order; pass `--strict-order` to preserve `.bistro` declaration order.
 
 ```cpp
 #include "sensor_node.bistro.hpp"

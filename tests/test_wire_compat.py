@@ -258,8 +258,8 @@ int main()
 
 	ok &= verify_vector( "weapon_typical",
 		WeaponStatus{{
-			.shot_counter = 42, .accel = std::nullopt, .battery = 0.5f, .charging = true,
-			.ammo = 17, .flags = 0, .last_shot_delta = 12, .values = {{}},
+			.accel = std::nullopt, .battery = 0.5f, .flags = 0, .last_shot_delta = 12,
+			.shot_counter = 42, .charging = true, .ammo = 17, .values = {{}},
 		}},
 		std::array<uint8_t, {len(v_weapon_typical)}>{{ {hex_array(v_weapon_typical)} }} );
 
@@ -271,16 +271,16 @@ int main()
 
 	ok &= verify_vector( "weapon_full",
 		WeaponStatus{{
-			.shot_counter = 255, .accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f,
-			.charging = true, .ammo = 200, .flags = 0xCAFEu, .last_shot_delta = 65535,
+			.accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .flags = 0xCAFEu, .last_shot_delta = 65535,
+			.shot_counter = 255, .charging = true, .ammo = 200,
 			.values = {{ {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_full)}>{{ {hex_array(v_weapon_full)} }} );
 
 	ok &= verify_vector( "weapon_opt_a",
 		WeaponStatus{{
-			.shot_counter = 1, .accel = std::nullopt, .battery = 0.0f, .charging = false,
-			.ammo = 0, .flags = 0, .last_shot_delta = 0,
+			.accel = std::nullopt, .battery = 0.0f, .flags = 0, .last_shot_delta = 0,
+			.shot_counter = 1, .charging = false, .ammo = 0,
 			.values = {{ {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_opt_a)}>{{ {hex_array(v_weapon_opt_a)} }} );
@@ -712,6 +712,140 @@ union bad_union {
                     "public BadEnum MyEnum;", "public BadStruct MyS;", "public struct BadUnion",
                     "BadUnit = 0", "BadPayload = 1", "FromBadUnit()", "FromBadPayload("]:
             assert sym in cs_out, f"C# should use PascalCase {sym!r}"
+
+        # Verify --clang-format: skips with warning when unavailable, runs -i when available
+        import os
+        cf_missing_out = tmp / "cf_missing"
+        env_no_cf = os.environ.copy()
+        env_no_cf["PATH"] = str(tmp / "empty_path")
+        (tmp / "empty_path").mkdir(exist_ok=True)
+        proc_no_cf = subprocess.run(
+            [
+                sys.executable, str(repo / "tools" / "bistroc.py"),
+                str(repo / "tests" / "schemas" / "commands.bistro"),
+                "-I", str(repo / "tests" / "schemas"),
+                "--cpp-out", str(cf_missing_out),
+                "--clang-format",
+            ],
+            capture_output=True,
+            text=True,
+            env=env_no_cf,
+            check=True,
+        )
+        assert "clang-format" in proc_no_cf.stderr and "warning:" in proc_no_cf.stderr
+        assert (cf_missing_out / "commands.bistro.hpp").is_file()
+
+        mock_bin = tmp / "mock_bin"
+        mock_bin.mkdir(exist_ok=True)
+        mock_cf = mock_bin / "clang-format"
+        mock_cf.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "assert sys.argv[1] == '-i'\n"
+            "for p in sys.argv[2:]:\n"
+            "    fp = Path(p)\n"
+            "    fp.write_text('// formatted\\n' + fp.read_text(encoding='utf-8'), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        mock_cf.chmod(0o755)
+        cf_present_out = tmp / "cf_present"
+        env_with_cf = os.environ.copy()
+        env_with_cf["PATH"] = f"{mock_bin}{os.pathsep}{env_with_cf.get('PATH', '')}"
+        proc_cf = subprocess.run(
+            [
+                sys.executable, str(repo / "tools" / "bistroc.py"),
+                str(repo / "tests" / "schemas" / "commands.bistro"),
+                "-I", str(repo / "tests" / "schemas"),
+                "--cpp-out", str(cf_present_out),
+                "--clang-format",
+            ],
+            capture_output=True,
+            text=True,
+            env=env_with_cf,
+            check=True,
+        )
+        assert proc_cf.stderr == "", f"Unexpected stderr with clang-format present: {proc_cf.stderr}"
+        assert (cf_present_out / "common.bistro.hpp").read_text(encoding="utf-8").startswith("// formatted\n")
+        assert (cf_present_out / "commands.bistro.hpp").read_text(encoding="utf-8").startswith("// formatted\n")
+
+        # Verify default padding-minimizing field reordering vs --strict-order (identical wire output!)
+        pad_schema = tmp / "padded.bistro"
+        pad_schema.write_text('''\
+syntax = "bistro1";
+package layout.test;
+
+message Padded {
+  bool a;
+  uint64 b;
+  bool c;
+  uint32 d;
+  bool e;
+  uint16 f;
+}
+''', encoding="utf-8")
+        pad_reord = tmp / "pad_reord"
+        pad_strict = tmp / "pad_strict"
+        pad_py = tmp / "pad_py"
+        subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(pad_schema),
+             "--cpp-out", str(pad_reord), "--python-out", str(pad_py)],
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(pad_schema),
+             "--cpp-out", str(pad_strict), "--strict-order"],
+            check=True,
+        )
+        sys.path.insert(0, str(pad_py))
+        import padded_bistro as pb_mod
+        pad_wire = pb_mod.Padded(a=True, b=0x1122334455667788, c=False, d=0x123456, e=True, f=500).encode()
+
+        for label, inc_dir, expected_size, init_expr in [
+            (
+                "reordered",
+                pad_reord,
+                24,
+                "{ .b = 0x1122334455667788ULL, .d = 0x123456u, .f = 500u, .a = true, .c = false, .e = true }",
+            ),
+            (
+                "strict_order",
+                pad_strict,
+                32,
+                "{ .a = true, .b = 0x1122334455667788ULL, .c = false, .d = 0x123456u, .e = true, .f = 500u }",
+            ),
+        ]:
+            src_p = tmp / f"check_{label}.cpp"
+            exe_p = tmp / f"check_{label}"
+            src_p.write_text(f'''\
+#include <array>
+#include <span>
+#include "padded.bistro.hpp"
+
+int main()
+{{
+	using layout::test::Padded;
+	static_assert( sizeof( Padded ) == {expected_size} );
+	const Padded tx{init_expr};
+	std::array<uint8_t, bistro::traits<Padded>::max_bytes> wire{{}};
+	const auto w = bistro::encode( tx, wire );
+	const std::array<uint8_t, {len(pad_wire)}> exp{{ {hex_array(pad_wire)} }};
+	if ( !w || *w != exp.size() )
+		return 1;
+	for ( size_t i = 0; i < exp.size(); ++i )
+		if ( wire[i] != exp[i] )
+			return 2;
+	Padded rx{{}};
+	const auto r = bistro::decode( exp, rx );
+	return ( r && *r == exp.size() && rx == tx ) ? 0 : 3;
+}}
+''', encoding="utf-8")
+            subprocess.run(
+                [args.cxx, "-std=c++23", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror",
+                 f"-I{repo / 'src'}", f"-I{inc_dir}", str(src_p), "-o", str(exe_p)],
+                check=True,
+            )
+            subprocess.run([str(exe_p)], check=True)
 
         return 0
     finally:
