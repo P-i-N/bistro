@@ -1,0 +1,4334 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Bistro Playground</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #111317;
+    --surface: #15181e;
+    --surface-2: #1b1f27;
+    --surface-3: #222731;
+    --border: #252a34;
+    --border-strong: #373f4e;
+    --fg: #e6eaf0;
+    --fg-muted: #8f99a8;
+    --fg-dim: #5e6776;
+
+    --accent: #3b82f6;
+    --accent-fg: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.12);
+    --accent-border: rgba(59, 130, 246, 0.45);
+
+    --warn: #d99b26;
+    --warn-soft: rgba(217, 155, 38, 0.12);
+    --err: #e55365;
+    --err-soft: rgba(229, 83, 101, 0.12);
+
+    --ctrl-bg: #1d212b;
+    --ctrl-border: #4b5568;
+    --ctrl-fg: #b4becd;
+
+    --pad-bg: repeating-linear-gradient(
+      -45deg,
+      rgba(148, 163, 184, 0.05),
+      rgba(148, 163, 184, 0.05) 3px,
+      rgba(148, 163, 184, 0.14) 3px,
+      rgba(148, 163, 184, 0.14) 6px
+    );
+
+    --syn-kw: #60a5fa;
+    --syn-type: #38bdf8;
+    --syn-num: #e5b567;
+    --syn-str: #6ee7b7;
+    --syn-cmt: #606978;
+    --syn-punct: #768091;
+    --syn-key: #e2e8f0;
+    --syn-ident: #cbd5e1;
+
+    --mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    --header-h: 44px;
+  }
+
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f7f8fa;
+    --surface-3: #edf0f5;
+    --border: #e3e7ee;
+    --border-strong: #c8d0dc;
+    --fg: #111827;
+    --fg-muted: #525e70;
+    --fg-dim: #8a94a6;
+
+    --accent: #2563eb;
+    --accent-fg: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.08);
+    --accent-border: rgba(37, 99, 235, 0.36);
+
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.09);
+    --err: #dc2626;
+    --err-soft: rgba(220, 38, 38, 0.08);
+
+    --ctrl-bg: #f1f4f9;
+    --ctrl-border: #94a3b8;
+    --ctrl-fg: #334155;
+
+    --pad-bg: repeating-linear-gradient(
+      -45deg,
+      rgba(100, 116, 139, 0.05),
+      rgba(100, 116, 139, 0.05) 3px,
+      rgba(100, 116, 139, 0.14) 3px,
+      rgba(100, 116, 139, 0.14) 6px
+    );
+
+    --syn-kw: #1d4ed8;
+    --syn-type: #0369a1;
+    --syn-num: #b45309;
+    --syn-str: #047857;
+    --syn-cmt: #94a3b8;
+    --syn-punct: #64748b;
+    --syn-key: #0f172a;
+    --syn-ident: #1e293b;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 99px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--fg-dim);
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  /* ==================== Top Bar ==================== */
+  .topbar {
+    height: var(--header-h);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .wordmark {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: -0.015em;
+    color: var(--fg);
+  }
+
+  .sep-v {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  .ctrl-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+
+  select, button {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--fg);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 0 8px;
+    height: 26px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: border-color 0.12s, background 0.12s, color 0.12s;
+  }
+  select {
+    background: var(--surface-2);
+    padding-right: 20px;
+  }
+  select:hover, button:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .btn-plain {
+    border-color: transparent;
+    color: var(--fg-muted);
+    padding: 0 6px;
+  }
+  .btn-plain:hover {
+    border-color: transparent;
+    background: var(--surface-2);
+    color: var(--fg);
+  }
+
+  .hash-btn {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    border-color: transparent;
+    padding: 0 7px;
+  }
+  .hash-btn:hover {
+    color: var(--fg);
+    background: var(--surface-2);
+    border-color: transparent;
+  }
+  .hash-btn.is-err {
+    color: var(--err);
+    background: var(--err-soft);
+  }
+
+  .seg-inline {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    overflow: hidden;
+    height: 24px;
+  }
+  .seg-inline button {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    padding: 0 8px;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    background: transparent;
+  }
+  .seg-inline button + button {
+    border-left: 1px solid var(--border);
+  }
+  .seg-inline button:hover {
+    color: var(--fg);
+    background: var(--surface-2);
+  }
+  .seg-inline button.active {
+    background: var(--surface-3);
+    color: var(--fg);
+    font-weight: 600;
+  }
+
+  /* ==================== Split Workbench ==================== */
+  .workbench {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .pane-left {
+    width: 42%;
+    min-width: 320px;
+    max-width: 65%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+  }
+
+  .splitter-v {
+    width: 5px;
+    margin-left: -3px;
+    margin-right: -2px;
+    cursor: col-resize;
+    z-index: 10;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .splitter-v::after {
+    content: "";
+    position: absolute;
+    inset: 0 2px;
+    background: transparent;
+    transition: background 0.12s;
+  }
+  .splitter-v:hover::after,
+  .splitter-v.dragging::after { background: var(--accent); }
+
+  .splitter-h {
+    height: 5px;
+    margin-top: -2px;
+    margin-bottom: -3px;
+    cursor: row-resize;
+    z-index: 10;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .splitter-h::after {
+    content: "";
+    position: absolute;
+    inset: 2px 0;
+    background: transparent;
+    transition: background 0.12s;
+  }
+  .splitter-h:hover::after,
+  .splitter-h.dragging::after { background: var(--accent); }
+
+  .pane-right {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    overflow: hidden;
+  }
+
+  /* ==================== Left Editor Panes ==================== */
+  .editor-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 140px;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  #schemaPane {
+    height: 54%;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  #payloadPane {
+    flex: 1;
+    min-height: 160px;
+  }
+
+  .pane-bar {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .pane-bar-left, .pane-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .pane-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  /* Code Editor with Fixed Vertical Gutter */
+  .code-editor {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    background: var(--surface);
+    overflow: hidden;
+  }
+
+  .code-gutter {
+    width: 40px;
+    flex-shrink: 0;
+    padding: 12px 9px 12px 0;
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 20px;
+    white-space: pre;
+    color: var(--fg-dim);
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+    user-select: none;
+  }
+  .code-gutter .ln {
+    display: block;
+    height: 20px;
+  }
+  .code-gutter .ln.ln-err {
+    color: var(--err);
+    font-weight: 700;
+    background: var(--err-soft);
+    margin-right: -9px;
+    padding-right: 9px;
+  }
+
+  .code-stage {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .code-highlight,
+  .code-textarea {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 20px;
+    letter-spacing: 0;
+    tab-size: 2;
+    -moz-tab-size: 2;
+    white-space: pre;
+    word-wrap: normal;
+    overflow-wrap: normal;
+    border: 0;
+    box-sizing: border-box;
+  }
+
+  .code-highlight {
+    pointer-events: none;
+    overflow: hidden;
+    color: var(--syn-ident);
+    z-index: 1;
+  }
+  .code-highlight code {
+    font-family: inherit;
+    font-size: inherit;
+    line-height: inherit;
+    display: block;
+    padding-bottom: 24px;
+  }
+
+  .code-textarea {
+    width: 100%;
+    height: 100%;
+    resize: none;
+    outline: none;
+    background: transparent;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    caret-color: var(--fg);
+    overflow: auto;
+    z-index: 2;
+  }
+  .code-textarea::selection {
+    background: rgba(59, 130, 246, 0.28);
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .tok-kw { color: var(--syn-kw); font-weight: 500; }
+  .tok-type { color: var(--syn-type); }
+  .tok-num { color: var(--syn-num); }
+  .tok-str { color: var(--syn-str); }
+  .tok-cmt { color: var(--syn-cmt); }
+  .tok-key { color: var(--syn-key); }
+  .tok-punct { color: var(--syn-punct); }
+
+  /* Type Selector Strip */
+  .type-strip {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 12px;
+    background: var(--surface-2);
+    border-top: 1px solid var(--border);
+  }
+  .type-chip {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-muted);
+    gap: 4px;
+  }
+  .type-chip:hover {
+    background: var(--surface-3);
+    border-color: transparent;
+    color: var(--fg);
+  }
+  .type-chip.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+  .type-chip.is-enum {
+    cursor: default;
+    color: var(--fg-dim);
+  }
+  .type-chip.is-enum:hover {
+    background: transparent;
+    color: var(--fg-dim);
+  }
+  .type-chip .chip-meta {
+    opacity: 0.65;
+    font-size: 10.5px;
+  }
+
+  /* Inline Error */
+  .inline-error {
+    display: none;
+    flex-shrink: 0;
+    padding: 8px 12px;
+    background: var(--err-soft);
+    border-top: 1px solid color-mix(in srgb, var(--err) 35%, transparent);
+    color: var(--err);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .inline-error.visible { display: block; }
+
+  /* Hex Decode Panel */
+  .hex-decode-wrap {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .hex-decode-wrap.active { display: flex; }
+
+  .hex-input-area {
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .hex-input-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+  .hex-textarea {
+    width: 100%;
+    height: 60px;
+    resize: none;
+    padding: 8px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--fg);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    outline: none;
+  }
+  .hex-textarea:focus { border-color: var(--accent); }
+
+  .decoded-output-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .decoded-output-hdr {
+    padding: 7px 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .decoded-pre {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 12px 14px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--fg);
+  }
+
+  /* ==================== Right Inspection Canvas ==================== */
+  /* Clean Underline Instance Tabs */
+  .instance-bar {
+    display: none;
+    flex-shrink: 0;
+    align-items: stretch;
+    gap: 2px;
+    padding: 0 20px;
+    height: 36px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .instance-bar.visible { display: flex; }
+
+  .inst-tab {
+    height: 100%;
+    padding: 0 10px;
+    border: none;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    gap: 6px;
+  }
+  .inst-tab:hover {
+    background: transparent;
+    border-color: transparent;
+    color: var(--fg);
+  }
+  .inst-tab.active {
+    color: var(--fg);
+    font-weight: 600;
+    border-bottom-color: var(--accent);
+    background: transparent;
+  }
+  .inst-size {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-dim);
+  }
+  .inst-tab.active .inst-size { color: var(--accent-fg); }
+  .inst-size.is-err { color: var(--err); }
+
+  /* Error Banner in Right Pane */
+  .viz-error-banner {
+    display: none;
+    flex-shrink: 0;
+    padding: 9px 20px;
+    background: var(--err-soft);
+    border-bottom: 1px solid color-mix(in srgb, var(--err) 35%, transparent);
+    color: var(--err);
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .viz-error-banner.visible { display: flex; }
+
+  /* Flat Scrollable Canvas (No Nested Cards!) */
+  .viz-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 24px;
+  }
+  .viz-scroll.is-stale {
+    opacity: 0.3;
+    pointer-events: none;
+    filter: grayscale(0.4);
+  }
+
+  .viz-section {
+    padding: 20px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .viz-section:last-child {
+    border-bottom: none;
+    padding-bottom: 24px;
+  }
+
+  .sec-hdr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .sec-hdr-left, .sec-hdr-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--fg);
+    margin: 0;
+  }
+  .sec-meta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+  .sec-meta strong {
+    color: var(--fg);
+    font-weight: 600;
+  }
+  .mode-forced {
+    color: var(--warn);
+    font-weight: 600;
+  }
+
+  /* ==================== Bit-Stream (Flat Grouped Strips) ==================== */
+  .stream-tape {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px 10px;
+    align-items: flex-start;
+  }
+
+  .seg-group {
+    display: flex;
+    flex-direction: column;
+    padding-top: 6px;
+    border-top: 2px solid var(--seg-line, var(--border-strong));
+    cursor: pointer;
+    transition: opacity 0.12s;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .seg-group.is-ctrl {
+    border-top-style: dashed;
+    border-top-color: var(--ctrl-border);
+  }
+  .seg-group.is-pad {
+    border-top-style: dotted;
+    border-top-color: var(--border-strong);
+  }
+  .seg-group.dimmed { opacity: 0.25; }
+  .seg-group.active .seg-name { text-decoration: underline; text-underline-offset: 2px; }
+
+  .seg-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .seg-name {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 170px;
+  }
+  .seg-group.is-ctrl .seg-name { color: var(--ctrl-fg); }
+  .seg-group.is-pad .seg-name { color: var(--fg-dim); }
+  .seg-width {
+    font-size: 10px;
+    color: var(--fg-dim);
+    white-space: nowrap;
+  }
+
+  .seg-bits {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  .bit-cell {
+    width: 22px;
+    height: 28px;
+    border-radius: 3px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 12px;
+    background: var(--seg-bg, var(--surface-2));
+    color: var(--fg);
+    position: relative;
+    user-select: none;
+  }
+  .seg-group.is-ctrl .bit-cell {
+    background: var(--ctrl-bg);
+    color: var(--ctrl-fg);
+    border: 1px dashed color-mix(in srgb, var(--ctrl-border) 55%, transparent);
+  }
+  .seg-group.is-pad .bit-cell {
+    background: var(--pad-bg);
+    color: var(--fg-dim);
+    border: 1px solid var(--border);
+  }
+  .bit-cell.byte-start::before {
+    content: "";
+    position: absolute;
+    left: -3px;
+    top: 2px;
+    bottom: 2px;
+    width: 2px;
+    background: var(--accent);
+    border-radius: 1px;
+  }
+  .bit-cell.bit-hl {
+    outline: 2px solid var(--fg);
+    outline-offset: -1px;
+    z-index: 2;
+  }
+  .bit-idx {
+    font-size: 8.5px;
+    font-weight: 500;
+    color: var(--fg-dim);
+    line-height: 1;
+    margin-top: 1px;
+  }
+  .mask-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 99px;
+    position: absolute;
+    top: 2px;
+    right: 2px;
+  }
+
+  .seg-val {
+    margin-top: 4px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 200px;
+  }
+
+  /* ==================== Wire Bytes (Flat Grid) ==================== */
+  .hex-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .hex-byte-btn {
+    height: 22px;
+    padding: 0 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    background: var(--surface-2);
+    border: 1px solid transparent;
+    border-radius: 4px;
+  }
+  .hex-byte-btn:hover,
+  .hex-byte-btn.hl {
+    color: var(--accent-fg);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .bytes-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+    gap: 14px 16px;
+  }
+  .byte-block {
+    padding: 2px 0;
+  }
+  .byte-block-hdr {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .byte-idx { color: var(--fg-muted); font-weight: 600; }
+  .byte-bin { color: var(--fg-dim); }
+  .byte-hex { font-weight: 700; color: var(--fg); }
+  .byte-block.byte-hl .byte-idx,
+  .byte-block.byte-hl .byte-hex { color: var(--accent-fg); }
+
+  .byte-cells {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 2px;
+  }
+  .pbit {
+    height: 32px;
+    border-radius: 3px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: opacity 0.1s;
+    user-select: none;
+    position: relative;
+  }
+  .pbit.is-ctrl {
+    background: var(--ctrl-bg) !important;
+    border: 1px dashed var(--ctrl-border) !important;
+    color: var(--ctrl-fg) !important;
+  }
+  .pbit.is-pad {
+    background: var(--pad-bg) !important;
+    border: 1px solid var(--border) !important;
+    color: var(--fg-dim) !important;
+  }
+  .pbit.dimmed { opacity: 0.22; }
+  .pbit.active {
+    outline: 2px solid var(--fg);
+    outline-offset: -1px;
+    z-index: 2;
+  }
+  .pbit-v { font-size: 12px; font-weight: 700; line-height: 1.1; }
+  .pbit-b { font-size: 8.5px; opacity: 0.65; line-height: 1; }
+
+  /* ==================== Breakdown Table (Flat Hairline Rules) ==================== */
+  .legend-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sw {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .sw-ctrl { background: var(--ctrl-bg); border: 1px dashed var(--ctrl-border); }
+  .sw-data { background: #38bdf8; }
+  .sw-pad { background: var(--pad-bg); border: 1px solid var(--border-strong); }
+
+  table.breakdown {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 12px;
+  }
+  table.breakdown col.c-field { width: 20%; }
+  table.breakdown col.c-role  { width: 9%; }
+  table.breakdown col.c-type  { width: 21%; }
+  table.breakdown col.c-bits  { width: 14%; }
+  table.breakdown col.c-wire  { width: 13%; }
+  table.breakdown col.c-val   { width: 23%; }
+
+  table.breakdown th {
+    text-align: left;
+    padding: 0 8px 8px 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg-dim);
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.breakdown td {
+    padding: 7px 8px 7px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    vertical-align: middle;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  table.breakdown tbody tr:last-child td { border-bottom: none; }
+  table.breakdown tbody tr {
+    cursor: pointer;
+    transition: background 0.1s;
+  }
+  table.breakdown tbody tr:hover,
+  table.breakdown tbody tr.active {
+    background: var(--accent-soft);
+  }
+  table.breakdown tr.omitted-row { opacity: 0.58; }
+
+  .field-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 2px;
+    display: inline-block;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .role-label {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+  .role-label.is-ctrl { color: var(--ctrl-fg); }
+
+  /* ==================== Contextual Status / Inspector Footer ==================== */
+  .status-footer {
+    height: 34px;
+    flex-shrink: 0;
+    padding: 0 24px;
+    background: var(--surface-2);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .status-left, .status-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .status-strong { color: var(--fg); font-weight: 600; }
+  .status-accent { color: var(--accent-fg); }
+  .pin-label {
+    color: var(--warn);
+    font-weight: 600;
+  }
+
+  /* ==================== Responsive (< 960px) ==================== */
+  @media (max-width: 960px) {
+    body { height: auto; overflow: auto; }
+    .workbench { flex-direction: column; overflow: visible; }
+    .pane-left {
+      width: 100% !important;
+      max-width: none;
+      min-width: 0;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+    #schemaPane { height: 300px !important; }
+    #payloadPane { height: 260px; flex: none; }
+    .splitter-v, .splitter-h { display: none; }
+    .pane-right { overflow: visible; }
+    .viz-scroll { overflow: visible; padding: 0 16px; }
+    .status-footer { padding: 0 16px; }
+    table.breakdown { table-layout: auto; }
+    .table-wrap { overflow-x: auto; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <span class="wordmark">Bistro</span>
+    <span class="sep-v"></span>
+    <label class="ctrl-label">
+      Preset
+      <select id="presetSelect" aria-label="Schema preset">
+        <option value="sensor">Sensor Node</option>
+        <option value="weapon">Weapon Telemetry</option>
+        <option value="varints">Varints &amp; M=1 Mask</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="topbar-right">
+    <button type="button" id="schemaHashBtn" class="hash-btn" title="Copy canonical SchemaHash">Hash —</button>
+    <span class="sep-v"></span>
+    <button type="button" id="themeBtn" class="btn-plain" aria-label="Toggle color theme">Light</button>
+  </div>
+</header>
+
+<main class="workbench" id="workbench">
+  <!-- LEFT: Schema & Payload -->
+  <section class="pane-left" id="paneLeft">
+    <div class="editor-pane" id="schemaPane">
+      <div class="pane-bar">
+        <div class="pane-bar-left">
+          <span class="pane-title">Schema</span>
+        </div>
+        <div class="pane-bar-right"></div>
+      </div>
+
+      <div class="code-editor">
+        <div class="code-gutter" id="schemaGutter" aria-hidden="true"></div>
+        <div class="code-stage">
+          <pre class="code-highlight" id="schemaHighlight" aria-hidden="true"><code></code></pre>
+          <textarea id="schemaInput" class="code-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off" aria-label="Bistro schema"></textarea>
+        </div>
+      </div>
+
+      <div id="schemaError" class="inline-error"></div>
+      <div class="type-strip" id="schemaTypesBar"></div>
+    </div>
+
+    <div class="splitter-h" id="splitterH"></div>
+
+    <div class="editor-pane" id="payloadPane">
+      <div class="pane-bar">
+        <div class="pane-bar-left">
+          <div class="seg-inline" id="payloadModeGroup">
+            <button type="button" class="active" data-pmode="encode">JS</button>
+            <button type="button" data-pmode="decode">Hex</button>
+          </div>
+          <label class="ctrl-label">
+            Type
+            <select id="rootTypeSelect" aria-label="Root type"></select>
+          </label>
+        </div>
+        <div class="pane-bar-right">
+          <button type="button" class="btn-plain" id="sampleBtn" title="Generate sample for selected type">Sample</button>
+        </div>
+      </div>
+
+      <div class="code-editor" id="jsEditorWrap">
+        <div class="code-gutter" id="jsGutter" aria-hidden="true"></div>
+        <div class="code-stage">
+          <pre class="code-highlight" id="jsHighlight" aria-hidden="true"><code></code></pre>
+          <textarea id="jsInput" class="code-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off" aria-label="Message instances"></textarea>
+        </div>
+      </div>
+
+      <div class="hex-decode-wrap" id="hexDecodeWrap">
+        <div class="hex-input-area">
+          <div class="hex-input-row">
+            <span>Wire bytes for <strong id="decodeTypeLabel" style="color:var(--fg);"></strong></span>
+            <button type="button" class="btn-plain" id="useEncodedHexBtn">Use encoded</button>
+          </div>
+          <textarea id="hexInput" class="hex-textarea" spellcheck="false" placeholder="5D 41"></textarea>
+        </div>
+        <div class="decoded-output-wrap">
+          <div class="decoded-output-hdr">
+            <span>Decoded value</span>
+            <span id="decodeMeta" style="font-family:var(--mono);font-weight:400;"></span>
+          </div>
+          <pre id="decodedPre" class="decoded-pre"></pre>
+        </div>
+      </div>
+
+      <div id="payloadError" class="inline-error"></div>
+    </div>
+  </section>
+
+  <div class="splitter-v" id="splitterV"></div>
+
+  <!-- RIGHT: Wire Inspection Canvas -->
+  <section class="pane-right">
+    <div id="instanceBar" class="instance-bar"></div>
+
+    <div id="vizErrorBanner" class="viz-error-banner">
+      <span id="vizErrorText"></span>
+      <button type="button" id="vizFixSampleBtn" style="display:none;">Generate sample</button>
+    </div>
+
+    <div class="viz-scroll" id="vizScroll">
+      <!-- 1. Bit-Stream -->
+      <section class="viz-section">
+        <div class="sec-hdr">
+          <div class="sec-hdr-left">
+            <h2 class="sec-title">Bit-Stream</h2>
+            <span class="sec-meta" id="streamSummary"></span>
+          </div>
+          <div class="sec-hdr-right">
+            <div class="seg-inline" id="modeOverrideGroup">
+              <button type="button" class="active" data-mode="auto">Auto</button>
+              <button type="button" data-mode="mode0">Force Mode 0</button>
+            </div>
+          </div>
+        </div>
+        <div class="stream-tape" id="streamTape"></div>
+      </section>
+
+      <!-- 2. Wire Bytes -->
+      <section class="viz-section">
+        <div class="sec-hdr">
+          <div class="sec-hdr-left">
+            <h2 class="sec-title">Wire Bytes</h2>
+            <div class="hex-inline" id="hexBytesStrip"></div>
+          </div>
+          <div class="sec-hdr-right">
+            <button type="button" class="btn-plain" id="copyHexBtn">Copy hex</button>
+            <button type="button" class="btn-plain" id="copyCppBtn">Copy C++</button>
+            <div class="seg-inline" id="byteBitOrderGroup">
+              <button type="button" class="active" data-order="lsb">b0 → b7</button>
+              <button type="button" data-order="msb">b7 → b0</button>
+            </div>
+          </div>
+        </div>
+        <div class="bytes-grid" id="bytesGrid"></div>
+      </section>
+
+      <!-- 3. Breakdown -->
+      <section class="viz-section">
+        <div class="sec-hdr">
+          <div class="sec-hdr-left">
+            <h2 class="sec-title">Breakdown</h2>
+            <span class="sec-meta" id="breakdownMeta"></span>
+          </div>
+          <div class="sec-hdr-right">
+            <span class="legend-inline">
+              <span class="legend-item"><span class="sw sw-ctrl"></span>Control</span>
+              <span class="legend-item"><span class="sw sw-data"></span>Data</span>
+              <span class="legend-item"><span class="sw sw-pad"></span>Pad</span>
+            </span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="breakdown">
+            <colgroup>
+              <col class="c-field" />
+              <col class="c-role" />
+              <col class="c-type" />
+              <col class="c-bits" />
+              <col class="c-wire" />
+              <col class="c-val" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Field</th>
+                <th>Role</th>
+                <th>Type</th>
+                <th>Bits</th>
+                <th>Wire</th>
+                <th>Value</th>
+              </tr>
+            </thead>
+            <tbody id="breakdownBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <footer class="status-footer" id="statusFooter">
+      <div class="status-left" id="inspLeft"></div>
+      <div class="status-right" id="inspRight"></div>
+    </footer>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* ============================================================================
+ * 1. BISTRO v1 Compiler, Serializer & Strict Decoder (SPEC.md Exact)
+ * ========================================================================== */
+
+const VARINT_BYTES = { uint16: 2, int16: 2, uint32: 4, int32: 4, uint64: 8, int64: 8 };
+const FLOAT_BITS = { float16: 16, float: 32, double: 64 };
+const RESERVED_BASES = new Set(["bool", "uint8", "int8", "bytes", ...Object.keys(VARINT_BYTES), ...Object.keys(FLOAT_BITS)]);
+const KEYWORDS = new Set(["syntax", "package", "import", "const", "enum", "struct", "message", "union", "optional"]);
+
+function ceilLog2(n) {
+  if (n <= 1) return 0;
+  return (n - 1).toString(2).length;
+}
+
+function parseFixedPrim(base) {
+  const m = /^(ubits|sbits|unorm|snorm)(\d+)$/.exec(base);
+  return m ? { kind: m[1], width: Number(m[2]) } : null;
+}
+
+function isBuiltinBase(base) {
+  return RESERVED_BASES.has(base) || parseFixedPrim(base) !== null;
+}
+
+function fnv1a32(str) {
+  const bytes = new TextEncoder().encode(str);
+  let h = 0x811C9DC5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function hex32(u) {
+  return "0x" + (u >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+const _fBuf = new ArrayBuffer(8);
+const _fView = new DataView(_fBuf);
+
+function f32ToBits(v) { _fView.setFloat32(0, v, true); return _fView.getUint32(0, true); }
+function bitsToF32(u) { _fView.setUint32(0, u >>> 0, true); return _fView.getFloat32(0, true); }
+function f64ToBits(v) { _fView.setFloat64(0, v, true); return _fView.getBigUint64(0, true); }
+function bitsToF64(u) { _fView.setBigUint64(0, BigInt.asUintN(64, u), true); return _fView.getFloat64(0, true); }
+
+function floatToF16Bits(val) {
+  const x = f32ToBits(val);
+  const sign = (x >>> 16) & 0x8000;
+  const exp = (x >>> 23) & 0xFF;
+  const frac = x & 0x7FFFFF;
+  if (exp === 0xFF) {
+    if (frac === 0) return sign | 0x7C00;
+    let nanFrac = frac >>> 13;
+    if (nanFrac === 0) nanFrac = 1;
+    return sign | 0x7E00 | nanFrac;
+  }
+  const newExp = exp - 112;
+  if (newExp >= 31) return sign | 0x7C00;
+  if (newExp <= 0) {
+    if (newExp < -10) return sign;
+    const sig = 0x800000 | frac;
+    const shift = 14 - newExp;
+    const halfBit = 1 << (shift - 1);
+    const remMask = (1 << shift) - 1;
+    let mant = sig >>> shift;
+    const rem = sig & remMask;
+    if (rem > halfBit || (rem === halfBit && (mant & 1) !== 0)) mant++;
+    return (sign | mant) & 0xFFFF;
+  }
+  let mant = frac >>> 13;
+  const rem = frac & 0x1FFF;
+  if (rem > 0x1000 || (rem === 0x1000 && (mant & 1) !== 0)) {
+    mant++;
+    if (mant === 0x400) {
+      if (newExp + 1 >= 31) return sign | 0x7C00;
+      return (sign | ((newExp + 1) << 10)) & 0xFFFF;
+    }
+  }
+  return (sign | (newExp << 10) | mant) & 0xFFFF;
+}
+
+function f16BitsToFloat(h) {
+  const sign = ((h & 0x8000) << 16) >>> 0;
+  const exp = (h >>> 10) & 0x1F;
+  const frac = h & 0x3FF;
+  if (exp === 0) {
+    if (frac === 0) return bitsToF32(sign);
+    const clz = Math.clz32(frac);
+    const shift = clz - 21;
+    const m = (frac << shift) & 0x3FF;
+    const e = 113 - shift;
+    return bitsToF32((sign | (e << 23) | (m << 13)) >>> 0);
+  }
+  if (exp === 31) {
+    if (frac === 0) return bitsToF32((sign | 0x7F800000) >>> 0);
+    return bitsToF32((sign | 0x7FC00000 | (frac << 13)) >>> 0);
+  }
+  return bitsToF32((sign | ((exp + 112) << 23) | (frac << 13)) >>> 0);
+}
+
+function quantizeUnormBits(absBits, width) {
+  if (absBits > 0x3F800000) return -1;
+  const m = (1 << width) - 1;
+  if (absBits === 0x3F800000) return m;
+  const exp = absBits >>> 23;
+  if (exp <= 101) return 0;
+  const sig = 0x800000 | (absBits & 0x7FFFFF);
+  const shift = BigInt(150 - exp);
+  const prod = BigInt(sig) * BigInt(m) + (1n << (shift - 1n));
+  return Number(prod >> shift);
+}
+
+function signExtendBigInt(val, width) {
+  const w = BigInt(width);
+  const signBit = 1n << (w - 1n);
+  return (val & signBit) !== 0n ? val - (1n << w) : val;
+}
+
+function bigIntToJsVal(bi) {
+  return bi >= BigInt(Number.MIN_SAFE_INTEGER) && bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi;
+}
+
+class BistroCompileError extends Error {
+  constructor(msg, loc) {
+    super(loc ? `Line ${loc.line}:${loc.col}: ${msg}` : msg);
+    this.loc = loc || null;
+  }
+}
+
+function tokenizeBistro(text) {
+  const tokens = [];
+  let i = 0, line = 1, col = 1;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r") { i++; col++; }
+    else if (ch === "\n") { i++; line++; col = 1; }
+    else if (ch === "/" && text[i + 1] === "/") {
+      i += 2; col += 2;
+      while (i < n && text[i] !== "\n") { i++; col++; }
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const startLoc = { line, col };
+      i += 2; col += 2;
+      while (i + 1 < n && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") { line++; col = 1; } else col++;
+        i++;
+      }
+      if (i + 1 >= n) throw new BistroCompileError("Unterminated block comment", startLoc);
+      i += 2; col += 2;
+    } else if (ch === "." && text[i + 1] === ".") {
+      tokens.push({ kind: "DOTDOT", value: "..", loc: { line, col } });
+      i += 2; col += 2;
+    } else if (";.:={}[]-".includes(ch)) {
+      tokens.push({ kind: ch, value: ch, loc: { line, col } });
+      i++; col++;
+    } else if (ch === '"') {
+      const startLoc = { line, col };
+      i++; col++;
+      let buf = "";
+      while (i < n && text[i] !== '"') {
+        if (text[i] === "\n") throw new BistroCompileError("Unterminated string literal", startLoc);
+        if (text[i] === "\\" && i + 1 < n) { i++; col++; }
+        buf += text[i]; i++; col++;
+      }
+      if (i >= n) throw new BistroCompileError("Unterminated string literal", startLoc);
+      i++; col++;
+      tokens.push({ kind: "STRING", value: buf, loc: startLoc });
+    } else if (ch >= "0" && ch <= "9") {
+      const startLoc = { line, col };
+      let j = i;
+      if (ch === "0" && (text[i + 1] === "x" || text[i + 1] === "X")) {
+        j += 2;
+        while (j < n && /[0-9a-fA-F_]/.test(text[j])) j++;
+      } else {
+        while (j < n && /[0-9_]/.test(text[j])) j++;
+      }
+      tokens.push({ kind: "INT", value: text.slice(i, j), loc: startLoc });
+      col += j - i; i = j;
+    } else if (/[A-Za-z_]/.test(ch)) {
+      const startLoc = { line, col };
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(text[j])) j++;
+      tokens.push({ kind: "IDENT", value: text.slice(i, j), loc: startLoc });
+      col += j - i; i = j;
+    } else {
+      throw new BistroCompileError(`Unexpected character '${ch}'`, { line, col });
+    }
+  }
+  tokens.push({ kind: "EOF", value: "", loc: { line, col } });
+  return tokens;
+}
+
+function compileBistroSchema(text) {
+  const tokens = tokenizeBistro(text);
+  let pos = 0;
+  const peek = (off = 0) => tokens[Math.min(pos + off, tokens.length - 1)];
+  const advance = () => tokens[pos < tokens.length - 1 ? pos++ : pos];
+  const expect = (kind, val = null) => {
+    const tok = peek();
+    if (tok.kind !== kind || (val !== null && tok.value !== val)) {
+      throw new BistroCompileError(`Expected ${val ? `'${val}'` : kind}, got '${tok.value || tok.kind}'`, tok.loc);
+    }
+    return advance();
+  };
+  const parseBigUInt = () => {
+    const tok = expect("INT");
+    try { return { val: BigInt(tok.value.replace(/_/g, "")), loc: tok.loc }; }
+    catch { throw new BistroCompileError(`Invalid integer literal '${tok.value}'`, tok.loc); }
+  };
+  const parseBigInt = () => {
+    let neg = false;
+    const loc = peek().loc;
+    if (peek().kind === "-") { advance(); neg = true; }
+    const u = parseBigUInt();
+    return { val: neg ? -u.val : u.val, loc: neg ? loc : u.loc };
+  };
+  const parseQualIdent = () => {
+    const first = expect("IDENT");
+    const parts = [first.value];
+    while (peek().kind === ".") { advance(); parts.push(expect("IDENT").value); }
+    return { name: parts.join("."), loc: first.loc };
+  };
+  const expectDeclName = (kind) => {
+    const tok = expect("IDENT");
+    if (KEYWORDS.has(tok.value) || isBuiltinBase(tok.value)) {
+      throw new BistroCompileError(`Invalid ${kind} name '${tok.value}' (reserved keyword or built-in type)`, tok.loc);
+    }
+    return tok;
+  };
+  const parseType = () => {
+    let optional = false;
+    let loc = peek().loc;
+    if (peek().kind === "IDENT" && peek().value === "optional") {
+      advance();
+      optional = true;
+      if (peek().kind === "IDENT" && peek().value === "optional") {
+        throw new BistroCompileError("Nested 'optional' is not allowed", peek().loc);
+      }
+    }
+    const q = parseQualIdent();
+    if (!optional) loc = q.loc;
+    let arrayKind = "none", arraySize = null, boundRef = null, boundLoc = null;
+    if (peek().kind === "[") {
+      advance();
+      if (peek().kind === "DOTDOT") { advance(); arrayKind = "bounded"; }
+      else { arrayKind = "fixed"; }
+      if (peek().kind === "INT" || peek().kind === "-") {
+        const b = parseBigInt();
+        arraySize = Number(b.val);
+        boundLoc = b.loc;
+      } else {
+        const r = parseQualIdent();
+        boundRef = r.name;
+        boundLoc = r.loc;
+      }
+      expect("]");
+    }
+    return { base: q.name, rawBase: q.name, arrayKind, arraySize, boundRef, boundLoc, optional, loc, resolved: null };
+  };
+
+  expect("IDENT", "syntax");
+  expect("=");
+  const syn = expect("STRING");
+  if (syn.value !== "bistro1") throw new BistroCompileError(`Unsupported syntax '${syn.value}' (expected 'bistro1')`, syn.loc);
+  expect(";");
+
+  expect("IDENT", "package");
+  let curPkg = parseQualIdent().name;
+  expect(";");
+
+  const decls = [];
+  const consts = [];
+
+  while (peek().kind !== "EOF") {
+    const tok = peek();
+    if (tok.kind === "IDENT" && tok.value === "import") {
+      advance();
+      const s = expect("STRING");
+      expect(";");
+      throw new BistroCompileError(`External import "${s.value}" is not available in single-file mode; paste imported declarations directly`, s.loc);
+    } else if (tok.kind === "IDENT" && tok.value === "package") {
+      advance();
+      curPkg = parseQualIdent().name;
+      expect(";");
+    } else if (tok.kind === "IDENT" && tok.value === "const") {
+      const kw = advance();
+      const nameTok = expectDeclName("const");
+      expect("=");
+      const iv = parseBigInt();
+      expect(";");
+      consts.push({ kind: "const", name: nameTok.value, fqn: `${curPkg}.${nameTok.value}`, package: curPkg, value: iv.val, loc: kw.loc });
+    } else if (tok.kind === "IDENT" && tok.value === "enum") {
+      const kw = advance();
+      const nameTok = expectDeclName("enum");
+      expect(":");
+      const wTok = expect("IDENT");
+      const rb = wTok.value;
+      let baseType, width;
+      if (rb === "uint8") { baseType = "ubits8"; width = 8; }
+      else if (rb === "int8") { baseType = "sbits8"; width = 8; }
+      else if (rb in VARINT_BYTES) { baseType = rb; width = VARINT_BYTES[rb] * 8; }
+      else {
+        const fp = parseFixedPrim(rb);
+        if (fp && fp.kind === "ubits" && fp.width >= 1 && fp.width <= 64) { baseType = rb; width = fp.width; }
+        else if (fp && fp.kind === "sbits" && fp.width >= 2 && fp.width <= 64) { baseType = rb; width = fp.width; }
+        else throw new BistroCompileError(`Invalid enum underlying type '${rb}'`, wTok.loc);
+      }
+      expect("{");
+      const items = [];
+      while (peek().kind !== "}") {
+        const itTok = expect("IDENT");
+        if (KEYWORDS.has(itTok.value)) throw new BistroCompileError(`Reserved keyword '${itTok.value}'`, itTok.loc);
+        expect("=");
+        const iv = parseBigInt();
+        expect(";");
+        items.push({ name: itTok.value, value: iv.val, loc: itTok.loc });
+      }
+      expect("}");
+      const isSigned = baseType.startsWith("sbits") || baseType.startsWith("int");
+      const isVarint = baseType in VARINT_BYTES;
+      decls.push({
+        kind: "enum", name: nameTok.value, fqn: `${curPkg}.${nameTok.value}`, package: curPkg,
+        baseType, rawBaseType: rb, width, isSigned, isVarint, items, loc: kw.loc,
+        maxBits: isVarint ? (VARINT_BYTES[baseType] - 1) + VARINT_BYTES[baseType] * 8 : width,
+      });
+    } else if (tok.kind === "IDENT" && (tok.value === "struct" || tok.value === "message")) {
+      const dkind = advance().value;
+      const nameTok = expectDeclName(dkind);
+      expect("{");
+      const fields = [];
+      while (peek().kind !== "}") {
+        const t = parseType();
+        const fTok = expect("IDENT");
+        if (KEYWORDS.has(fTok.value)) throw new BistroCompileError(`Field name '${fTok.value}' is a reserved keyword`, fTok.loc);
+        expect(";");
+        fields.push({ name: fTok.value, type: t, loc: fTok.loc, maskable: false, maskIndex: null, zeroBits: 0 });
+      }
+      expect("}");
+      decls.push({ kind: dkind, name: nameTok.value, fqn: `${curPkg}.${nameTok.value}`, package: curPkg, fields, loc: tok.loc });
+    } else if (tok.kind === "IDENT" && tok.value === "union") {
+      const kw = advance();
+      const nameTok = expectDeclName("union");
+      expect("{");
+      const variants = [];
+      while (peek().kind !== "}") {
+        if (peek().kind === "IDENT" && peek(1).kind === ";") {
+          const vTok = advance();
+          if (KEYWORDS.has(vTok.value) || isBuiltinBase(vTok.value)) {
+            throw new BistroCompileError(`Invalid unit variant name '${vTok.value}'`, vTok.loc);
+          }
+          expect(";");
+          variants.push({ name: vTok.value, type: null, loc: vTok.loc });
+        } else {
+          const t = parseType();
+          const vTok = expect("IDENT");
+          if (KEYWORDS.has(vTok.value)) throw new BistroCompileError(`Variant name '${vTok.value}' is a reserved keyword`, vTok.loc);
+          expect(";");
+          variants.push({ name: vTok.value, type: t, loc: vTok.loc });
+        }
+      }
+      expect("}");
+      decls.push({ kind: "union", name: nameTok.value, fqn: `${curPkg}.${nameTok.value}`, package: curPkg, variants, loc: kw.loc });
+    } else {
+      throw new BistroCompileError(`Expected declaration, got '${tok.value}'`, tok.loc);
+    }
+  }
+
+  const allTypes = new Map();
+  const allConsts = new Map();
+  for (const c of consts) {
+    if (allConsts.has(c.fqn) || allTypes.has(c.fqn)) throw new BistroCompileError(`Duplicate declaration '${c.fqn}'`, c.loc);
+    if (c.value < -(1n << 63n) || c.value > (1n << 64n) - 1n) {
+      throw new BistroCompileError(`Constant '${c.fqn}' out of 64-bit integer range`, c.loc);
+    }
+    allConsts.set(c.fqn, c);
+  }
+  for (const d of decls) {
+    if (allTypes.has(d.fqn) || allConsts.has(d.fqn)) throw new BistroCompileError(`Duplicate declaration '${d.fqn}'`, d.loc);
+    allTypes.set(d.fqn, d);
+  }
+
+  const resolveSym = (ref, label, pkg, map, loc) => {
+    if (ref.includes(".")) {
+      const hit = map.get(ref);
+      if (!hit) throw new BistroCompileError(`Unknown ${label} '${ref}'`, loc);
+      return hit;
+    }
+    const same = map.get(`${pkg}.${ref}`);
+    if (same) return same;
+    const matches = [...map.values()].filter((x) => x.name === ref);
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) throw new BistroCompileError(`Ambiguous ${label} '${ref}'; qualify with package`, loc);
+    throw new BistroCompileError(`Unknown ${label} '${ref}'`, loc);
+  };
+
+  const validateType = (t, pkg) => {
+    if (t.base === "uint8") t.base = "ubits8";
+    else if (t.base === "int8") t.base = "sbits8";
+
+    if (t.arrayKind !== "none") {
+      if (t.boundRef !== null) {
+        const c = resolveSym(t.boundRef, "const", pkg, allConsts, t.boundLoc || t.loc);
+        t.arraySize = Number(c.value);
+      }
+      if (!Number.isInteger(t.arraySize) || t.arraySize < 1 || t.arraySize > 65535) {
+        throw new BistroCompileError("Array bound must be in 1..65535", t.boundLoc || t.loc);
+      }
+    }
+    const fp = parseFixedPrim(t.base);
+    if (fp) {
+      const lim = { ubits: [1, 64], sbits: [2, 64], unorm: [2, 24], snorm: [2, 24] }[fp.kind];
+      if (fp.width < lim[0] || fp.width > lim[1]) {
+        throw new BistroCompileError(`Invalid bit width in '${t.base}' (allowed ${fp.kind}${lim[0]}..${fp.kind}${lim[1]})`, t.loc);
+      }
+      return;
+    }
+    if (t.base === "bytes") {
+      if (t.arrayKind === "none") throw new BistroCompileError("'bytes' requires a fixed or bounded length (bytes[N] or bytes[..Max])", t.loc);
+      return;
+    }
+    if (t.base === "bool" || t.base in VARINT_BYTES || t.base in FLOAT_BITS) return;
+
+    const d = resolveSym(t.base, "type", pkg, allTypes, t.loc);
+    t.resolved = d;
+    t.base = d.fqn;
+  };
+
+  for (const d of decls) {
+    if (d.kind === "enum") {
+      if (d.items.length === 0) throw new BistroCompileError(`Enum ${d.fqn} must have at least 1 enumerator`, d.loc);
+      const lo = d.isSigned ? -(1n << BigInt(d.width - 1)) : 0n;
+      const hi = d.isSigned ? (1n << BigInt(d.width - 1)) - 1n : (1n << BigInt(d.width)) - 1n;
+      const names = new Set(), vals = new Set();
+      let hasZero = false;
+      d.byName = new Map();
+      d.byVal = new Map();
+      for (const it of d.items) {
+        if (names.has(it.name)) throw new BistroCompileError(`Duplicate enumerator '${it.name}' in ${d.fqn}`, it.loc);
+        if (vals.has(it.value)) throw new BistroCompileError(`Duplicate enum value ${it.value} in ${d.fqn}`, it.loc);
+        if (it.value < lo || it.value > hi) throw new BistroCompileError(`Enum value ${it.value} out of range [${lo}, ${hi}]`, it.loc);
+        names.add(it.name);
+        vals.add(it.value);
+        d.byName.set(it.name, it);
+        d.byVal.set(it.value, it);
+        if (it.value === 0n) hasZero = true;
+      }
+      if (!hasZero) throw new BistroCompileError(`Enum ${d.fqn} must define an enumerator with value 0`, d.loc);
+      d.hasZero = true;
+    } else if (d.kind === "struct" || d.kind === "message") {
+      const maxF = d.kind === "message" ? 64 : 255;
+      if (d.fields.length > maxF) throw new BistroCompileError(`${d.kind} ${d.fqn} exceeds max ${maxF} fields`, d.loc);
+      const seen = new Set();
+      for (const f of d.fields) {
+        if (seen.has(f.name)) throw new BistroCompileError(`Duplicate field '${f.name}' in ${d.fqn}`, f.loc);
+        seen.add(f.name);
+        validateType(f.type, d.package);
+      }
+    } else if (d.kind === "union") {
+      if (d.variants.length === 0 || d.variants.length > 255) {
+        throw new BistroCompileError(`Union ${d.fqn} must have 1..255 variants`, d.loc);
+      }
+      const seen = new Set();
+      for (const v of d.variants) {
+        if (seen.has(v.name)) throw new BistroCompileError(`Duplicate variant '${v.name}' in ${d.fqn}`, v.loc);
+        seen.add(v.name);
+        if (v.type) validateType(v.type, d.package);
+      }
+    }
+  }
+
+  const vstate = new Map();
+  const topo = [];
+  const depsOf = (d) => {
+    const out = [];
+    if (d.kind === "struct" || d.kind === "message") {
+      for (const f of d.fields) if (f.type.resolved) out.push(f.type.resolved);
+    } else if (d.kind === "union") {
+      for (const v of d.variants) if (v.type && v.type.resolved) out.push(v.type.resolved);
+    }
+    return out;
+  };
+  const visit = (d) => {
+    const st = vstate.get(d.fqn) || 0;
+    if (st === 2) return;
+    if (st === 1) throw new BistroCompileError(`Cyclic type dependency involving ${d.fqn}`, d.loc);
+    vstate.set(d.fqn, 1);
+    for (const dep of depsOf(d)) visit(dep);
+    vstate.set(d.fqn, 2);
+    topo.push(d);
+  };
+  for (const d of decls) visit(d);
+
+  const baseMaxBits = (t) => {
+    if (t.resolved) return t.resolved.maxBits;
+    if (t.base === "bool") return 1;
+    if (t.base === "bytes") return 8;
+    if (t.base in FLOAT_BITS) return FLOAT_BITS[t.base];
+    if (t.base in VARINT_BYTES) return (VARINT_BYTES[t.base] - 1) + VARINT_BYTES[t.base] * 8;
+    return parseFixedPrim(t.base).width;
+  };
+  const lenBits = (t, masked) => (t.arrayKind === "bounded" ? (masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1)) : 0);
+  const typeMaxBits = (t) => {
+    const e = baseMaxBits(t);
+    let b = e;
+    if (t.arrayKind === "fixed") b = t.arraySize * e;
+    else if (t.arrayKind === "bounded") b = lenBits(t, false) + t.arraySize * e;
+    return b + (t.optional ? 1 : 0);
+  };
+  const typeCanBeZero = (t) => {
+    if (t.optional || t.arrayKind === "bounded") return true;
+    if (!t.resolved) return true;
+    if (t.resolved.kind === "union") return false;
+    if (t.resolved.kind === "enum") return t.resolved.hasZero;
+    return t.resolved.canBeZero;
+  };
+  const baseZeroBits = (t) => {
+    if (t.resolved) {
+      if (t.resolved.kind === "enum") return t.resolved.isVarint ? 9 : t.resolved.width;
+      if (t.resolved.kind === "struct" || t.resolved.kind === "message") return t.resolved.zeroBits;
+      return 0;
+    }
+    if (t.base === "bool") return 1;
+    if (t.base === "bytes") return 8;
+    if (t.base in FLOAT_BITS) return FLOAT_BITS[t.base];
+    if (t.base in VARINT_BYTES) return 9;
+    return parseFixedPrim(t.base).width;
+  };
+  const typeZeroBits = (t) => {
+    if (t.optional) return 1;
+    if (t.arrayKind === "bounded") return lenBits(t, false);
+    const e = baseZeroBits(t);
+    return t.arrayKind === "fixed" ? t.arraySize * e : e;
+  };
+
+  const canonicalTypeSig = (t) => {
+    let sig;
+    if (t.resolved) {
+      const p = { enum: "E", struct: "S", message: "M", union: "U" }[t.resolved.kind];
+      sig = `${p}(${t.resolved.fqn})`;
+    } else if (t.base === "bool") sig = "b";
+    else if (t.base === "bytes") sig = "bytes";
+    else if (t.base in VARINT_BYTES) sig = `v${t.base.startsWith("u") ? "u" : "s"}${VARINT_BYTES[t.base] * 8}`;
+    else if (t.base in FLOAT_BITS) sig = `f${FLOAT_BITS[t.base]}`;
+    else {
+      const fp = parseFixedPrim(t.base);
+      const tag = { ubits: "u", sbits: "s", unorm: "un", snorm: "sn" }[fp.kind];
+      sig = `${tag}${fp.width}`;
+    }
+    if (t.arrayKind === "fixed") sig += `[${t.arraySize}]`;
+    else if (t.arrayKind === "bounded") sig += `[..${t.arraySize}]`;
+    if (t.optional) sig = `?${sig}`;
+    return sig;
+  };
+
+  const computeCanonicalDesc = (typeMap) => {
+    const fqns = [...typeMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts = [];
+    for (const fqn of fqns) {
+      const d = typeMap.get(fqn);
+      if (d.kind === "enum") {
+        const enumSig = d.isVarint ? `v${d.baseType.startsWith("u") ? "u" : "s"}${d.width}` : `${d.isSigned ? "s" : "u"}${d.width}`;
+        const sortedItems = [...d.items].sort((a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0));
+        parts.push(`E:${fqn}:${enumSig}:${sortedItems.map((it) => `${it.name}=${it.value}`).join(",")};`);
+      } else if (d.kind === "struct" || d.kind === "message") {
+        const tag = d.kind === "struct" ? "S" : "M";
+        parts.push(`${tag}:${fqn}:${d.fields.map((f) => `${f.name}:${canonicalTypeSig(f.type)}`).join(",")};`);
+      } else if (d.kind === "union") {
+        parts.push(`U:${fqn}:${d.variants.map((v) => `${v.name}:${v.type ? canonicalTypeSig(v.type) : "unit"}`).join(",")};`);
+      }
+    }
+    return parts.join("");
+  };
+
+  const reachable = new Map();
+  for (const d of topo) {
+    if (d.kind === "struct" || d.kind === "message") {
+      for (const f of d.fields) {
+        if (f.type.arrayKind !== "none" && baseMaxBits(f.type) === 0) {
+          throw new BistroCompileError(`Array element type '${f.type.base}' cannot have 0 wire bits`, f.loc);
+        }
+      }
+    } else if (d.kind === "union") {
+      for (const v of d.variants) {
+        if (v.type && v.type.arrayKind !== "none" && baseMaxBits(v.type) === 0) {
+          throw new BistroCompileError(`Array element type '${v.type.base}' cannot have 0 wire bits`, v.loc);
+        }
+      }
+    }
+
+    if (d.kind === "struct") {
+      d.canBeZero = d.fields.every((f) => typeCanBeZero(f.type));
+      for (const f of d.fields) f.zeroBits = typeCanBeZero(f.type) ? typeZeroBits(f.type) : 0;
+      d.zeroBits = d.canBeZero ? d.fields.reduce((acc, f) => acc + f.zeroBits, 0) : 0;
+      d.maxBits = d.fields.reduce((acc, f) => acc + typeMaxBits(f.type), 0);
+    } else if (d.kind === "message") {
+      d.canBeZero = d.fields.every((f) => typeCanBeZero(f.type));
+      let midx = 0;
+      for (const f of d.fields) {
+        const cz = typeCanBeZero(f.type);
+        f.zeroBits = cz ? typeZeroBits(f.type) : 0;
+        f.maskable = cz && f.zeroBits >= 2;
+        f.maskIndex = f.maskable ? midx++ : null;
+        f.maskedNonzeroSavings = f.maskable && f.type.arrayKind === "bounded" && (f.type.arraySize & (f.type.arraySize - 1)) === 0 ? 1 : 0;
+      }
+      d.maskBits = midx;
+      d.maxBits = (d.maskBits > 0 ? 1 : 0) + d.fields.reduce((acc, f) => acc + typeMaxBits(f.type), 0);
+      if (!d.canBeZero) d.zeroBits = 0;
+      else if (d.maskBits === 0) d.zeroBits = d.fields.reduce((acc, f) => acc + f.zeroBits, 0);
+      else {
+        const mw = d.maskBits === 1 ? 0 : d.maskBits;
+        d.zeroBits = 1 + mw + d.fields.filter((f) => !f.maskable).reduce((acc, f) => acc + f.zeroBits, 0);
+      }
+    } else if (d.kind === "union") {
+      d.tagBits = ceilLog2(d.variants.length);
+      d.maxBits = d.tagBits + Math.max(...d.variants.map((v) => (v.type ? typeMaxBits(v.type) : 0)));
+    }
+    d.maxBytes = Math.ceil(d.maxBits / 8);
+
+    const closure = new Map([[d.fqn, d]]);
+    for (const dep of depsOf(d)) {
+      for (const [k, v] of reachable.get(dep.fqn)) closure.set(k, v);
+    }
+    reachable.set(d.fqn, closure);
+    d.schemaHash = fnv1a32(computeCanonicalDesc(closure));
+  }
+
+  return { decls, consts, types: allTypes, topo, schemaHash: fnv1a32(computeCanonicalDesc(allTypes)) };
+}
+
+/* ---------- Restrained Categorical Field Palette ---------- */
+const FIELD_PALETTE = [
+  { solid: "#38bdf8", light: "#0369a1", bg: "rgba(56, 189, 248, 0.14)", lightBg: "rgba(3, 105, 161, 0.10)" },
+  { solid: "#34d399", light: "#047857", bg: "rgba(52, 211, 153, 0.14)", lightBg: "rgba(4, 120, 87, 0.10)" },
+  { solid: "#f59e0b", light: "#b45309", bg: "rgba(245, 158, 11, 0.14)", lightBg: "rgba(180, 83, 9, 0.10)" },
+  { solid: "#f472b6", light: "#be185d", bg: "rgba(244, 114, 182, 0.14)", lightBg: "rgba(190, 24, 93, 0.10)" },
+  { solid: "#2dd4bf", light: "#0f766e", bg: "rgba(45, 212, 191, 0.14)", lightBg: "rgba(15, 118, 110, 0.10)" },
+  { solid: "#fb923c", light: "#c2410c", bg: "rgba(251, 146, 60, 0.14)", lightBg: "rgba(194, 65, 12, 0.10)" },
+  { solid: "#60a5fa", light: "#1d4ed8", bg: "rgba(96, 165, 250, 0.14)", lightBg: "rgba(29, 78, 216, 0.10)" },
+  { solid: "#fb7185", light: "#be123c", bg: "rgba(251, 113, 133, 0.14)", lightBg: "rgba(190, 18, 60, 0.10)" },
+  { solid: "#a3e635", light: "#4d7c0f", bg: "rgba(163, 230, 53, 0.13)", lightBg: "rgba(77, 124, 15, 0.10)" },
+  { solid: "#94a3b8", light: "#475569", bg: "rgba(148, 163, 184, 0.16)", lightBg: "rgba(71, 85, 105, 0.11)" },
+];
+
+function fgColor(c) {
+  if (!c) return "var(--accent-fg)";
+  return state.theme === "light" ? c.light : c.solid;
+}
+function bgColor(c) {
+  if (!c) return "var(--surface-2)";
+  return state.theme === "light" ? c.lightBg : c.bg;
+}
+function colorForKey(key, map) {
+  if (!map.has(key)) map.set(key, FIELD_PALETTE[map.size % FIELD_PALETTE.length]);
+  return map.get(key);
+}
+
+function formatTypeDisplay(t) {
+  let b = t.resolved ? t.resolved.name : t.rawBase;
+  if (t.arrayKind === "fixed") b += `[${t.arraySize}]`;
+  else if (t.arrayKind === "bounded") b += `[..${t.arraySize}]`;
+  if (t.optional) b = `optional ${b}`;
+  return b;
+}
+
+function parseHexStringToBytes(str) {
+  const cleaned = str.trim();
+  if (!cleaned) return new Uint8Array(0);
+  const stripped = cleaned
+    .replace(/[\[\]{}();]/g, " ")
+    .replace(/0x/gi, " ")
+    .replace(/([0-9a-fA-F]+)u\b/g, "$1")
+    .replace(/[,:\-_]+/g, " ")
+    .trim();
+  if (!stripped) return new Uint8Array(0);
+  const parts = stripped.split(/\s+/);
+  if (parts.length === 1 && parts[0].length > 2) {
+    const h = parts[0];
+    if (h.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(h)) throw new Error(`Invalid hex string "${str}"`);
+    const out = new Uint8Array(h.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  const out = new Uint8Array(parts.length);
+  for (let i = 0; i < parts.length; i++) {
+    if (!/^[0-9a-fA-F]{1,2}$/.test(parts[i])) throw new Error(`Invalid hex byte "${parts[i]}" at index ${i}`);
+    out[i] = parseInt(parts[i], 16);
+  }
+  return out;
+}
+
+function parseBytesInput(val, label) {
+  if (val === undefined || val === null) return new Uint8Array(0);
+  if (val instanceof Uint8Array) return val;
+  if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+  if (Array.isArray(val)) {
+    const out = new Uint8Array(val.length);
+    for (let i = 0; i < val.length; i++) {
+      const b = Number(val[i]);
+      if (!Number.isInteger(b) || b < 0 || b > 255) throw new Error(`OutOfRange: ${label}[${i}] = ${val[i]} (expected byte 0..255)`);
+      out[i] = b;
+    }
+    return out;
+  }
+  if (typeof val === "string") {
+    const clean = val.trim().replace(/^0x/i, "").replace(/[\s_:-]+/g, "");
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) throw new Error(`OutOfRange: ${label}: invalid hex string "${val}"`);
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  throw new Error(`OutOfRange: ${label}: expected Uint8Array, byte[], or hex string`);
+}
+
+function toBigIntExact(v, label) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+  throw new Error(`OutOfRange: ${label}: expected integer, got ${String(v)}`);
+}
+
+function resolveEnumBigInt(v, enumDecl, label) {
+  if (typeof v === "string") {
+    const it = enumDecl.byName.get(v);
+    if (!it) throw new Error(`OutOfRange: ${label}: unknown ${enumDecl.name} enumerator "${v}"`);
+    return it;
+  }
+  if (typeof v === "boolean") throw new Error(`OutOfRange: ${label}: boolean is not a valid ${enumDecl.name}`);
+  const bi = toBigIntExact(v, label);
+  const it = enumDecl.byVal.get(bi);
+  if (!it) throw new Error(`OutOfRange: ${label}: ${bi} is not a defined ${enumDecl.name} enumerator`);
+  return it;
+}
+
+function defaultBaseVal(t) {
+  if (t.resolved) {
+    if (t.resolved.kind === "enum") return 0n;
+    if (t.resolved.kind === "union") {
+      const v0 = t.resolved.variants[0];
+      return v0.type ? { [v0.name]: defaultFieldVal(v0.type) } : v0.name;
+    }
+    return {};
+  }
+  if (t.base === "bool") return false;
+  if (t.base in FLOAT_BITS) return 0.0;
+  const fp = parseFixedPrim(t.base);
+  if (fp && (fp.kind === "unorm" || fp.kind === "snorm")) return 0.0;
+  return 0;
+}
+
+function defaultFieldVal(t) {
+  if (t.optional) return null;
+  if (t.base === "bytes") return t.arrayKind === "fixed" ? new Uint8Array(t.arraySize) : new Uint8Array(0);
+  if (t.arrayKind === "bounded") return [];
+  if (t.arrayKind === "fixed") return Array.from({ length: t.arraySize }, () => defaultBaseVal(t));
+  return defaultBaseVal(t);
+}
+
+function zeroDecodedDecl(decl) {
+  const obj = {};
+  for (const f of decl.fields) obj[f.name] = zeroDecodedField(f.type);
+  return obj;
+}
+function zeroDecodedField(t) {
+  if (t.optional) return null;
+  if (t.base === "bytes") return t.arrayKind === "fixed" ? Array(t.arraySize).fill(0) : [];
+  if (t.arrayKind === "bounded") return [];
+  if (t.arrayKind === "fixed") return Array.from({ length: t.arraySize }, () => zeroDecodedBase(t));
+  return zeroDecodedBase(t);
+}
+function zeroDecodedBase(t) {
+  if (t.resolved) {
+    if (t.resolved.kind === "enum") return t.resolved.byVal.get(0n).name;
+    if (t.resolved.kind === "struct" || t.resolved.kind === "message") return zeroDecodedDecl(t.resolved);
+    return null;
+  }
+  if (t.base === "bool") return false;
+  if (t.base in FLOAT_BITS) return 0;
+  const fp = parseFixedPrim(t.base);
+  if (fp && (fp.kind === "unorm" || fp.kind === "snorm")) return 0;
+  return 0;
+}
+
+function resolveUnionInput(val, unionDecl, path) {
+  if (val === undefined || val === null) {
+    const v0 = unionDecl.variants[0];
+    return { idx: 0, variant: v0, payload: v0.type ? defaultFieldVal(v0.type) : null };
+  }
+  if (typeof val === "string") {
+    const idx = unionDecl.variants.findIndex((v) => v.name === val);
+    if (idx < 0) throw new Error(`OutOfRange: ${path}: unknown ${unionDecl.name} variant "${val}"`);
+    const vr = unionDecl.variants[idx];
+    if (vr.type !== null) throw new Error(`OutOfRange: ${path}: variant "${val}" requires a payload`);
+    return { idx, variant: vr, payload: null };
+  }
+  if (typeof val === "object" && !Array.isArray(val) && !ArrayBuffer.isView(val)) {
+    if ("$variant" in val) {
+      const idx = unionDecl.variants.findIndex((v) => v.name === val.$variant);
+      if (idx < 0) throw new Error(`OutOfRange: ${path}: unknown ${unionDecl.name} variant "${val.$variant}"`);
+      return { idx, variant: unionDecl.variants[idx], payload: val.$value };
+    }
+    const keys = Object.keys(val).filter((k) => k !== "$type");
+    if (keys.length === 1) {
+      const idx = unionDecl.variants.findIndex((v) => v.name === keys[0]);
+      if (idx >= 0) {
+        const vr = unionDecl.variants[idx];
+        const p = val[keys[0]];
+        if (vr.type === null && p !== null && p !== undefined) {
+          throw new Error(`OutOfRange: ${path}.${vr.name}: unit variant takes no payload`);
+        }
+        return { idx, variant: vr, payload: p };
+      }
+    }
+    if ("tag" in val && ("value" in val || keys.length <= 2)) {
+      const tagKey = val.tag;
+      const idx = typeof tagKey === "number" ? tagKey : unionDecl.variants.findIndex((v) => v.name === String(tagKey));
+      if (idx < 0 || idx >= unionDecl.variants.length) throw new Error(`OutOfRange: ${path}: invalid ${unionDecl.name} tag "${tagKey}"`);
+      const vr = unionDecl.variants[idx];
+      return { idx, variant: vr, payload: vr.type ? (val.value ?? defaultFieldVal(vr.type)) : null };
+    }
+  }
+  throw new Error(`OutOfRange: ${path}: specify ${unionDecl.name} as { variantName: value } or "UnitVariant"`);
+}
+
+function isZeroBaseVal(t, val, path) {
+  if (t.resolved) {
+    if (t.resolved.kind === "enum") return resolveEnumBigInt(val ?? 0, t.resolved, path).value === 0n;
+    if (t.resolved.kind === "union") return false;
+    return isZeroDeclVal(t.resolved, val ?? {}, path);
+  }
+  if (t.base === "bool") return !Boolean(val);
+  if (t.base === "float16") {
+    if (val !== undefined && typeof val !== "number") return false;
+    return (floatToF16Bits(val ?? 0) & 0x7FFF) === 0;
+  }
+  if (t.base === "float") {
+    if (val !== undefined && typeof val !== "number") return false;
+    return (f32ToBits(val ?? 0) & 0x7FFFFFFF) === 0;
+  }
+  if (t.base === "double") {
+    if (val !== undefined && typeof val !== "number") return false;
+    return (f64ToBits(val ?? 0) & 0x7FFFFFFFFFFFFFFFn) === 0n;
+  }
+  const fp = parseFixedPrim(t.base);
+  if (fp && fp.kind === "unorm") {
+    if (val !== undefined && typeof val !== "number") return false;
+    const num = val ?? 0;
+    if (!Number.isFinite(num)) return false;
+    let bits = f32ToBits(num);
+    if (bits === 0x80000000) bits = 0;
+    return quantizeUnormBits(bits, fp.width) === 0;
+  }
+  if (fp && fp.kind === "snorm") {
+    if (val !== undefined && typeof val !== "number") return false;
+    const num = val ?? 0;
+    if (!Number.isFinite(num)) return false;
+    const bits = f32ToBits(num);
+    return quantizeUnormBits((bits & 0x7FFFFFFF) >>> 0, fp.width - 1) === 0;
+  }
+  return toBigIntExact(val ?? 0, path) === 0n;
+}
+
+function isZeroFieldVal(t, val, path) {
+  if (t.optional) return val === null || val === undefined;
+  if (t.base === "bytes") {
+    const b = parseBytesInput(val ?? defaultFieldVal(t), path);
+    if (t.arrayKind === "fixed") return b.length === t.arraySize && b.every((x) => x === 0);
+    return b.length === 0;
+  }
+  if (t.arrayKind === "bounded") {
+    const arr = val ?? [];
+    return Array.isArray(arr) && arr.length === 0;
+  }
+  if (t.arrayKind === "fixed") {
+    const arr = val ?? defaultFieldVal(t);
+    if (!Array.isArray(arr) || arr.length !== t.arraySize) return false;
+    return arr.every((el, idx) => isZeroBaseVal(t, el, `${path}[${idx}]`));
+  }
+  return isZeroBaseVal(t, val, path);
+}
+
+function isZeroDeclVal(decl, obj, path) {
+  if (decl.kind === "union" || !decl.canBeZero) return false;
+  const src = obj ?? {};
+  return decl.fields.every((f) => isZeroFieldVal(f.type, src[f.name], `${path}.${f.name}`));
+}
+
+/* ---------- Annotated Serializer ---------- */
+function serializeAnnotated(rootDecl, rootValue, options = {}) {
+  const forceMode0 = Boolean(options.forceMode0);
+  const segments = [];
+  const bits = [];
+  const colorMap = new Map();
+
+  const pushSegment = (seg) => {
+    const id = segments.length;
+    const startBit = bits.length;
+    const count = seg.bitCount;
+    const valBig = BigInt(seg.rawBits ?? 0n);
+    const streamStr = [];
+    for (let i = 0; i < count; i++) {
+      const bit = Number((valBig >> BigInt(i)) & 1n);
+      streamStr.push(bit);
+      const subLabel = seg.perBitInfo ? seg.perBitInfo[i] : null;
+      bits.push({
+        index: startBit + i, bit, segId: id,
+        isControl: seg.isControl, isPad: Boolean(seg.isPad),
+        role: seg.role, path: seg.path, shortLabel: seg.shortLabel,
+        color: seg.color, subInfo: subLabel,
+      });
+    }
+    segments.push({ id, startBit, bitCount: count, streamBits: streamStr.join(""), ...seg });
+    return id;
+  };
+
+  const pushByteSpanSegment = (seg, byteArr) => {
+    const id = segments.length;
+    const startBit = bits.length;
+    const streamChars = [];
+    for (let bi = 0; bi < byteArr.length; bi++) {
+      const byteVal = byteArr[bi];
+      for (let k = 0; k < 8; k++) {
+        const bit = (byteVal >>> k) & 1;
+        streamChars.push(bit);
+        bits.push({
+          index: bits.length, bit, segId: id,
+          isControl: false, isPad: false, role: "DATA",
+          path: seg.path, shortLabel: seg.shortLabel, color: seg.color,
+          subInfo: `${seg.path}[${bi}] = 0x${byteVal.toString(16).toUpperCase().padStart(2, "0")} (bit ${k})`,
+        });
+      }
+    }
+    segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
+  };
+
+  const writeVarUInt = (uBig, maxB, path, typeLabel, displayVal, color, shortLabel) => {
+    if (uBig < 0n || uBig >= (1n << BigInt(8 * maxB))) {
+      throw new Error(`OutOfRange: ${path}: value out of range for ${typeLabel}`);
+    }
+    let k = 0;
+    while (k + 1 < maxB && uBig >= (1n << BigInt(8 * (k + 1)))) k++;
+    const pbits = k + 1 < maxB ? k + 1 : maxB - 1;
+    const prefixRaw = (1n << BigInt(k)) - 1n;
+    pushSegment({
+      path, shortLabel: `${shortLabel}:pfx`, role: "PFX", isControl: true,
+      typeLabel, bitCount: pbits, rawBits: prefixRaw,
+      valueDesc: `n = ${k + 1}B (${8 * (k + 1)}b)`, color,
+    });
+    pushSegment({
+      path, shortLabel, role: "DATA", isControl: false,
+      typeLabel, bitCount: 8 * (k + 1), rawBits: uBig,
+      valueDesc: displayVal, color,
+    });
+  };
+
+  const writeBase = (t, val, path, colorKey, shortLabel) => {
+    const color = colorForKey(colorKey, colorMap);
+
+    if (t.resolved) {
+      const d = t.resolved;
+      if (d.kind === "enum") {
+        const it = resolveEnumBigInt(val ?? 0, d, path);
+        const disp = `${d.name}::${it.name} (${it.value})`;
+        if (d.isVarint) {
+          const nb = VARINT_BYTES[d.baseType];
+          if (d.isSigned) {
+            const w = BigInt(nb * 8);
+            const mask = (1n << w) - 1n;
+            const zz = ((it.value << 1n) ^ (it.value >> (w - 1n))) & mask;
+            writeVarUInt(zz, nb, path, `${d.name} : ${d.rawBaseType}`, `${disp} [zz=${zz}]`, color, shortLabel);
+          } else {
+            writeVarUInt(it.value, nb, path, `${d.name} : ${d.rawBaseType}`, disp, color, shortLabel);
+          }
+        } else {
+          const mask = (1n << BigInt(d.width)) - 1n;
+          pushSegment({
+            path, shortLabel, role: "DATA", isControl: false,
+            typeLabel: `${d.name} : ${d.rawBaseType}`,
+            bitCount: d.width, rawBits: it.value & mask, valueDesc: disp, color,
+          });
+        }
+        return;
+      }
+      writeDecl(d, val, path);
+      return;
+    }
+
+    const b = t.base;
+    if (b === "bool") {
+      if (val !== undefined && typeof val !== "boolean" && val !== 0 && val !== 1) throw new Error(`OutOfRange: ${path}: expected boolean`);
+      const bv = Boolean(val);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "bool",
+        bitCount: 1, rawBits: bv ? 1n : 0n, valueDesc: String(bv), color,
+      });
+      return;
+    }
+    if (b === "float16") {
+      if (val !== undefined && typeof val !== "number") throw new Error(`OutOfRange: ${path}: expected number for float16`);
+      const num = val ?? 0;
+      const h = floatToF16Bits(num);
+      const dec = f16BitsToFloat(h);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "float16",
+        bitCount: 16, rawBits: BigInt(h),
+        valueDesc: `${Number.isNaN(dec) ? "NaN" : Number(dec.toPrecision(5))} (0x${h.toString(16).toUpperCase().padStart(4, "0")})`,
+        color,
+      });
+      return;
+    }
+    if (b === "float") {
+      if (val !== undefined && typeof val !== "number") throw new Error(`OutOfRange: ${path}: expected number for float`);
+      const num = val ?? 0;
+      const u = f32ToBits(num);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "float",
+        bitCount: 32, rawBits: BigInt(u),
+        valueDesc: `${bitsToF32(u)} (0x${u.toString(16).toUpperCase().padStart(8, "0")})`, color,
+      });
+      return;
+    }
+    if (b === "double") {
+      if (val !== undefined && typeof val !== "number") throw new Error(`OutOfRange: ${path}: expected number for double`);
+      const num = val ?? 0;
+      const u = f64ToBits(num);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "double",
+        bitCount: 64, rawBits: u,
+        valueDesc: `${num} (0x${u.toString(16).toUpperCase().padStart(16, "0")})`, color,
+      });
+      return;
+    }
+    if (b in VARINT_BYTES) {
+      const nb = VARINT_BYTES[b];
+      const w = BigInt(nb * 8);
+      if (typeof val === "boolean") throw new Error(`OutOfRange: ${path}: expected integer`);
+      const iv = toBigIntExact(val ?? 0, path);
+      if (b.startsWith("u")) {
+        writeVarUInt(iv, nb, path, b, `${iv} (0x${iv.toString(16).toUpperCase()})`, color, shortLabel);
+      } else {
+        const lo = -(1n << (w - 1n)), hi = (1n << (w - 1n)) - 1n;
+        if (iv < lo || iv > hi) throw new Error(`OutOfRange: ${path}: ${iv} out of range for ${b}`);
+        const mask = (1n << w) - 1n;
+        const zz = ((iv << 1n) ^ (iv >> (w - 1n))) & mask;
+        writeVarUInt(zz, nb, path, b, `${iv} (zz=${zz})`, color, shortLabel);
+      }
+      return;
+    }
+
+    const fp = parseFixedPrim(b);
+    if (fp.kind === "ubits") {
+      if (typeof val === "boolean") throw new Error(`OutOfRange: ${path}: expected unsigned integer`);
+      const iv = toBigIntExact(val ?? 0, path);
+      if (iv < 0n || iv >= (1n << BigInt(fp.width))) {
+        throw new Error(`OutOfRange: ${path}: ${iv} out of range for ${t.rawBase} [0..${(1n << BigInt(fp.width)) - 1n}]`);
+      }
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: t.rawBase,
+        bitCount: fp.width, rawBits: iv,
+        valueDesc: fp.width >= 8 ? `${iv} (0x${iv.toString(16).toUpperCase()})` : String(iv),
+        color,
+      });
+    } else if (fp.kind === "sbits") {
+      if (typeof val === "boolean") throw new Error(`OutOfRange: ${path}: expected signed integer`);
+      const iv = toBigIntExact(val ?? 0, path);
+      const lo = -(1n << BigInt(fp.width - 1)), hi = (1n << BigInt(fp.width - 1)) - 1n;
+      if (iv < lo || iv > hi) throw new Error(`OutOfRange: ${path}: ${iv} out of range for ${t.rawBase} [${lo}..${hi}]`);
+      const mask = (1n << BigInt(fp.width)) - 1n;
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: t.rawBase,
+        bitCount: fp.width, rawBits: iv & mask, valueDesc: String(iv), color,
+      });
+    } else if (fp.kind === "unorm") {
+      if (val !== undefined && typeof val !== "number") throw new Error(`OutOfRange: ${path}: expected number for ${b}`);
+      const num = val ?? 0;
+      if (!Number.isFinite(num)) throw new Error(`OutOfRange: ${path}: invalid ${b}`);
+      let fb = f32ToBits(num);
+      if (fb === 0x80000000) fb = 0;
+      const q = quantizeUnormBits(fb, fp.width);
+      if (q < 0) throw new Error(`OutOfRange: ${path}: ${num} outside [0.0, 1.0] for ${b}`);
+      const m = (1 << fp.width) - 1;
+      const dec = bitsToF32(f32ToBits(q / m));
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: b,
+        bitCount: fp.width, rawBits: BigInt(q), valueDesc: `${dec.toFixed(4)} (q=${q}/${m})`, color,
+      });
+    } else if (fp.kind === "snorm") {
+      if (val !== undefined && typeof val !== "number") throw new Error(`OutOfRange: ${path}: expected number for ${b}`);
+      const num = val ?? 0;
+      if (!Number.isFinite(num)) throw new Error(`OutOfRange: ${path}: invalid ${b}`);
+      const fb = f32ToBits(num);
+      let q = quantizeUnormBits((fb & 0x7FFFFFFF) >>> 0, fp.width - 1);
+      if (q < 0) throw new Error(`OutOfRange: ${path}: ${num} outside [-1.0, 1.0] for ${b}`);
+      if ((fb >>> 31) !== 0) q = -q;
+      const m = (1 << (fp.width - 1)) - 1;
+      const mask = (1n << BigInt(fp.width)) - 1n;
+      const dec = bitsToF32(f32ToBits(q / m));
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: b,
+        bitCount: fp.width, rawBits: BigInt(q) & mask, valueDesc: `${dec.toFixed(4)} (q=${q}/${m})`, color,
+      });
+    }
+  };
+
+  const writeField = (t, val, path, colorKey, shortLabel, masked) => {
+    const color = colorForKey(colorKey, colorMap);
+    if (t.optional) {
+      const present = val !== null && val !== undefined;
+      pushSegment({
+        path, shortLabel: `${shortLabel}?`, role: "OPT", isControl: true,
+        typeLabel: formatTypeDisplay(t), bitCount: 1, rawBits: present ? 1n : 0n,
+        valueDesc: present ? "1 (Some)" : "0 (None)", color,
+      });
+      if (present) writeField({ ...t, optional: false }, val, path, colorKey, shortLabel, false);
+      return;
+    }
+
+    if (t.base === "bytes") {
+      const bytesArr = parseBytesInput(val ?? defaultFieldVal(t), path);
+      if (t.arrayKind === "fixed") {
+        if (bytesArr.length !== t.arraySize) throw new Error(`OutOfRange: ${path}: expected ${t.arraySize} bytes, got ${bytesArr.length}`);
+      } else {
+        const minLen = masked ? 1 : 0;
+        if (bytesArr.length < minLen || bytesArr.length > t.arraySize) {
+          throw new Error(`OutOfRange: ${path}: length ${bytesArr.length} outside [${minLen}..${t.arraySize}]`);
+        }
+        const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
+        if (lb > 0) {
+          const wireLen = masked ? bytesArr.length - 1 : bytesArr.length;
+          pushSegment({
+            path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
+            typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
+            valueDesc: masked ? `len=${bytesArr.length} (len-1=${wireLen})` : `len=${bytesArr.length}`, color,
+          });
+        }
+      }
+      if (bytesArr.length > 0) {
+        const hexPreview = [...bytesArr.slice(0, 8)].map((x) => x.toString(16).toUpperCase().padStart(2, "0")).join(" ")
+          + (bytesArr.length > 8 ? " …" : "");
+        pushByteSpanSegment({
+          path, shortLabel, role: "DATA", isControl: false,
+          typeLabel: formatTypeDisplay(t), valueDesc: `[${hexPreview}] (${bytesArr.length}B)`, color,
+        }, bytesArr);
+      }
+      return;
+    }
+
+    if (t.arrayKind === "bounded") {
+      const arr = val ?? [];
+      if (!Array.isArray(arr)) throw new Error(`OutOfRange: ${path}: expected Array`);
+      const minLen = masked ? 1 : 0;
+      if (arr.length < minLen || arr.length > t.arraySize) {
+        throw new Error(`OutOfRange: ${path}: length ${arr.length} outside [${minLen}..${t.arraySize}]`);
+      }
+      const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
+      if (lb > 0) {
+        const wireLen = masked ? arr.length - 1 : arr.length;
+        pushSegment({
+          path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
+          typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
+          valueDesc: masked ? `len=${arr.length} (len-1=${wireLen})` : `len=${arr.length}`, color,
+        });
+      }
+      for (let i = 0; i < arr.length; i++) writeBase(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
+      return;
+    }
+
+    if (t.arrayKind === "fixed") {
+      const arr = val ?? defaultFieldVal(t);
+      if (!Array.isArray(arr) || arr.length !== t.arraySize) {
+        throw new Error(`OutOfRange: ${path}: expected fixed Array of length ${t.arraySize}`);
+      }
+      for (let i = 0; i < t.arraySize; i++) writeBase(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
+      return;
+    }
+
+    writeBase(t, val, path, colorKey, shortLabel);
+  };
+
+  let modeSummary = null;
+
+  function writeDecl(decl, rawVal, pathPrefix) {
+    if (decl.kind === "union") {
+      const { idx, variant, payload } = resolveUnionInput(rawVal, decl, pathPrefix || decl.name);
+      const vPath = pathPrefix ? `${pathPrefix}.${variant.name}` : variant.name;
+      const vColor = colorForKey(vPath, colorMap);
+      if (decl.tagBits > 0) {
+        pushSegment({
+          path: pathPrefix || decl.name, shortLabel: `${decl.name}.tag`, role: "TAG", isControl: true,
+          typeLabel: `union ${decl.name}`, bitCount: decl.tagBits, rawBits: BigInt(idx),
+          valueDesc: `${variant.name} (tag=${idx})`, color: vColor,
+        });
+      }
+      if (variant.type === null) {
+        pushSegment({
+          path: vPath, shortLabel: variant.name, role: "UNIT", isControl: false,
+          typeLabel: "unit (0b)", bitCount: 0, rawBits: 0n,
+          valueDesc: "unit (0 bits)", color: vColor,
+        });
+      } else {
+        writeField(variant.type, payload, vPath, vPath, variant.name, false);
+      }
+      return;
+    }
+
+    if (rawVal !== undefined && rawVal !== null && (typeof rawVal !== "object" || Array.isArray(rawVal) || ArrayBuffer.isView(rawVal))) {
+      throw new Error(`OutOfRange: ${pathPrefix || decl.name}: expected plain object for ${decl.kind} ${decl.name}`);
+    }
+    const obj = rawVal ?? {};
+    const knownFields = new Set(decl.fields.map((f) => f.name));
+    for (const k of Object.keys(obj)) {
+      if (k !== "$type" && !knownFields.has(k)) {
+        const where = pathPrefix ? `${pathPrefix}.${k}` : k;
+        throw new Error(`UnknownField: "${where}" is not a field of ${decl.kind} ${decl.name} (valid: ${decl.fields.map((f) => f.name).join(", ") || "none"})`);
+      }
+    }
+
+    if (decl.kind === "message" && decl.maskBits > 0) {
+      let mask = 0n;
+      let saved = 0;
+      const maskFields = [];
+      for (const f of decl.fields) {
+        const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+        colorForKey(fPath, colorMap);
+        if (!f.maskable) continue;
+        const zero = isZeroFieldVal(f.type, obj[f.name], fPath);
+        if (zero) saved += f.zeroBits;
+        else { mask |= 1n << BigInt(f.maskIndex); saved += f.maskedNonzeroSavings; }
+        maskFields.push({ field: f, fPath, zero });
+      }
+      const canonicalMasked = decl.maskBits === 1 ? mask === 0n : saved > decl.maskBits;
+      const useMasked = forceMode0 ? false : canonicalMasked;
+      const maskWireBits = decl.maskBits === 1 ? 0 : decl.maskBits;
+      const netBitDelta = saved - maskWireBits;
+
+      if (!modeSummary) {
+        modeSummary = {
+          declName: decl.name, nested: Boolean(pathPrefix), isMessage: true,
+          maskBits: decl.maskBits, maskWireBits, useMasked, canonicalMasked,
+          forced: forceMode0 && canonicalMasked, netSavings: useMasked ? netBitDelta : 0, wouldSave: netBitDelta,
+        };
+      }
+
+      pushSegment({
+        path: pathPrefix || decl.name, shortLabel: "hdr", role: "HDR", isControl: true,
+        typeLabel: `message ${decl.name}`, bitCount: 1, rawBits: useMasked ? 1n : 0n,
+        valueDesc: useMasked
+          ? (decl.maskBits === 1 ? "Mode 1 (0b mask)" : `Mode 1 (saved ${netBitDelta}b)`)
+          : `Mode 0${forceMode0 && canonicalMasked ? " (forced)" : ""}`,
+        color: null,
+      });
+
+      if (useMasked && decl.maskBits > 1) {
+        const perBitInfo = maskFields.map((mf) => {
+          const c = colorForKey(mf.fPath, colorMap);
+          return {
+            targetPath: mf.fPath, dotColor: c.solid,
+            text: `mask[${mf.field.maskIndex}] → ${mf.fPath}: ${mf.zero ? `0 (omitted, saved ${mf.field.zeroBits}b)` : "1 (present)"}`,
+          };
+        });
+        const activeCount = maskFields.filter((m) => !m.zero).length;
+        pushSegment({
+          path: pathPrefix || decl.name, shortLabel: "mask", role: "MASK", isControl: true,
+          typeLabel: `${decl.maskBits}b mask`, bitCount: decl.maskBits, rawBits: mask,
+          valueDesc: `${activeCount}/${decl.maskBits} active`, perBitInfo, color: null,
+        });
+      }
+
+      for (const f of decl.fields) {
+        const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+        const fColor = colorForKey(fPath, colorMap);
+        if (useMasked && f.maskable && ((mask >> BigInt(f.maskIndex)) & 1n) === 0n) {
+          pushSegment({
+            path: fPath, shortLabel: f.name, role: "OMITTED",
+            isControl: false, isOmitted: true,
+            typeLabel: formatTypeDisplay(f.type), bitCount: 0, rawBits: 0n,
+            valueDesc: `omitted (-${f.zeroBits}b)`, color: fColor,
+          });
+          continue;
+        }
+        writeField(f.type, obj[f.name], fPath, fPath, f.name, useMasked && f.maskable);
+      }
+      return;
+    }
+
+    if (!pathPrefix && !modeSummary) {
+      modeSummary = { declName: decl.name, nested: false, isMessage: decl.kind === "message", maskBits: 0, useMasked: false, netSavings: 0 };
+    }
+    for (const f of decl.fields) {
+      const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+      writeField(f.type, obj[f.name], fPath, fPath, f.name, false);
+    }
+  }
+
+  writeDecl(rootDecl, rootValue, "");
+
+  const payloadBits = bits.length;
+  const padBits = (8 - (payloadBits % 8)) % 8;
+  if (padBits > 0) {
+    pushSegment({
+      path: "(end pad)", shortLabel: "pad", role: "PAD",
+      isControl: false, isPad: true,
+      typeLabel: "zero pad", bitCount: padBits, rawBits: 0n,
+      valueDesc: `${padBits} zero bit${padBits > 1 ? "s" : ""}`, color: null,
+    });
+  }
+
+  const byteCount = bits.length / 8;
+  const wireBytes = new Uint8Array(byteCount);
+  for (let i = 0; i < bits.length; i++) if (bits[i].bit) wireBytes[i >>> 3] |= 1 << (i & 7);
+  const controlBits = segments.filter((s) => s.isControl).reduce((acc, s) => acc + s.bitCount, 0);
+
+  return {
+    wireBytes, bits, segments, payloadBits, padBits, controlBits,
+    dataBits: payloadBits - controlBits, modeSummary,
+  };
+}
+
+/* ---------- Strict Annotated Decoder ---------- */
+function decodeAnnotated(rootDecl, wireInput) {
+  const totalBitsAvail = wireInput.length * 8;
+  let bitPos = 0;
+  const segments = [];
+  const bits = [];
+  const colorMap = new Map();
+
+  const readRawBits = (count, label) => {
+    if (bitPos + count > totalBitsAvail) {
+      throw new Error(`UnexpectedEof: needed ${count} bit${count === 1 ? "" : "s"} for ${label} at bit #${bitPos} (have ${totalBitsAvail}b)`);
+    }
+    let val = 0n;
+    for (let i = 0; i < count; i++) {
+      const idx = bitPos + i;
+      if ((wireInput[idx >>> 3] >>> (idx & 7)) & 1) val |= 1n << BigInt(i);
+    }
+    bitPos += count;
+    return val;
+  };
+
+  const pushSegment = (seg) => {
+    const id = segments.length;
+    const startBit = bits.length;
+    const count = seg.bitCount;
+    const valBig = BigInt(seg.rawBits ?? 0n);
+    const streamStr = [];
+    for (let i = 0; i < count; i++) {
+      const bit = Number((valBig >> BigInt(i)) & 1n);
+      streamStr.push(bit);
+      const subLabel = seg.perBitInfo ? seg.perBitInfo[i] : null;
+      bits.push({
+        index: startBit + i, bit, segId: id,
+        isControl: seg.isControl, isPad: Boolean(seg.isPad),
+        role: seg.role, path: seg.path, shortLabel: seg.shortLabel,
+        color: seg.color, subInfo: subLabel,
+      });
+    }
+    segments.push({ id, startBit, bitCount: count, streamBits: streamStr.join(""), ...seg });
+    return id;
+  };
+
+  const pushByteSpanSegment = (seg, byteArr) => {
+    const id = segments.length;
+    const startBit = bits.length;
+    const streamChars = [];
+    for (let bi = 0; bi < byteArr.length; bi++) {
+      const byteVal = byteArr[bi];
+      for (let k = 0; k < 8; k++) {
+        const bit = (byteVal >>> k) & 1;
+        streamChars.push(bit);
+        bits.push({
+          index: bits.length, bit, segId: id,
+          isControl: false, isPad: false, role: "DATA",
+          path: seg.path, shortLabel: seg.shortLabel, color: seg.color,
+          subInfo: `${seg.path}[${bi}] = 0x${byteVal.toString(16).toUpperCase().padStart(2, "0")} (bit ${k})`,
+        });
+      }
+    }
+    segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
+  };
+
+  const readVarUInt = (maxB, path, typeLabel, color, shortLabel, formatVal) => {
+    let k = 0, pfxBits = 0n, pfxLen = 0;
+    while (k < maxB - 1) {
+      const b = readRawBits(1, `${path}:pfx`);
+      if (b === 1n) { pfxBits |= 1n << BigInt(pfxLen); pfxLen++; k++; }
+      else { pfxLen++; break; }
+    }
+    pushSegment({
+      path, shortLabel: `${shortLabel}:pfx`, role: "PFX", isControl: true,
+      typeLabel, bitCount: pfxLen, rawBits: pfxBits,
+      valueDesc: `n = ${k + 1}B (${8 * (k + 1)}b)`, color,
+    });
+    const payloadBits = 8 * (k + 1);
+    const u = readRawBits(payloadBits, path);
+    if (k > 0 && u < (1n << BigInt(8 * k))) {
+      throw new Error(`InvalidVarint: ${path}: non-canonical ${k + 1}-byte varint for value ${u}`);
+    }
+    pushSegment({
+      path, shortLabel, role: "DATA", isControl: false,
+      typeLabel, bitCount: payloadBits, rawBits: u, valueDesc: formatVal(u), color,
+    });
+    return u;
+  };
+
+  let modeSummary = null;
+
+  const readBase = (t, path, colorKey, shortLabel) => {
+    const color = colorForKey(colorKey, colorMap);
+
+    if (t.resolved) {
+      const d = t.resolved;
+      if (d.kind === "enum") {
+        let rawVal;
+        if (d.isVarint) {
+          const nb = VARINT_BYTES[d.baseType];
+          const u = readVarUInt(nb, path, `${d.name} : ${d.rawBaseType}`, color, shortLabel, (uv) => {
+            const v = d.isSigned ? ((uv >> 1n) ^ -(uv & 1n)) : uv;
+            const it = d.byVal.get(v);
+            return it ? `${d.name}::${it.name} (${it.value})` : `INVALID (${v})`;
+          });
+          rawVal = d.isSigned ? ((u >> 1n) ^ -(u & 1n)) : u;
+        } else {
+          const raw = readRawBits(d.width, path);
+          rawVal = d.isSigned ? signExtendBigInt(raw, d.width) : raw;
+          const it = d.byVal.get(rawVal);
+          if (!it) throw new Error(`InvalidEnum: ${path}: ${rawVal} is not a defined ${d.name} enumerator`);
+          pushSegment({
+            path, shortLabel, role: "DATA", isControl: false,
+            typeLabel: `${d.name} : ${d.rawBaseType}`, bitCount: d.width, rawBits: raw,
+            valueDesc: `${d.name}::${it.name} (${it.value})`, color,
+          });
+          return it.name;
+        }
+        const it = d.byVal.get(rawVal);
+        if (!it) throw new Error(`InvalidEnum: ${path}: ${rawVal} is not a defined ${d.name} enumerator`);
+        return it.name;
+      }
+      return readDecl(d, path);
+    }
+
+    const b = t.base;
+    if (b === "bool") {
+      const raw = readRawBits(1, path);
+      const bv = raw !== 0n;
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "bool",
+        bitCount: 1, rawBits: raw, valueDesc: String(bv), color,
+      });
+      return bv;
+    }
+    if (b === "float16") {
+      const raw = readRawBits(16, path);
+      const h = Number(raw);
+      const dec = f16BitsToFloat(h);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "float16",
+        bitCount: 16, rawBits: raw,
+        valueDesc: `${Number.isNaN(dec) ? "NaN" : Number(dec.toPrecision(5))} (0x${h.toString(16).toUpperCase().padStart(4, "0")})`,
+        color,
+      });
+      return dec;
+    }
+    if (b === "float") {
+      const raw = readRawBits(32, path);
+      const u = Number(raw);
+      const dec = bitsToF32(u);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "float",
+        bitCount: 32, rawBits: raw,
+        valueDesc: `${dec} (0x${u.toString(16).toUpperCase().padStart(8, "0")})`, color,
+      });
+      return dec;
+    }
+    if (b === "double") {
+      const raw = readRawBits(64, path);
+      const dec = bitsToF64(raw);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: "double",
+        bitCount: 64, rawBits: raw,
+        valueDesc: `${dec} (0x${raw.toString(16).toUpperCase().padStart(16, "0")})`, color,
+      });
+      return dec;
+    }
+    if (b in VARINT_BYTES) {
+      const nb = VARINT_BYTES[b];
+      if (b.startsWith("u")) {
+        const u = readVarUInt(nb, path, b, color, shortLabel, (uv) => `${uv} (0x${uv.toString(16).toUpperCase()})`);
+        return bigIntToJsVal(u);
+      } else {
+        const zz = readVarUInt(nb, path, b, color, shortLabel, (uv) => `${(uv >> 1n) ^ -(uv & 1n)} (zz=${uv})`);
+        return bigIntToJsVal((zz >> 1n) ^ -(zz & 1n));
+      }
+    }
+
+    const fp = parseFixedPrim(b);
+    if (fp.kind === "ubits") {
+      const raw = readRawBits(fp.width, path);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: t.rawBase,
+        bitCount: fp.width, rawBits: raw,
+        valueDesc: fp.width >= 8 ? `${raw} (0x${raw.toString(16).toUpperCase()})` : String(raw), color,
+      });
+      return bigIntToJsVal(raw);
+    }
+    if (fp.kind === "sbits") {
+      const raw = readRawBits(fp.width, path);
+      const sv = signExtendBigInt(raw, fp.width);
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: t.rawBase,
+        bitCount: fp.width, rawBits: raw, valueDesc: String(sv), color,
+      });
+      return bigIntToJsVal(sv);
+    }
+    if (fp.kind === "unorm") {
+      const raw = readRawBits(fp.width, path);
+      const q = Number(raw), m = (1 << fp.width) - 1;
+      const dec = bitsToF32(f32ToBits(q / m));
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: b,
+        bitCount: fp.width, rawBits: raw, valueDesc: `${dec.toFixed(4)} (q=${q}/${m})`, color,
+      });
+      return dec;
+    }
+    if (fp.kind === "snorm") {
+      const raw = readRawBits(fp.width, path);
+      const q = Number(signExtendBigInt(raw, fp.width));
+      if (q === -(1 << (fp.width - 1))) throw new Error(`OutOfRange: ${path}: forbidden minimum snorm code ${q}`);
+      const m = (1 << (fp.width - 1)) - 1;
+      const dec = bitsToF32(f32ToBits(q / m));
+      pushSegment({
+        path, shortLabel, role: "DATA", isControl: false, typeLabel: b,
+        bitCount: fp.width, rawBits: raw, valueDesc: `${dec.toFixed(4)} (q=${q}/${m})`, color,
+      });
+      return dec;
+    }
+    throw new Error(`Unsupported base type ${b}`);
+  };
+
+  const readField = (t, path, colorKey, shortLabel, masked) => {
+    const color = colorForKey(colorKey, colorMap);
+    if (t.optional) {
+      const raw = readRawBits(1, `${path}?`);
+      const present = raw !== 0n;
+      pushSegment({
+        path, shortLabel: `${shortLabel}?`, role: "OPT", isControl: true,
+        typeLabel: formatTypeDisplay(t), bitCount: 1, rawBits: raw,
+        valueDesc: present ? "1 (Some)" : "0 (None)", color,
+      });
+      if (!present) return null;
+      return readField({ ...t, optional: false }, path, colorKey, shortLabel, false);
+    }
+
+    if (t.base === "bytes") {
+      let count = t.arraySize;
+      if (t.arrayKind === "bounded") {
+        const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
+        const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
+        count = masked ? wireLen + 1 : wireLen;
+        if (count > t.arraySize) throw new Error(`InvalidLength: ${path}: length ${count} > max ${t.arraySize}`);
+        if (lb > 0) {
+          pushSegment({
+            path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
+            typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
+            valueDesc: masked ? `len=${count} (len-1=${wireLen})` : `len=${count}`, color,
+          });
+        }
+      }
+      const bytesArr = new Uint8Array(count);
+      for (let i = 0; i < count; i++) bytesArr[i] = Number(readRawBits(8, `${path}[${i}]`));
+      if (count > 0) {
+        const hexPreview = [...bytesArr.slice(0, 8)].map((x) => x.toString(16).toUpperCase().padStart(2, "0")).join(" ")
+          + (count > 8 ? " …" : "");
+        pushByteSpanSegment({
+          path, shortLabel, role: "DATA", isControl: false,
+          typeLabel: formatTypeDisplay(t), valueDesc: `[${hexPreview}] (${count}B)`, color,
+        }, bytesArr);
+      }
+      return [...bytesArr].map((x) => x.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+    }
+
+    if (t.arrayKind === "bounded") {
+      const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
+      const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
+      const count = masked ? wireLen + 1 : wireLen;
+      if (count > t.arraySize) throw new Error(`InvalidLength: ${path}: length ${count} > max ${t.arraySize}`);
+      if (lb > 0) {
+        pushSegment({
+          path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
+          typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
+          valueDesc: masked ? `len=${count} (len-1=${wireLen})` : `len=${count}`, color,
+        });
+      }
+      const arr = [];
+      for (let i = 0; i < count; i++) arr.push(readBase(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
+      return arr;
+    }
+
+    if (t.arrayKind === "fixed") {
+      const arr = [];
+      for (let i = 0; i < t.arraySize; i++) arr.push(readBase(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
+      return arr;
+    }
+
+    return readBase(t, path, colorKey, shortLabel);
+  };
+
+  function readDecl(decl, pathPrefix) {
+    if (decl.kind === "union") {
+      const idx = decl.tagBits > 0 ? Number(readRawBits(decl.tagBits, `${decl.name}.tag`)) : 0;
+      if (idx >= decl.variants.length) throw new Error(`InvalidTag: ${pathPrefix || decl.name}: tag ${idx} >= ${decl.variants.length}`);
+      const variant = decl.variants[idx];
+      const vPath = pathPrefix ? `${pathPrefix}.${variant.name}` : variant.name;
+      const vColor = colorForKey(vPath, colorMap);
+      if (decl.tagBits > 0) {
+        pushSegment({
+          path: pathPrefix || decl.name, shortLabel: `${decl.name}.tag`, role: "TAG", isControl: true,
+          typeLabel: `union ${decl.name}`, bitCount: decl.tagBits, rawBits: BigInt(idx),
+          valueDesc: `${variant.name} (tag=${idx})`, color: vColor,
+        });
+      }
+      if (variant.type === null) {
+        pushSegment({
+          path: vPath, shortLabel: variant.name, role: "UNIT", isControl: false,
+          typeLabel: "unit (0b)", bitCount: 0, rawBits: 0n,
+          valueDesc: "unit (0 bits)", color: vColor,
+        });
+        return variant.name;
+      }
+      return { [variant.name]: readField(variant.type, vPath, vPath, variant.name, false) };
+    }
+
+    const out = {};
+    if (decl.kind === "message" && decl.maskBits > 0) {
+      const maskFields = [];
+      for (const f of decl.fields) {
+        const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+        colorForKey(fPath, colorMap);
+        if (f.maskable) maskFields.push({ field: f, fPath });
+      }
+      const hdr = readRawBits(1, `${pathPrefix || decl.name}.hdr`);
+      const useMasked = hdr === 1n;
+      let mask = 0n, saved = 0;
+
+      if (useMasked) {
+        if (decl.maskBits > 1) mask = readRawBits(decl.maskBits, `${pathPrefix || decl.name}.mask`);
+        for (const mf of maskFields) {
+          const isZero = ((mask >> BigInt(mf.field.maskIndex)) & 1n) === 0n;
+          saved += isZero ? mf.field.zeroBits : mf.field.maskedNonzeroSavings;
+        }
+      }
+      const maskWireBits = decl.maskBits === 1 ? 0 : decl.maskBits;
+      const netBitDelta = saved - maskWireBits;
+
+      if (!modeSummary) {
+        modeSummary = {
+          declName: decl.name, nested: Boolean(pathPrefix), isMessage: true,
+          maskBits: decl.maskBits, maskWireBits, useMasked, canonicalMasked: useMasked,
+          forced: false, netSavings: useMasked ? netBitDelta : 0, wouldSave: netBitDelta,
+        };
+      }
+
+      pushSegment({
+        path: pathPrefix || decl.name, shortLabel: "hdr", role: "HDR", isControl: true,
+        typeLabel: `message ${decl.name}`, bitCount: 1, rawBits: hdr,
+        valueDesc: useMasked
+          ? (decl.maskBits === 1 ? "Mode 1 (0b mask)" : `Mode 1 (saved ${netBitDelta}b)`)
+          : "Mode 0",
+        color: null,
+      });
+
+      if (useMasked && decl.maskBits > 1) {
+        const perBitInfo = maskFields.map((mf) => {
+          const c = colorForKey(mf.fPath, colorMap);
+          const zero = ((mask >> BigInt(mf.field.maskIndex)) & 1n) === 0n;
+          return {
+            targetPath: mf.fPath, dotColor: c.solid,
+            text: `mask[${mf.field.maskIndex}] → ${mf.fPath}: ${zero ? `0 (omitted, saved ${mf.field.zeroBits}b)` : "1 (present)"}`,
+          };
+        });
+        const activeCount = maskFields.filter((mf) => ((mask >> BigInt(mf.field.maskIndex)) & 1n) !== 0n).length;
+        pushSegment({
+          path: pathPrefix || decl.name, shortLabel: "mask", role: "MASK", isControl: true,
+          typeLabel: `${decl.maskBits}b mask`, bitCount: decl.maskBits, rawBits: mask,
+          valueDesc: `${activeCount}/${decl.maskBits} active`, perBitInfo, color: null,
+        });
+      }
+
+      for (const f of decl.fields) {
+        const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+        const fColor = colorForKey(fPath, colorMap);
+        if (useMasked && f.maskable && ((mask >> BigInt(f.maskIndex)) & 1n) === 0n) {
+          pushSegment({
+            path: fPath, shortLabel: f.name, role: "OMITTED",
+            isControl: false, isOmitted: true,
+            typeLabel: formatTypeDisplay(f.type), bitCount: 0, rawBits: 0n,
+            valueDesc: `omitted (-${f.zeroBits}b)`, color: fColor,
+          });
+          out[f.name] = zeroDecodedField(f.type);
+          continue;
+        }
+        out[f.name] = readField(f.type, fPath, fPath, f.name, useMasked && f.maskable);
+      }
+      return out;
+    }
+
+    if (!pathPrefix && !modeSummary) {
+      modeSummary = { declName: decl.name, nested: false, isMessage: decl.kind === "message", maskBits: 0, useMasked: false, netSavings: 0 };
+    }
+    for (const f of decl.fields) {
+      const fPath = pathPrefix ? `${pathPrefix}.${f.name}` : f.name;
+      out[f.name] = readField(f.type, fPath, fPath, f.name, false);
+    }
+    return out;
+  }
+
+  const decodedValue = readDecl(rootDecl, "");
+  const payloadBits = bits.length;
+  const padBits = (8 - (payloadBits % 8)) % 8;
+  if (padBits > 0) {
+    const padRaw = readRawBits(padBits, "(end pad)");
+    if (padRaw !== 0n) {
+      throw new Error(`InvalidPadding: non-zero trailing end-padding bits (0b${padRaw.toString(2).padStart(padBits, "0")})`);
+    }
+    pushSegment({
+      path: "(end pad)", shortLabel: "pad", role: "PAD",
+      isControl: false, isPad: true,
+      typeLabel: "zero pad", bitCount: padBits, rawBits: 0n,
+      valueDesc: `${padBits} zero bit${padBits > 1 ? "s" : ""}`, color: null,
+    });
+  }
+
+  const consumedBytes = bits.length / 8;
+  const wireBytes = wireInput.slice(0, consumedBytes);
+  const trailingBytes = wireInput.length - consumedBytes;
+  const controlBits = segments.filter((s) => s.isControl).reduce((acc, s) => acc + s.bitCount, 0);
+
+  return {
+    wireBytes, trailingBytes, decodedValue, bits, segments, payloadBits, padBits,
+    controlBits, dataBits: payloadBits - controlBits, modeSummary,
+  };
+}
+
+/* ============================================================================
+ * 2. Presets & Sample Generator
+ * ========================================================================== */
+
+const PRESETS = {
+  sensor: {
+    rootType: "Packet",
+    schema: `syntax = "bistro1";
+package sensor.node;
+
+const MAX_RSSI_HIST = 16;
+
+enum Mode : ubits3 {
+  IDLE = 0;
+  SLEEP = 1;
+  SAMPLE = 2;
+  CALIBRATE = 3;
+  OTA = 4;
+  RESET = 5;
+  DIAGNOSTICS = 6;
+}
+
+struct ImuVec {
+  snorm10 x;
+  snorm10 y;
+  snorm10 z;
+}
+
+message NodeCommand {
+  ubits6 seq;
+  bool ack_required;
+  Mode mode;
+  uint8 arg;
+}
+
+message TelemetryFrame {
+  uint8 frame_id;
+  optional ImuVec accel;
+  unorm4 battery;
+  float16 temp_c;
+  ubits16 status_flags; // bit 0: charging
+  uint32 uptime_s;
+  ubits4[..MAX_RSSI_HIST] rssi_hist;
+}
+
+union Packet {
+  Heartbeat;
+  NodeCommand cmd;
+  TelemetryFrame telemetry;
+}`,
+    js: `return {
+  "Sparse Command": {
+    cmd: {
+      seq: 5,
+      ack_required: false,
+      mode: Mode.SAMPLE,
+      arg: 0,
+    },
+  },
+
+  "Full Command": {
+    cmd: {
+      seq: 5,
+      ack_required: true,
+      mode: Mode.SAMPLE,
+      arg: 0xA5,
+    },
+  },
+
+  "Telemetry Frame": {
+    telemetry: {
+      frame_id: 42,
+      accel: { x: -0.5, y: 0.0, z: 1.0 },
+      battery: 0.8,
+      temp_c: 23.5,
+      status_flags: 0x0001,
+      uptime_s: 180,
+      rssi_hist: [12, 11, 14, 15],
+    },
+  },
+
+  "Idle Telemetry": {
+    telemetry: {
+      battery: 0.01,
+    },
+  },
+
+  "Heartbeat": "Heartbeat",
+};`,
+  },
+
+  weapon: {
+    rootType: "WeaponStatus",
+    schema: `syntax = "bistro1";
+package bist.commands;
+
+const MAX_VALUES = 16;
+
+struct AccelVec {
+  snorm10 x;
+  snorm10 y;
+  snorm10 z;
+}
+
+enum Command : ubits3 {
+  NOP = 0; HALT = 1; RUN = 2; VERSION = 3;
+  ERASE = 4; READ = 5; WRITE = 6;
+}
+
+message BootloaderCommand {
+  ubits6 request_id;
+  bool failed;
+  Command cmd;
+  uint8 param;
+}
+
+message WeaponStatus {
+  uint8 shot_counter;
+  optional AccelVec accel;
+  unorm4 battery;
+  uint8 ammo;
+  ubits16 flags;
+  uint16 last_shot_delta;
+  ubits4[..MAX_VALUES] values;
+}`,
+    js: `return {
+  "Active Burst": {
+    shot_counter: 12,
+    accel: null,
+    battery: 1.0,
+    ammo: 30,
+    flags: 0,
+    last_shot_delta: 255,
+    values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  },
+
+  "Idle / Near-Zero": {
+    battery: 0.01,
+  },
+
+  "With IMU Vector": {
+    shot_counter: 1,
+    accel: { x: -1.0, y: 0.25, z: 0.75 },
+    battery: 0.5,
+    ammo: 18,
+    flags: 0x0003,
+    last_shot_delta: 1200,
+    values: [9, 10],
+  },
+};`,
+  },
+
+  varints: {
+    rootType: "Showcase",
+    schema: `syntax = "bistro1";
+package demo.wire;
+
+const TAG_BYTES = 4;
+
+message SingleMaskable {
+  bool urgent;
+  uint32 error_code;
+}
+
+message Showcase {
+  int16 delta_zig;
+  uint32 counter;
+  uint64 timestamp_us;
+  float16 vbat_v;
+  snorm8 steering;
+  bytes[TAG_BYTES] auth_tag;
+  bytes[..8] payload;
+  SingleMaskable status;
+}`,
+    js: `return {
+  "Compact Varints": {
+    delta_zig: -1,
+    counter: 42,
+    timestamp_us: 0n,
+    vbat_v: 3.72,
+    steering: -0.35,
+    auth_tag: "DE AD BE EF",
+    payload: [0xCA, 0xFE],
+    status: { urgent: true, error_code: 0 },
+  },
+
+  "Large 64-bit": {
+    delta_zig: -300,
+    counter: 0x123456,
+    timestamp_us: 0x0102030405060708n,
+    vbat_v: 4.2,
+    steering: 1.0,
+    auth_tag: [0x11, 0x22, 0x33, 0x44],
+    payload: [],
+    status: { urgent: false, error_code: 404 },
+  },
+};`,
+  },
+};
+
+function sampleLiteralForBase(t, idx = 0) {
+  if (t.resolved) {
+    const d = t.resolved;
+    if (d.kind === "enum") {
+      const pick = d.items[Math.min(1, d.items.length - 1)];
+      return `${d.name}.${pick.name}`;
+    }
+    if (d.kind === "union") {
+      const v = d.variants.find((x) => x.type !== null) || d.variants[0];
+      return v.type ? `{ ${v.name}: ${sampleLiteralForField(v.type, 0)} }` : JSON.stringify(v.name);
+    }
+    return `{ ${d.fields.map((f, fi) => `${f.name}: ${sampleLiteralForField(f.type, fi)}`).join(", ")} }`;
+  }
+  const b = t.base;
+  if (b === "bool") return idx % 2 === 0 ? "true" : "false";
+  if (b === "float16") return "23.5";
+  if (b === "float") return "1.25";
+  if (b === "double") return "42.5";
+  if (b === "uint64") return "1024n";
+  if (b === "int64") return "-512n";
+  if (b === "uint32" || b === "uint16") return String(42 + idx * 10);
+  if (b === "int32" || b === "int16") return String(-12 - idx * 5);
+  const fp = parseFixedPrim(b);
+  if (fp) {
+    if (fp.kind === "ubits") return String(Math.min(5 + idx * 3, fp.width >= 31 ? 255 : (1 << fp.width) - 1));
+    if (fp.kind === "sbits") {
+      const cap = fp.width >= 31 ? 127 : (1 << (fp.width - 1)) - 1;
+      return String(Math.max(-cap, Math.min(cap, idx % 2 === 0 ? -3 : 7)));
+    }
+    if (fp.kind === "unorm") return idx % 2 === 0 ? "0.75" : "0.5";
+    if (fp.kind === "snorm") return ["-0.5", "0.25", "1.0"][idx % 3];
+  }
+  return "1";
+}
+
+function sampleLiteralForField(t, idx = 0) {
+  if (t.optional) return idx === 0 ? sampleLiteralForField({ ...t, optional: false }, idx) : "null";
+  if (t.base === "bytes") {
+    const n = t.arrayKind === "fixed" ? t.arraySize : Math.min(2, t.arraySize);
+    const hex = Array.from({ length: n }, (_, i) => ((0xA0 + i * 17) & 0xFF).toString(16).toUpperCase().padStart(2, "0")).join(" ");
+    return JSON.stringify(hex);
+  }
+  if (t.arrayKind === "fixed") return `[${Array.from({ length: t.arraySize }, (_, i) => sampleLiteralForBase(t, i)).join(", ")}]`;
+  if (t.arrayKind === "bounded") return `[${Array.from({ length: Math.min(3, t.arraySize) }, (_, i) => sampleLiteralForBase(t, i)).join(", ")}]`;
+  return sampleLiteralForBase(t, idx);
+}
+
+function generateStarterJs(decl) {
+  if (decl.kind === "union") {
+    const lines = ["return {"];
+    decl.variants.forEach((v, i) => {
+      if (v.type === null) lines.push(`  ${JSON.stringify(v.name)}: ${JSON.stringify(v.name)},`);
+      else lines.push(`  ${JSON.stringify(v.name)}: { ${v.name}: ${sampleLiteralForField(v.type, i)} },`);
+    });
+    lines.push("};");
+    return lines.join("\n");
+  }
+  if (decl.kind === "message" && decl.maskBits > 0) {
+    const sparseLines = [], fullLines = [];
+    let kept = 0;
+    decl.fields.forEach((f, i) => {
+      fullLines.push(`    ${f.name}: ${sampleLiteralForField(f.type, i)},`);
+      if (!f.maskable || kept < Math.max(1, Math.floor(decl.maskBits / 2))) {
+        sparseLines.push(`    ${f.name}: ${sampleLiteralForField(f.type, i)},`);
+        if (f.maskable) kept++;
+      }
+    });
+    return ["return {", '  "Sparse": {', ...sparseLines, "  },", '  "Full": {', ...fullLines, "  },", "};"].join("\n");
+  }
+  return ["return {", ...decl.fields.map((f, i) => `  ${f.name}: ${sampleLiteralForField(f.type, i)},`), "};"].join("\n");
+}
+
+/* ============================================================================
+ * 3. Syntax Highlighters
+ * ========================================================================== */
+
+const BISTRO_KW_SET = new Set(["syntax", "package", "import", "const", "enum", "struct", "message", "union", "optional"]);
+const BISTRO_TYPE_RE = /^(bool|uint8|uint16|uint32|uint64|int8|int16|int32|int64|float16|float|double|bytes|ubits\d+|sbits\d+|unorm\d+|snorm\d+)$/;
+
+function highlightBistro(code) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[{}[\]();:=.]|\.\.)/g;
+  let out = "", last = 0, m;
+  while ((m = re.exec(code)) !== null) {
+    if (m.index > last) out += escapeHtml(code.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("//") || tok.startsWith("/*")) out += `<span class="tok-cmt">${escapeHtml(tok)}</span>`;
+    else if (tok.startsWith('"')) out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+    else if (/^\d/.test(tok)) out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+    else if (/^[A-Za-z_]/.test(tok)) {
+      if (BISTRO_KW_SET.has(tok)) out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+      else if (BISTRO_TYPE_RE.test(tok)) out += `<span class="tok-type">${escapeHtml(tok)}</span>`;
+      else out += escapeHtml(tok);
+    } else out += `<span class="tok-punct">${escapeHtml(tok)}</span>`;
+    last = re.lastIndex;
+  }
+  if (last < code.length) out += escapeHtml(code.slice(last));
+  return out + "\n";
+}
+
+const JS_KW_SET = new Set(["return", "const", "let", "var", "true", "false", "null", "undefined", "new", "function", "if", "else", "for", "of", "in"]);
+
+function highlightJs(code) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0[xX][0-9a-fA-F_]+n?\b|\b\d[\d_]*(?:\.\d+)?n?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b(?=\s*:)|\b[A-Za-z_$][A-Za-z0-9_$]*\b|[{}[\]();:,.])/g;
+  let out = "", last = 0, m;
+  while ((m = re.exec(code)) !== null) {
+    if (m.index > last) out += escapeHtml(code.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("//") || tok.startsWith("/*")) out += `<span class="tok-cmt">${escapeHtml(tok)}</span>`;
+    else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+    else if (/^\d/.test(tok)) out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+    else if (/^[A-Za-z_$]/.test(tok)) {
+      if (JS_KW_SET.has(tok)) out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+      else if (/^\s*:/.test(code.slice(re.lastIndex))) out += `<span class="tok-key">${escapeHtml(tok)}</span>`;
+      else if (/^[A-Z]/.test(tok)) out += `<span class="tok-type">${escapeHtml(tok)}</span>`;
+      else out += escapeHtml(tok);
+    } else out += `<span class="tok-punct">${escapeHtml(tok)}</span>`;
+    last = re.lastIndex;
+  }
+  if (last < code.length) out += escapeHtml(code.slice(last));
+  return out + "\n";
+}
+
+function formatDecodedJs(val, indent = 0) {
+  const pad = "  ".repeat(indent), padIn = "  ".repeat(indent + 1);
+  if (val === null) return "null";
+  if (typeof val === "bigint") return `${val}n`;
+  if (typeof val === "string") return JSON.stringify(val);
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "[]";
+    const prims = val.every((x) => x === null || typeof x !== "object");
+    if (prims && val.length <= 16) return `[${val.map((x) => formatDecodedJs(x, 0)).join(", ")}]`;
+    return `[\n${val.map((x) => `${padIn}${formatDecodedJs(x, indent + 1)}`).join(",\n")}\n${pad}]`;
+  }
+  const entries = Object.entries(val);
+  if (entries.length === 0) return "{}";
+  return `{\n${entries.map(([k, v]) => `${padIn}${k}: ${formatDecodedJs(v, indent + 1)}`).join(",\n")}\n${pad}}`;
+}
+
+/* ============================================================================
+ * 4. Interactive Workbench Controller
+ * ========================================================================== */
+
+const els = {
+  workbench: document.getElementById("workbench"),
+  paneLeft: document.getElementById("paneLeft"),
+  schemaPane: document.getElementById("schemaPane"),
+  splitterV: document.getElementById("splitterV"),
+  splitterH: document.getElementById("splitterH"),
+  presetSelect: document.getElementById("presetSelect"),
+  schemaHashBtn: document.getElementById("schemaHashBtn"),
+  themeBtn: document.getElementById("themeBtn"),
+  schemaGutter: document.getElementById("schemaGutter"),
+  schemaHighlight: document.getElementById("schemaHighlight"),
+  schemaInput: document.getElementById("schemaInput"),
+  schemaError: document.getElementById("schemaError"),
+  schemaTypesBar: document.getElementById("schemaTypesBar"),
+  payloadModeGroup: document.getElementById("payloadModeGroup"),
+  rootTypeSelect: document.getElementById("rootTypeSelect"),
+  sampleBtn: document.getElementById("sampleBtn"),
+  jsEditorWrap: document.getElementById("jsEditorWrap"),
+  jsGutter: document.getElementById("jsGutter"),
+  jsHighlight: document.getElementById("jsHighlight"),
+  jsInput: document.getElementById("jsInput"),
+  hexDecodeWrap: document.getElementById("hexDecodeWrap"),
+  decodeTypeLabel: document.getElementById("decodeTypeLabel"),
+  useEncodedHexBtn: document.getElementById("useEncodedHexBtn"),
+  hexInput: document.getElementById("hexInput"),
+  decodeMeta: document.getElementById("decodeMeta"),
+  decodedPre: document.getElementById("decodedPre"),
+  payloadError: document.getElementById("payloadError"),
+  instanceBar: document.getElementById("instanceBar"),
+  vizErrorBanner: document.getElementById("vizErrorBanner"),
+  vizErrorText: document.getElementById("vizErrorText"),
+  vizFixSampleBtn: document.getElementById("vizFixSampleBtn"),
+  vizScroll: document.getElementById("vizScroll"),
+  streamSummary: document.getElementById("streamSummary"),
+  modeOverrideGroup: document.getElementById("modeOverrideGroup"),
+  streamTape: document.getElementById("streamTape"),
+  hexBytesStrip: document.getElementById("hexBytesStrip"),
+  copyHexBtn: document.getElementById("copyHexBtn"),
+  copyCppBtn: document.getElementById("copyCppBtn"),
+  byteBitOrderGroup: document.getElementById("byteBitOrderGroup"),
+  bytesGrid: document.getElementById("bytesGrid"),
+  breakdownMeta: document.getElementById("breakdownMeta"),
+  breakdownBody: document.getElementById("breakdownBody"),
+  inspLeft: document.getElementById("inspLeft"),
+  inspRight: document.getElementById("inspRight"),
+};
+
+const state = {
+  unit: null,
+  rootTypeName: "",
+  payloadMode: "encode",
+  jsByType: new Map(),
+  instances: [],
+  activeInstanceIdx: 0,
+  forceMode0: false,
+  byteOrder: "lsb",
+  result: null,
+  activeDecl: null,
+  lastEncodedHex: "",
+  pinnedSegId: null,
+  pinnedBitIdx: null,
+  pinnedByteIdx: null,
+  hoverSegId: null,
+  hoverBitIdx: null,
+  hoverByteIdx: null,
+  theme: "dark",
+  schemaErrorLine: null,
+};
+
+function renderEditorChrome(textarea, gutter, highlightPre, highlighter, errLine = null) {
+  const val = textarea.value;
+  highlightPre.firstElementChild.innerHTML = highlighter(val);
+  const lineCount = val.split("\n").length;
+  let gHtml = "";
+  for (let i = 1; i <= lineCount; i++) gHtml += `<span class="ln${errLine === i ? " ln-err" : ""}">${i}</span>`;
+  gutter.innerHTML = gHtml;
+  gutter.scrollTop = textarea.scrollTop;
+  highlightPre.scrollTop = textarea.scrollTop;
+  highlightPre.scrollLeft = textarea.scrollLeft;
+}
+
+function attachEditor(textarea, gutter, highlightPre, highlighter, onUpdate) {
+  const syncScroll = () => {
+    gutter.scrollTop = textarea.scrollTop;
+    highlightPre.scrollTop = textarea.scrollTop;
+    highlightPre.scrollLeft = textarea.scrollLeft;
+  };
+  textarea.addEventListener("scroll", syncScroll);
+  textarea.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const s = textarea.selectionStart, end = textarea.selectionEnd;
+      textarea.setRangeText("  ", s, end, "end");
+      renderEditorChrome(textarea, gutter, highlightPre, highlighter);
+      onUpdate();
+    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      compileAndRun();
+    }
+  });
+  let timer = null;
+  textarea.addEventListener("input", () => {
+    renderEditorChrome(textarea, gutter, highlightPre, highlighter);
+    clearTimeout(timer);
+    timer = setTimeout(onUpdate, 110);
+  });
+}
+
+function buildJsScope(unit) {
+  const scope = {};
+  for (const c of unit.consts) scope[c.name] = bigIntToJsVal(c.value);
+  for (const d of unit.decls) {
+    if (d.kind === "enum") {
+      const obj = {};
+      for (const it of d.items) obj[it.name] = bigIntToJsVal(it.value);
+      scope[d.name] = Object.freeze(obj);
+    } else if (d.kind === "union") {
+      const helper = {};
+      for (const v of d.variants) {
+        helper[v.name] = v.type === null
+          ? () => ({ $type: d.name, $variant: v.name, $value: null })
+          : (val) => ({ $type: d.name, $variant: v.name, $value: val });
+      }
+      scope[d.name] = Object.freeze(helper);
+    }
+  }
+  return scope;
+}
+
+function isMultiInstanceMap(val, rootDecl) {
+  if (!val || typeof val !== "object" || Array.isArray(val) || ArrayBuffer.isView(val)) return false;
+  if ("$type" in val || "$variant" in val) return false;
+  const keys = Object.keys(val);
+  if (keys.length === 0) return false;
+  const isPlainEntry = (item) =>
+    typeof item === "string" || (Boolean(item) && typeof item === "object" && !Array.isArray(item) && !ArrayBuffer.isView(item));
+  if (!keys.every((k) => isPlainEntry(val[k]))) return false;
+
+  if (rootDecl.kind === "struct" || rootDecl.kind === "message") {
+    const fieldNames = new Set(rootDecl.fields.map((f) => f.name));
+    if (keys.some((k) => fieldNames.has(k))) return false;
+    if (keys.some((k) => typeof val[k] === "string")) return false;
+    if (keys.length === 1 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(keys[0])) {
+      const inner = val[keys[0]];
+      const innerKeys = Object.keys(inner);
+      if (!("$type" in inner) && (innerKeys.length === 0 || innerKeys.some((ik) => !fieldNames.has(ik)))) return false;
+    }
+  } else if (rootDecl.kind === "union") {
+    const varNames = new Set(rootDecl.variants.map((v) => v.name));
+    if (keys.length === 1 && varNames.has(keys[0])) return false;
+    if ("tag" in val && !varNames.has("tag")) return false;
+  }
+  return true;
+}
+
+function setInlineError(el, msg) {
+  if (msg) { el.textContent = msg; el.classList.add("visible"); }
+  else { el.textContent = ""; el.classList.remove("visible"); }
+}
+
+function setVizError(msg, offerSample = false) {
+  if (msg) {
+    els.vizErrorText.textContent = msg;
+    els.vizFixSampleBtn.style.display = offerSample ? "inline-flex" : "none";
+    els.vizErrorBanner.classList.add("visible");
+    els.vizScroll.classList.add("is-stale");
+  } else {
+    els.vizErrorBanner.classList.remove("visible");
+    els.vizScroll.classList.remove("is-stale");
+  }
+}
+
+function getSelectedRootDecl() {
+  if (!state.unit) return null;
+  const serializable = state.unit.decls.filter((d) => d.kind !== "enum");
+  return serializable.find((d) => d.name === state.rootTypeName) || serializable[serializable.length - 1] || null;
+}
+
+function clearPins() {
+  state.pinnedSegId = null;
+  state.pinnedBitIdx = null;
+  state.pinnedByteIdx = null;
+}
+
+function switchRootType(newTypeName) {
+  if (!state.unit) return;
+  if (state.rootTypeName && state.payloadMode === "encode") {
+    state.jsByType.set(state.rootTypeName, els.jsInput.value);
+  }
+  state.rootTypeName = newTypeName;
+  els.rootTypeSelect.value = newTypeName;
+  clearPins();
+  state.activeInstanceIdx = 0;
+
+  const decl = getSelectedRootDecl();
+  if (decl) {
+    els.decodeTypeLabel.textContent = `${decl.kind} ${decl.name}`;
+    if (state.jsByType.has(decl.name)) {
+      els.jsInput.value = state.jsByType.get(decl.name);
+    } else {
+      const starter = generateStarterJs(decl);
+      state.jsByType.set(decl.name, starter);
+      els.jsInput.value = starter;
+    }
+    renderEditorChrome(els.jsInput, els.jsGutter, els.jsHighlight, highlightJs);
+  }
+  renderSchemaTypesBar();
+  runPayload();
+}
+
+function compileOnly() {
+  try {
+    const unit = compileBistroSchema(els.schemaInput.value);
+    state.unit = unit;
+    state.schemaErrorLine = null;
+    setInlineError(els.schemaError, null);
+    renderEditorChrome(els.schemaInput, els.schemaGutter, els.schemaHighlight, highlightBistro, null);
+
+    els.schemaHashBtn.textContent = `Hash ${hex32(unit.schemaHash)}`;
+    els.schemaHashBtn.classList.remove("is-err");
+
+    const serializable = unit.decls.filter((d) => d.kind !== "enum");
+    if (serializable.length === 0) throw new BistroCompileError("Define at least one struct, message, or union.");
+
+    const prev = state.rootTypeName || els.rootTypeSelect.value;
+    els.rootTypeSelect.innerHTML = "";
+    for (const d of serializable) {
+      const opt = document.createElement("option");
+      opt.value = d.name;
+      opt.textContent = `${d.name} (≤${d.maxBytes}B)`;
+      els.rootTypeSelect.appendChild(opt);
+    }
+    if (serializable.some((d) => d.name === prev)) {
+      state.rootTypeName = prev;
+    } else {
+      state.rootTypeName = serializable[serializable.length - 1].name;
+      const decl = getSelectedRootDecl();
+      if (decl && !state.jsByType.has(decl.name)) {
+        const starter = generateStarterJs(decl);
+        state.jsByType.set(decl.name, starter);
+        els.jsInput.value = starter;
+        renderEditorChrome(els.jsInput, els.jsGutter, els.jsHighlight, highlightJs);
+      }
+    }
+    els.rootTypeSelect.value = state.rootTypeName;
+    const decl = getSelectedRootDecl();
+    if (decl) els.decodeTypeLabel.textContent = `${decl.kind} ${decl.name}`;
+
+    renderSchemaTypesBar();
+    return true;
+  } catch (err) {
+    state.schemaErrorLine = err.loc ? err.loc.line : null;
+    renderEditorChrome(els.schemaInput, els.schemaGutter, els.schemaHighlight, highlightBistro, state.schemaErrorLine);
+    setInlineError(els.schemaError, err.message || String(err));
+    els.schemaHashBtn.textContent = "Schema Error";
+    els.schemaHashBtn.classList.add("is-err");
+    setVizError(`Schema Error: ${err.message || String(err)}`, false);
+    return false;
+  }
+}
+
+function renderSchemaTypesBar() {
+  if (!state.unit) return;
+  els.schemaTypesBar.innerHTML = "";
+  for (const d of state.unit.decls) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const isEnum = d.kind === "enum";
+    chip.className = "type-chip" + (d.name === state.rootTypeName ? " selected" : "") + (isEnum ? " is-enum" : "");
+    chip.innerHTML = `<span>${escapeHtml(d.name)}</span><span class="chip-meta">${d.maxBits}b</span>`;
+    const extra = d.kind === "message" ? ` · M=${d.maskBits}` : d.kind === "union" ? ` · ${d.tagBits}b tag` : "";
+    chip.title = `${d.kind} ${d.fqn} (${d.maxBits}b${extra}) · ${hex32(d.schemaHash)}`;
+    if (!isEnum) chip.addEventListener("click", () => switchRootType(d.name));
+    else chip.disabled = true;
+    els.schemaTypesBar.appendChild(chip);
+  }
+}
+
+function runPayload() {
+  if (!state.unit) return;
+  if (state.payloadMode === "decode") runHexDecode();
+  else evaluateJsAndRender();
+}
+
+function evaluateJsAndRender() {
+  const rootDecl = getSelectedRootDecl();
+  if (!rootDecl) return;
+
+  state.jsByType.set(rootDecl.name, els.jsInput.value);
+
+  const scope = buildJsScope(state.unit);
+  const argNames = Object.keys(scope);
+  const argVals = argNames.map((k) => scope[k]);
+  const code = els.jsInput.value.trim();
+
+  let evaluated;
+  try {
+    const body = /\breturn\b/.test(code) ? code : `return (\n${code}\n);`;
+    const fn = new Function(...argNames, `"use strict";\n${body}`);
+    evaluated = fn(...argVals);
+    setInlineError(els.payloadError, null);
+  } catch (err) {
+    setInlineError(els.payloadError, `JS Error: ${err.message || String(err)}`);
+    setVizError(`JS Error: ${err.message || String(err)}`, false);
+    return;
+  }
+
+  const serializable = state.unit.decls.filter((d) => d.kind !== "enum");
+  const resolveDeclForVal = (val) => {
+    if (val && typeof val === "object" && typeof val.$type === "string") {
+      const explicit = serializable.find((d) => d.name === val.$type || d.fqn === val.$type);
+      if (explicit) return explicit;
+    }
+    return rootDecl;
+  };
+
+  let rawList;
+  if (isMultiInstanceMap(evaluated, rootDecl)) {
+    const prevName = state.instances[state.activeInstanceIdx]?.name;
+    rawList = Object.entries(evaluated).map(([name, value]) => ({ name, value }));
+    const keepIdx = rawList.findIndex((x) => x.name === prevName);
+    state.activeInstanceIdx = keepIdx >= 0 ? keepIdx : 0;
+  } else {
+    rawList = [{ name: rootDecl.name, value: evaluated }];
+    state.activeInstanceIdx = 0;
+  }
+
+  state.instances = rawList.map((inst) => {
+    const decl = resolveDeclForVal(inst.value);
+    try {
+      const r = serializeAnnotated(decl, inst.value, { forceMode0: state.forceMode0 });
+      return { ...inst, decl, previewResult: r, previewError: null };
+    } catch (e) {
+      return { ...inst, decl, previewResult: null, previewError: e.message || String(e) };
+    }
+  });
+
+  renderInstanceBar();
+  showActiveInstance();
+}
+
+function renderInstanceBar() {
+  if (state.payloadMode === "decode" || state.instances.length <= 1) {
+    els.instanceBar.classList.remove("visible");
+    els.instanceBar.innerHTML = "";
+    return;
+  }
+  els.instanceBar.classList.add("visible");
+  els.instanceBar.innerHTML = "";
+  state.instances.forEach((inst, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "inst-tab" + (idx === state.activeInstanceIdx ? " active" : "");
+    const sizeHtml = inst.previewError
+      ? `<span class="inst-size is-err">err</span>`
+      : `<span class="inst-size">${inst.previewResult.wireBytes.length}B</span>`;
+    btn.innerHTML = `<span>${escapeHtml(inst.name)}</span>${sizeHtml}`;
+    btn.addEventListener("click", () => {
+      state.activeInstanceIdx = idx;
+      clearPins();
+      renderInstanceBar();
+      showActiveInstance();
+    });
+    els.instanceBar.appendChild(btn);
+  });
+}
+
+function showActiveInstance() {
+  const inst = state.instances[state.activeInstanceIdx];
+  if (!inst) return;
+  if (inst.previewError) {
+    setInlineError(els.payloadError, inst.previewError);
+    setVizError(`Encode Error: ${inst.previewError}`, inst.previewError.startsWith("UnknownField:"));
+    return;
+  }
+  setInlineError(els.payloadError, null);
+  setVizError(null);
+  state.result = inst.previewResult;
+  state.activeDecl = inst.decl;
+  state.lastEncodedHex = [...inst.previewResult.wireBytes].map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+  state.hoverSegId = null;
+  state.hoverBitIdx = null;
+  state.hoverByteIdx = null;
+  if (state.pinnedSegId !== null && state.pinnedSegId >= state.result.segments.length) clearPins();
+  renderVisualizer();
+}
+
+function runHexDecode() {
+  const rootDecl = getSelectedRootDecl();
+  if (!rootDecl) return;
+  els.instanceBar.classList.remove("visible");
+
+  let rawBytes;
+  try {
+    rawBytes = parseHexStringToBytes(els.hexInput.value);
+  } catch (err) {
+    setInlineError(els.payloadError, err.message || String(err));
+    setVizError(`Hex Error: ${err.message || String(err)}`, false);
+    els.decodedPre.textContent = "";
+    els.decodeMeta.textContent = "";
+    return;
+  }
+
+  try {
+    const res = decodeAnnotated(rootDecl, rawBytes);
+    setInlineError(els.payloadError, null);
+    setVizError(null);
+    state.result = res;
+    state.activeDecl = rootDecl;
+    state.hoverSegId = null;
+    state.hoverBitIdx = null;
+    state.hoverByteIdx = null;
+    clearPins();
+
+    els.decodedPre.innerHTML = highlightJs(formatDecodedJs(res.decodedValue));
+    els.decodeMeta.textContent = res.trailingBytes > 0
+      ? `${res.wireBytes.length}B read (+${res.trailingBytes}B trailing)`
+      : `${res.wireBytes.length}B (${res.payloadBits}b)`;
+    renderVisualizer();
+  } catch (err) {
+    setInlineError(els.payloadError, err.message || String(err));
+    setVizError(`Decode Error: ${err.message || String(err)}`, false);
+    els.decodedPre.textContent = "";
+    els.decodeMeta.textContent = "";
+  }
+}
+
+function renderVisualizer() {
+  const res = state.result;
+  const decl = state.activeDecl;
+  if (!res || !decl) return;
+
+  /* 1. Bit-Stream Header Summary */
+  let modeHtml = "";
+  if (res.modeSummary && res.modeSummary.isMessage) {
+    const ms = res.modeSummary;
+    if (ms.maskBits === 0) modeHtml = " · Inline (M=0)";
+    else if (ms.useMasked) modeHtml = ` · Mode 1 (saved ${ms.netSavings}b)`;
+    else if (ms.forced) modeHtml = ` · <span class="mode-forced">Mode 0 forced (+${ms.wouldSave}b)</span>`;
+    else modeHtml = " · Mode 0";
+  } else if (decl.kind === "union") {
+    modeHtml = ` · ${decl.tagBits}b tag`;
+  }
+  els.streamSummary.innerHTML = `<strong>${res.wireBytes.length} B</strong> · ${res.payloadBits}/${decl.maxBits}b${modeHtml}`;
+  els.modeOverrideGroup.style.display = state.payloadMode === "encode" ? "inline-flex" : "none";
+
+  /* 2. Bit-Stream Groups */
+  els.streamTape.innerHTML = "";
+  for (const seg of res.segments) {
+    if (seg.bitCount === 0) continue;
+    const grp = document.createElement("div");
+    grp.className = "seg-group" + (seg.isControl ? " is-ctrl" : "") + (seg.isPad ? " is-pad" : "");
+    grp.dataset.segId = String(seg.id);
+    if (!seg.isControl && !seg.isPad && seg.color) {
+      grp.style.setProperty("--seg-line", fgColor(seg.color));
+      grp.style.setProperty("--seg-bg", bgColor(seg.color));
+    }
+
+    const head = document.createElement("div");
+    head.className = "seg-head";
+    const nameEl = document.createElement("span");
+    nameEl.className = "seg-name";
+    if (!seg.isControl && !seg.isPad && seg.color) nameEl.style.color = fgColor(seg.color);
+    nameEl.textContent = seg.shortLabel;
+    nameEl.title = seg.path;
+    const widthEl = document.createElement("span");
+    widthEl.className = "seg-width";
+    widthEl.textContent = seg.role === "DATA" ? `${seg.bitCount}b` : `${seg.role} ${seg.bitCount}b`;
+    head.append(nameEl, widthEl);
+
+    const bitsWrap = document.createElement("div");
+    bitsWrap.className = "seg-bits";
+    const maxInline = 32;
+    const renderCount = Math.min(seg.bitCount, maxInline);
+    for (let k = 0; k < renderCount; k++) {
+      const bitObj = res.bits[seg.startBit + k];
+      const cell = document.createElement("div");
+      cell.className = "bit-cell" + (bitObj.index > 0 && bitObj.index % 8 === 0 ? " byte-start" : "");
+      cell.dataset.bitIdx = String(bitObj.index);
+      cell.innerHTML = `<span>${bitObj.bit}</span><span class="bit-idx">${bitObj.index}</span>`;
+      if (bitObj.subInfo && typeof bitObj.subInfo === "object" && bitObj.subInfo.dotColor) {
+        const dot = document.createElement("span");
+        dot.className = "mask-dot";
+        dot.style.background = bitObj.subInfo.dotColor;
+        cell.appendChild(dot);
+      }
+      cell.addEventListener("mouseenter", (e) => { e.stopPropagation(); setHover(seg.id, bitObj.index); });
+      cell.addEventListener("click", (e) => { e.stopPropagation(); togglePin(seg.id, bitObj.index); });
+      bitsWrap.appendChild(cell);
+    }
+    if (seg.bitCount > maxInline) {
+      const more = document.createElement("div");
+      more.className = "bit-cell";
+      more.style.width = "auto";
+      more.style.padding = "0 6px";
+      more.style.fontSize = "10.5px";
+      more.textContent = `+${seg.bitCount - maxInline}b`;
+      bitsWrap.appendChild(more);
+    }
+
+    const valEl = document.createElement("div");
+    valEl.className = "seg-val";
+    valEl.textContent = seg.valueDesc;
+    valEl.title = seg.valueDesc;
+
+    grp.append(head, bitsWrap, valEl);
+    grp.addEventListener("mouseenter", () => setHover(seg.id, null));
+    grp.addEventListener("mouseleave", () => clearHover());
+    grp.addEventListener("click", () => togglePin(seg.id, null));
+    els.streamTape.appendChild(grp);
+  }
+
+  /* 3. Inline Wire Hex Strip + Packed Byte Blocks */
+  els.hexBytesStrip.innerHTML = "";
+  if (res.wireBytes.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "sec-meta";
+    empty.textContent = "0 bytes";
+    els.hexBytesStrip.appendChild(empty);
+  } else {
+    for (let bi = 0; bi < res.wireBytes.length; bi++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "hex-byte-btn";
+      btn.dataset.byteIdx = String(bi);
+      btn.textContent = "0x" + res.wireBytes[bi].toString(16).toUpperCase().padStart(2, "0");
+      btn.title = `Byte ${bi} (bits ${bi * 8}..${bi * 8 + 7})`;
+      btn.addEventListener("mouseenter", () => setHoverByte(bi));
+      btn.addEventListener("mouseleave", () => clearHover());
+      btn.addEventListener("click", () => togglePinByte(bi));
+      els.hexBytesStrip.appendChild(btn);
+    }
+  }
+
+  els.bytesGrid.innerHTML = "";
+  for (let bi = 0; bi < res.wireBytes.length; bi++) {
+    const bVal = res.wireBytes[bi];
+    const bBlock = document.createElement("div");
+    bBlock.className = "byte-block";
+    bBlock.dataset.byteCard = String(bi);
+    const binStr = bVal.toString(2).padStart(8, "0");
+    bBlock.innerHTML = `
+      <div class="byte-block-hdr">
+        <span class="byte-idx">Byte ${bi}</span>
+        <span class="byte-bin">0b${binStr.slice(0, 4)}_${binStr.slice(4)}</span>
+        <span class="byte-hex">0x${bVal.toString(16).toUpperCase().padStart(2, "0")}</span>
+      </div>
+    `;
+    const cells = document.createElement("div");
+    cells.className = "byte-cells";
+    for (let col = 0; col < 8; col++) {
+      const inByte = state.byteOrder === "lsb" ? col : 7 - col;
+      const globalIdx = bi * 8 + inByte;
+      const bitObj = res.bits[globalIdx];
+      const pbit = document.createElement("div");
+      pbit.className = "pbit" + (bitObj.isControl ? " is-ctrl" : "") + (bitObj.isPad ? " is-pad" : "");
+      pbit.dataset.bitIdx = String(globalIdx);
+      pbit.dataset.segId = String(bitObj.segId);
+      if (!bitObj.isControl && !bitObj.isPad && bitObj.color) {
+        pbit.style.background = bgColor(bitObj.color);
+        pbit.style.color = fgColor(bitObj.color);
+      }
+      pbit.innerHTML = `<span class="pbit-v">${bitObj.bit}</span><span class="pbit-b">b${inByte}</span>`;
+      if (bitObj.subInfo && typeof bitObj.subInfo === "object" && bitObj.subInfo.dotColor) {
+        const dot = document.createElement("span");
+        dot.className = "mask-dot";
+        dot.style.background = bitObj.subInfo.dotColor;
+        pbit.appendChild(dot);
+      }
+      pbit.addEventListener("mouseenter", () => setHover(bitObj.segId, globalIdx));
+      pbit.addEventListener("mouseleave", () => clearHover());
+      pbit.addEventListener("click", () => togglePin(bitObj.segId, globalIdx));
+      cells.appendChild(pbit);
+    }
+    bBlock.appendChild(cells);
+    els.bytesGrid.appendChild(bBlock);
+  }
+
+  /* 4. Breakdown Table */
+  const omittedCount = res.segments.filter((s) => s.isOmitted).length;
+  els.breakdownMeta.textContent = omittedCount > 0
+    ? `${res.segments.length} segments · ${omittedCount} omitted`
+    : `${res.segments.length} segments`;
+  els.breakdownBody.innerHTML = "";
+  for (const seg of res.segments) {
+    const tr = document.createElement("tr");
+    tr.dataset.segId = String(seg.id);
+    if (seg.isOmitted) tr.classList.add("omitted-row");
+
+    const dotStyle = seg.isControl
+      ? "background:var(--ctrl-bg);border:1px dashed var(--ctrl-border);"
+      : seg.isPad
+        ? "background:var(--border-strong);"
+        : `background:${seg.color ? fgColor(seg.color) : "var(--accent)"};`;
+
+    const roleStyle = (!seg.isControl && !seg.isPad && !seg.isOmitted && seg.color)
+      ? `color:${fgColor(seg.color)};`
+      : "";
+
+    const rangeTxt = seg.bitCount === 0
+      ? "0b"
+      : seg.bitCount === 1
+        ? `b${seg.startBit} (1b)`
+        : `b${seg.startBit}..${seg.startBit + seg.bitCount - 1} (${seg.bitCount}b)`;
+
+    const bitsPreview = seg.bitCount === 0
+      ? "—"
+      : seg.streamBits.length > 16
+        ? seg.streamBits.slice(0, 16) + "…"
+        : seg.streamBits;
+
+    tr.innerHTML = `
+      <td title="${escapeHtml(seg.path)}"><span class="field-dot" style="${dotStyle}"></span>${escapeHtml(seg.path)}</td>
+      <td><span class="role-label${seg.isControl ? " is-ctrl" : ""}" style="${roleStyle}">${seg.role}</span></td>
+      <td style="color:var(--fg-muted);" title="${escapeHtml(seg.typeLabel)}">${escapeHtml(seg.typeLabel)}</td>
+      <td title="${rangeTxt}">${rangeTxt}</td>
+      <td title="${seg.streamBits || "0b"}">${bitsPreview}</td>
+      <td title="${escapeHtml(seg.valueDesc)}">${escapeHtml(seg.valueDesc)}</td>
+    `;
+    tr.addEventListener("mouseenter", () => setHover(seg.id, null));
+    tr.addEventListener("mouseleave", () => clearHover());
+    tr.addEventListener("click", () => togglePin(seg.id, null));
+    els.breakdownBody.appendChild(tr);
+  }
+
+  applyHighlightState();
+}
+
+/* ---------- Cross-Highlighting & Contextual Status Footer ---------- */
+function togglePin(segId, bitIdx = null) {
+  state.pinnedByteIdx = null;
+  if (state.pinnedSegId === segId && state.pinnedBitIdx === bitIdx) {
+    state.pinnedSegId = null;
+    state.pinnedBitIdx = null;
+  } else {
+    state.pinnedSegId = segId;
+    state.pinnedBitIdx = bitIdx;
+  }
+  applyHighlightState();
+}
+
+function togglePinByte(byteIdx) {
+  state.pinnedSegId = null;
+  state.pinnedBitIdx = null;
+  state.pinnedByteIdx = state.pinnedByteIdx === byteIdx ? null : byteIdx;
+  applyHighlightState();
+}
+
+function setHover(segId, bitIdx) {
+  state.hoverByteIdx = null;
+  state.hoverSegId = segId;
+  state.hoverBitIdx = bitIdx;
+  applyHighlightState();
+}
+
+function setHoverByte(byteIdx) {
+  state.hoverByteIdx = byteIdx;
+  state.hoverSegId = null;
+  state.hoverBitIdx = null;
+  applyHighlightState();
+}
+
+function clearHover() {
+  state.hoverByteIdx = null;
+  state.hoverSegId = null;
+  state.hoverBitIdx = null;
+  applyHighlightState();
+}
+
+function applyHighlightState() {
+  const res = state.result;
+  const decl = state.activeDecl;
+  if (!res || !decl) return;
+
+  const activeByteIdx = state.hoverByteIdx !== null
+    ? state.hoverByteIdx
+    : (state.hoverSegId === null ? state.pinnedByteIdx : null);
+
+  if (activeByteIdx !== null && activeByteIdx < res.wireBytes.length) {
+    const bi = activeByteIdx;
+    const bStart = bi * 8, bEnd = bStart + 7;
+    const segsInByte = new Set();
+    for (let k = bStart; k <= bEnd && k < res.bits.length; k++) segsInByte.add(res.bits[k].segId);
+
+    document.querySelectorAll(".seg-group").forEach((el) => {
+      const id = Number(el.dataset.segId);
+      el.classList.toggle("active", segsInByte.has(id));
+      el.classList.toggle("dimmed", !segsInByte.has(id));
+    });
+    document.querySelectorAll(".pbit").forEach((el) => {
+      const inB = (Number(el.dataset.bitIdx) >>> 3) === bi;
+      el.classList.toggle("active", inB);
+      el.classList.toggle("dimmed", !inB);
+    });
+    document.querySelectorAll(".bit-cell[data-bit-idx]").forEach((el) => {
+      el.classList.toggle("bit-hl", (Number(el.dataset.bitIdx) >>> 3) === bi);
+    });
+    document.querySelectorAll(".byte-block").forEach((el) => {
+      el.classList.toggle("byte-hl", Number(el.dataset.byteCard) === bi);
+    });
+    document.querySelectorAll(".hex-byte-btn[data-byte-idx]").forEach((el) => {
+      el.classList.toggle("hl", Number(el.dataset.byteIdx) === bi);
+    });
+    document.querySelectorAll("table.breakdown tbody tr").forEach((el) => {
+      el.classList.toggle("active", segsInByte.has(Number(el.dataset.segId)));
+    });
+
+    const bv = res.wireBytes[bi];
+    const bin = bv.toString(2).padStart(8, "0");
+    const pinTxt = state.pinnedByteIdx === bi ? `<span class="pin-label">Pinned</span>` : "";
+    els.inspLeft.innerHTML = `${pinTxt}<span class="status-strong">Byte ${bi}</span><span>0x${bv.toString(16).toUpperCase().padStart(2, "0")}</span><span>0b${bin.slice(0, 4)}_${bin.slice(4)} (${bv})</span>`;
+    els.inspRight.innerHTML = `<span>bits ${bStart}..${bEnd} · ${segsInByte.size} segment${segsInByte.size === 1 ? "" : "s"}</span>`;
+    return;
+  }
+
+  const activeSegId = state.hoverSegId !== null ? state.hoverSegId : state.pinnedSegId;
+  const activeBitIdx = state.hoverSegId !== null ? state.hoverBitIdx : state.pinnedBitIdx;
+  const activeSeg = activeSegId !== null ? res.segments[activeSegId] : null;
+
+  let linkedPath = null;
+  if (activeBitIdx !== null && res.bits[activeBitIdx]) {
+    const sub = res.bits[activeBitIdx].subInfo;
+    if (sub && typeof sub === "object" && sub.targetPath) linkedPath = sub.targetPath;
+  }
+
+  const linkedMaskBits = new Set();
+  if (activeSeg && !activeSeg.isPad && activeSeg.role !== "MASK" && activeSeg.role !== "HDR") {
+    const baseFieldPath = activeSeg.path.replace(/\[\d+\].*$/, "");
+    for (const b of res.bits) {
+      if (b.subInfo && typeof b.subInfo === "object" && (b.subInfo.targetPath === activeSeg.path || b.subInfo.targetPath === baseFieldPath)) {
+        linkedMaskBits.add(b.index);
+      }
+    }
+  }
+
+  const isSegMatch = (seg) => {
+    if (!activeSeg) return false;
+    if (seg.id === activeSegId) return true;
+    if (linkedPath && (seg.path === linkedPath || seg.path.startsWith(linkedPath + ".") || seg.path.startsWith(linkedPath + "["))) return true;
+    return false;
+  };
+
+  const isSegRelated = (seg) => {
+    if (!activeSeg) return false;
+    if (isSegMatch(seg)) return true;
+    if (!activeSeg.isPad && activeSeg.role !== "MASK" && activeSeg.role !== "HDR") {
+      if (seg.path === activeSeg.path || seg.path.startsWith(activeSeg.path + ".") || seg.path.startsWith(activeSeg.path + "[")) return true;
+    }
+    if (linkedMaskBits.size > 0 && seg.role === "MASK") return true;
+    return false;
+  };
+
+  const touchedBytes = new Set();
+  if (activeSeg) {
+    for (const seg of res.segments) {
+      if (isSegMatch(seg)) {
+        for (let b = seg.startBit; b < seg.startBit + seg.bitCount; b++) touchedBytes.add(b >>> 3);
+      }
+    }
+    for (const mb of linkedMaskBits) touchedBytes.add(mb >>> 3);
+  }
+
+  document.querySelectorAll(".seg-group").forEach((el) => {
+    const seg = res.segments[Number(el.dataset.segId)];
+    el.classList.toggle("active", isSegMatch(seg));
+    el.classList.toggle("dimmed", activeSeg !== null && !isSegRelated(seg));
+  });
+  document.querySelectorAll(".pbit").forEach((el) => {
+    const seg = res.segments[Number(el.dataset.segId)];
+    const bIdx = Number(el.dataset.bitIdx);
+    const bitSelected = bIdx === activeBitIdx || linkedMaskBits.has(bIdx);
+    el.classList.toggle("active", bitSelected || (activeBitIdx === null && isSegMatch(seg)));
+    el.classList.toggle("dimmed", activeSeg !== null && !bitSelected && !isSegRelated(seg));
+  });
+  document.querySelectorAll(".bit-cell[data-bit-idx]").forEach((el) => {
+    const bIdx = Number(el.dataset.bitIdx);
+    el.classList.toggle("bit-hl", bIdx === activeBitIdx || linkedMaskBits.has(bIdx));
+  });
+  document.querySelectorAll(".byte-block").forEach((el) => {
+    el.classList.toggle("byte-hl", touchedBytes.has(Number(el.dataset.byteCard)));
+  });
+  document.querySelectorAll("table.breakdown tbody tr").forEach((el) => {
+    el.classList.toggle("active", isSegMatch(res.segments[Number(el.dataset.segId)]));
+  });
+  document.querySelectorAll(".hex-byte-btn[data-byte-idx]").forEach((el) => {
+    el.classList.toggle("hl", touchedBytes.has(Number(el.dataset.byteIdx)));
+  });
+
+  if (!activeSeg) {
+    els.inspLeft.innerHTML = `<span>${res.payloadBits} payload bits (${res.controlBits} control, ${res.dataBits} data) + ${res.padBits} pad</span>`;
+    els.inspRight.innerHTML = `<span>${escapeHtml(decl.name)} ${hex32(decl.schemaHash)}</span>`;
+    return;
+  }
+
+  const seg = activeSeg;
+  const bitObj = activeBitIdx !== null ? res.bits[activeBitIdx] : null;
+  const pinTxt = state.pinnedSegId !== null ? `<span class="pin-label">Pinned</span>` : "";
+  const subDetail = bitObj && bitObj.subInfo
+    ? (typeof bitObj.subInfo === "object" ? bitObj.subInfo.text : bitObj.subInfo)
+    : seg.valueDesc;
+
+  els.inspLeft.innerHTML = `
+    ${pinTxt}
+    <span>${seg.role}</span>
+    <span class="status-strong">${escapeHtml(seg.path)}</span>
+    <span>(${escapeHtml(seg.typeLabel)})</span>
+    <span>→</span>
+    <span class="status-accent">${escapeHtml(subDetail)}</span>
+  `;
+
+  if (bitObj) {
+    const byteI = bitObj.index >>> 3;
+    const bitInB = bitObj.index & 7;
+    els.inspRight.innerHTML = `<span>bit #${bitObj.index} = ${bitObj.bit} · Byte ${byteI}, b${bitInB} (0x${(1 << bitInB).toString(16).toUpperCase().padStart(2, "0")})</span>`;
+  } else if (seg.bitCount > 0) {
+    const msbBin = seg.bitCount <= 16 ? ` · 0b${[...seg.streamBits].reverse().join("")}` : "";
+    els.inspRight.innerHTML = `<span>bits ${seg.startBit}..${seg.startBit + seg.bitCount - 1} (${seg.bitCount}b)${msbBin}</span>`;
+  } else {
+    els.inspRight.innerHTML = `<span>0 wire bits</span>`;
+  }
+}
+
+/* ---------- Resizable Splitters ---------- */
+function setupSplitters() {
+  let dragV = false, dragH = false;
+  els.splitterV.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragV = true;
+    els.splitterV.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  });
+  els.splitterH.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragH = true;
+    els.splitterH.classList.add("dragging");
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (dragV) {
+      const rect = els.workbench.getBoundingClientRect();
+      els.paneLeft.style.width = `${Math.max(26, Math.min(64, ((e.clientX - rect.left) / rect.width) * 100))}%`;
+    } else if (dragH) {
+      const rect = els.paneLeft.getBoundingClientRect();
+      els.schemaPane.style.height = `${Math.max(22, Math.min(78, ((e.clientY - rect.top) / rect.height) * 100))}%`;
+    }
+  });
+  window.addEventListener("mouseup", () => {
+    if (dragV || dragH) {
+      dragV = false; dragH = false;
+      els.splitterV.classList.remove("dragging");
+      els.splitterH.classList.remove("dragging");
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    }
+  });
+}
+
+function compileAndRun() { if (compileOnly()) runPayload(); }
+
+function loadPreset(key) {
+  const p = PRESETS[key] || PRESETS.sensor;
+  state.jsByType.clear();
+  state.rootTypeName = p.rootType;
+  state.activeInstanceIdx = 0;
+  clearPins();
+  state.jsByType.set(p.rootType, p.js);
+  els.schemaInput.value = p.schema;
+  els.jsInput.value = p.js;
+  renderEditorChrome(els.schemaInput, els.schemaGutter, els.schemaHighlight, highlightBistro);
+  renderEditorChrome(els.jsInput, els.jsGutter, els.jsHighlight, highlightJs);
+  compileAndRun();
+  if (state.lastEncodedHex) els.hexInput.value = state.lastEncodedHex;
+}
+
+function setPayloadMode(mode) {
+  state.payloadMode = mode;
+  els.payloadModeGroup.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.pmode === mode));
+  if (mode === "decode") {
+    els.jsEditorWrap.style.display = "none";
+    els.hexDecodeWrap.classList.add("active");
+    els.sampleBtn.style.display = "none";
+    if (!els.hexInput.value.trim() && state.lastEncodedHex) els.hexInput.value = state.lastEncodedHex;
+  } else {
+    els.jsEditorWrap.style.display = "flex";
+    els.hexDecodeWrap.classList.remove("active");
+    els.sampleBtn.style.display = "inline-flex";
+  }
+  runPayload();
+}
+
+function flashBtn(btn, label) {
+  const orig = btn.textContent;
+  btn.textContent = label;
+  setTimeout(() => { btn.textContent = orig; }, 1000);
+}
+
+/* ---------- Events ---------- */
+els.presetSelect.addEventListener("change", () => loadPreset(els.presetSelect.value));
+els.rootTypeSelect.addEventListener("change", () => switchRootType(els.rootTypeSelect.value));
+
+els.sampleBtn.addEventListener("click", () => {
+  const decl = getSelectedRootDecl();
+  if (!decl) return;
+  const starter = generateStarterJs(decl);
+  state.jsByType.set(decl.name, starter);
+  els.jsInput.value = starter;
+  renderEditorChrome(els.jsInput, els.jsGutter, els.jsHighlight, highlightJs);
+  evaluateJsAndRender();
+});
+els.vizFixSampleBtn.addEventListener("click", () => els.sampleBtn.click());
+
+els.payloadModeGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (btn) setPayloadMode(btn.dataset.pmode);
+});
+
+els.useEncodedHexBtn.addEventListener("click", () => {
+  if (state.lastEncodedHex) { els.hexInput.value = state.lastEncodedHex; runHexDecode(); }
+});
+
+let hexTimer = null;
+els.hexInput.addEventListener("input", () => { clearTimeout(hexTimer); hexTimer = setTimeout(runHexDecode, 90); });
+
+els.modeOverrideGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  state.forceMode0 = btn.dataset.mode === "mode0";
+  els.modeOverrideGroup.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+  evaluateJsAndRender();
+});
+
+els.byteBitOrderGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  state.byteOrder = btn.dataset.order;
+  els.byteBitOrderGroup.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+  renderVisualizer();
+});
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute("data-theme", theme);
+  els.themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
+  renderVisualizer();
+}
+els.themeBtn.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+
+els.schemaHashBtn.addEventListener("click", () => {
+  if (!state.unit) return;
+  const h = hex32(state.unit.schemaHash);
+  navigator.clipboard?.writeText(h);
+  flashBtn(els.schemaHashBtn, `Copied ${h}`);
+});
+
+els.copyHexBtn.addEventListener("click", () => {
+  if (!state.result) return;
+  const txt = [...state.result.wireBytes].map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+  navigator.clipboard?.writeText(txt);
+  flashBtn(els.copyHexBtn, "Copied");
+});
+
+els.copyCppBtn.addEventListener("click", () => {
+  if (!state.result) return;
+  const bytes = [...state.result.wireBytes].map((b) => "0x" + b.toString(16).toUpperCase().padStart(2, "0") + "u").join(", ");
+  navigator.clipboard?.writeText(`constexpr std::array<uint8_t, ${state.result.wireBytes.length}> kWire{ ${bytes} };`);
+  flashBtn(els.copyCppBtn, "Copied");
+});
+
+attachEditor(els.schemaInput, els.schemaGutter, els.schemaHighlight, highlightBistro, compileAndRun);
+attachEditor(els.jsInput, els.jsGutter, els.jsHighlight, highlightJs, evaluateJsAndRender);
+setupSplitters();
+
+if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) applyTheme("light");
+loadPreset("sensor");
+</script>
+</body>
+</html>

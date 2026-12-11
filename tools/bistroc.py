@@ -1119,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpp-out", type=Path, help="Output directory for C++23 headers")
     ap.add_argument("--csharp-out", type=Path, help="Output directory for C# (.NET 8+) files")
     ap.add_argument("--python-out", type=Path, help="Output directory for Python modules")
+    ap.add_argument("--js-out", type=Path, help="Output directory for JavaScript ES modules")
     ap.add_argument("--print-info", action="store_true", help="Print resolved schema summary and SchemaHash")
     ap.add_argument("--Werror", action="store_true", help="Treat naming warnings as errors")
     ap.add_argument("--clang-format", action="store_true",
@@ -1154,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
         (args.cpp_out, "bistroc_generator_cpp"),
         (args.csharp_out, "bistroc_generator_csharp"),
         (args.python_out, "bistroc_generator_python"),
+        (args.js_out, "bistroc_generator_js"),
     ]
     for out_dir, mod_name in targets:
         if out_dir is not None:

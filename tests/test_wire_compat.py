@@ -21,6 +21,10 @@ def hex_array_cs(data: bytes) -> str:
     return ", ".join(f"0x{b:02X}" for b in data)
 
 
+def hex_array_js(data: bytes) -> str:
+    return ", ".join(f"0x{b:02X}" for b in data)
+
+
 def _detect_dotnet_tfm(dotnet: str) -> str:
     out = subprocess.check_output([dotnet, "--list-runtimes"], text=True)
     for line in out.splitlines():
@@ -35,6 +39,7 @@ def main() -> int:
     ap.add_argument("--cxx", required=True, help="C++23 compiler path")
     ap.add_argument("--repo", required=True, type=Path, help="Repository root")
     ap.add_argument("--dotnet", default=None, help="Optional dotnet CLI path for C# cross-checks")
+    ap.add_argument("--node", default=None, help="Optional node CLI path for JavaScript cross-checks")
     args = ap.parse_args()
 
     repo = args.repo.resolve()
@@ -46,6 +51,7 @@ def main() -> int:
         out_cpp = tmp / "cpp"
         out_py = tmp / "py"
         out_cs = tmp / "cs"
+        out_js = tmp / "js"
         bistroc_args = [
             str(repo / "tests" / "schemas" / "commands.bistro"),
             "-I", str(repo / "tests" / "schemas"),
@@ -54,6 +60,8 @@ def main() -> int:
         ]
         if args.dotnet:
             bistroc_args += ["--csharp-out", str(out_cs)]
+        if args.node:
+            bistroc_args += ["--js-out", str(out_js)]
         rc = bistroc.main(bistroc_args)
         assert rc == 0, f"bistroc failed: {rc}"
 
@@ -664,6 +672,204 @@ internal static class Program
                 env=env,
             )
 
+        if args.node:
+            (out_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_compat = out_js / "js_compat.mjs"
+            js_compat.write_text(f'''\
+import assert from "node:assert/strict";
+import {{
+  SCHEMA_HASH, MAX_VALUES, Command, BootloaderCommand, WeaponStatus,
+  Packet, DuplicateTypes, KitchenSink, NonZeroMessage, UnmaskedMessage,
+  CompoundArrays, BistroCodecError, BistroErrorCode,
+}} from "./commands.bistro.js";
+import {{ MAC_LEN, AccelVec, OneBitStruct }} from "./common.bistro.js";
+import {{ _floatToF16Bits, _f16BitsToFloat }} from "./bistro_runtime.js";
+
+assert.equal(SCHEMA_HASH, 0x{cmd.SCHEMA_HASH:08X});
+assert.equal(BootloaderCommand.SCHEMA_HASH, 0x{cmd.BootloaderCommand.SCHEMA_HASH:08X});
+assert.equal(WeaponStatus.SCHEMA_HASH, 0x{cmd.WeaponStatus.SCHEMA_HASH:08X});
+assert.equal(Packet.SCHEMA_HASH, 0x{cmd.Packet.SCHEMA_HASH:08X});
+assert.equal(CompoundArrays.SCHEMA_HASH, 0x{cmd.CompoundArrays.SCHEMA_HASH:08X});
+assert.equal(MAX_VALUES, 16);
+assert.equal(MAC_LEN, 4);
+
+function verify(name, Cls, msg, expected) {{
+  const wire = msg.encode();
+  assert.deepEqual([...wire], expected, `${{name}}: encode mismatch`);
+
+  const intoBuf = new Uint8Array(Cls.MAX_BYTES + 4);
+  const written = msg.encodeInto(intoBuf);
+  assert.equal(written, expected.length, `${{name}}: encodeInto length mismatch`);
+  assert.deepEqual([...intoBuf.subarray(0, written)], expected, `${{name}}: encodeInto bytes mismatch`);
+
+  if (expected.length > 0) {{
+    assert.throws(
+      () => msg.encodeInto(new Uint8Array(expected.length - 1)),
+      (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.BUFFER_TOO_SMALL,
+      `${{name}}: expected BUFFER_TOO_SMALL`,
+    );
+  }}
+
+  const {{ value: decoded, bytesRead }} = Cls.decode(new Uint8Array(expected));
+  assert.equal(bytesRead, expected.length, `${{name}}: bytesRead mismatch`);
+  const reWire = decoded.encode();
+  assert.deepEqual([...reWire], expected, `${{name}}: re-encode mismatch`);
+}}
+
+verify("boot_full", BootloaderCommand,
+  new BootloaderCommand({{ request_id: 5, failed: true, cmd: Command.WRITE, param: 0xA5 }}),
+  [{hex_array_js(v_boot_full)}]);
+
+verify("boot_sparse", BootloaderCommand,
+  new BootloaderCommand({{ request_id: 5, failed: false, cmd: Command.VERSION, param: 0 }}),
+  [{hex_array_js(v_boot_sparse)}]);
+
+verify("boot_zero", BootloaderCommand,
+  new BootloaderCommand(),
+  [{hex_array_js(v_boot_zero)}]);
+
+verify("weapon_typical", WeaponStatus,
+  new WeaponStatus({{ shot_counter: 42, accel: null, battery: 0.5, ammo: 17, flags: 1, last_shot_delta: 12, values: [] }}),
+  [{hex_array_js(v_weapon_typical)}]);
+
+verify("weapon_near_zero", WeaponStatus,
+  new WeaponStatus({{ accel: new AccelVec({{ x: 0.0, y: 0.0, z: 0.0 }}), battery: 0.01 }}),
+  [{hex_array_js(v_weapon_near_zero)}]);
+assert.equal(new WeaponStatus({{ battery: 0.01 }}).encode().length, 1);
+
+verify("weapon_full", WeaponStatus,
+  new WeaponStatus({{
+    shot_counter: 255,
+    accel: new AccelVec({{ x: -1.0, y: 0.0, z: 1.0 }}),
+    battery: 1.0,
+    ammo: 200,
+    flags: 0xCAFE,
+    last_shot_delta: 65535,
+    values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  }}),
+  [{hex_array_js(v_weapon_full)}]);
+
+verify("weapon_opt_a", WeaponStatus,
+  new WeaponStatus({{
+    shot_counter: 1,
+    values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0],
+  }}),
+  [{hex_array_js(v_weapon_opt_a)}]);
+
+verify("pkt_ping", Packet, Packet.make_Ping(), [{hex_array_js(v_pkt_ping)}]);
+verify("pkt_boot", Packet,
+  Packet.make_boot(new BootloaderCommand({{ request_id: 63, failed: true, cmd: Command.ERASE, param: 0x11 }})),
+  [{hex_array_js(v_pkt_boot)}]);
+
+verify("kitchen_sink", KitchenSink,
+  new KitchenSink({{
+    s16: -129,
+    s32: -100000,
+    u32: 0x123456,
+    u64: 0x0102030405060708n,
+    s64: -9876543210123n,
+    f16: -3.5,
+    f32: 1.25,
+    f64: -42.5,
+    u5: 0.5,
+    s5: -0.5,
+    u24: 0.75,
+    s24: -0.25,
+    raw: new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF]),
+    mac: new Uint8Array([0x11, 0x22, 0x33, 0x44]),
+    fixed_arr: [1, 2, 3, 7],
+    opt_arr: [],
+    opt_pkt: Packet.make_Ping(),
+    i8: -128,
+    u1: 1,
+    u64_fixed: 0xFEEDFACECAFEBEEFn,
+    s64_fixed: -(1n << 63n),
+    single_bounded: [9],
+    dup: DuplicateTypes.make_channel(12),
+  }}),
+  [{hex_array_js(v_sink)}]);
+
+verify("kitchen_sink_empty", KitchenSink, new KitchenSink(), [{hex_array_js(v_sink_empty)}]);
+
+verify("nz_zero", NonZeroMessage,
+  new NonZeroMessage({{ required_pkt: Packet.make_Ping(), tag_id: 0 }}),
+  [{hex_array_js(v_nz_zero)}]);
+
+verify("nz_full", NonZeroMessage,
+  new NonZeroMessage({{ required_pkt: Packet.make_Ping(), tag_id: 77 }}),
+  [{hex_array_js(v_nz_full)}]);
+
+verify("unmasked_empty", UnmaskedMessage, new UnmaskedMessage(), [{hex_array_js(v_unmasked_empty)}]);
+verify("unmasked_full", UnmaskedMessage,
+  new UnmaskedMessage({{
+    one_b: new OneBitStruct({{ flag: true }}),
+    opt_u32: 500,
+    opt_like: [7],
+    flag: true,
+  }}),
+  [{hex_array_js(v_unmasked_full)}]);
+
+verify("compound_arrays", CompoundArrays,
+  new CompoundArrays({{
+    fixed_vecs: [
+      new AccelVec({{ x: -1.0, y: 0.0, z: 1.0 }}),
+      new AccelVec({{ x: 0.0001, y: -0.0001, z: 0.0 }}),
+    ],
+    cmds: [
+      new BootloaderCommand({{ request_id: 3, failed: true, cmd: Command.HALT, param: 9 }}),
+      new BootloaderCommand({{ request_id: 4, failed: false, cmd: Command.NOP, param: 0 }}),
+    ],
+    nz: new NonZeroMessage({{ required_pkt: Packet.make_Ping(), tag_id: 77 }}),
+  }}),
+  [{hex_array_js(v_compound)}]);
+
+// Strict validation checks
+const ksInf = new KitchenSink({{ f16: 65520.0 }});
+const {{ value: decInf }} = KitchenSink.decode(ksInf.encode());
+assert.equal(decInf.f16, Infinity);
+
+assert.throws(
+  () => new KitchenSink({{ fixed_arr: [0, 0, 0] }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+assert.throws(
+  () => new KitchenSink({{ mac: new Uint8Array([1, 2]) }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+assert.throws(
+  () => Packet.decode(new Uint8Array([0x04])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_PADDING,
+);
+assert.throws(
+  () => Packet.decode(new Uint8Array([0x03])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_TAG,
+);
+assert.throws(
+  () => Packet.decode(new Uint8Array([])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.UNEXPECTED_EOF,
+);
+
+// Exhaustive 65,536 float16 verification against Python struct("<e")
+const kF16Ref = [{", ".join(f"0x{x:08X}" for x in f16_ref)}];
+const fb = new ArrayBuffer(4);
+const fv = new DataView(fb);
+for (let h = 0; h < 65536; h++) {{
+  const f = _f16BitsToFloat(h);
+  const exp = kF16Ref[h];
+  if (exp === 0x7FC00000) {{
+    assert.ok(Number.isNaN(f), `float16[0x${{h.toString(16)}}]: expected NaN`);
+  }} else {{
+    fv.setFloat32(0, f, true);
+    const got = fv.getUint32(0, true);
+    assert.equal(got, exp, `float16[0x${{h.toString(16)}}]: to_float mismatch`);
+    assert.equal(_floatToF16Bits(f), h, `float16[0x${{h.toString(16)}}]: round-trip mismatch`);
+  }}
+}}
+
+console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical");
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_compat)], check=True)
+
         # Verify compiler semantic rules: enum must define 0, non-empty enum, direct-import visibility, 0-bit arrays,
         # bare bytes, invalid const bound, non-transitive const import, target-language reserved keywords
         def expect_compile_error(name: str, schema_text: str, needle: str, extra_files: dict[str, str] | None = None) -> None:
@@ -728,6 +934,7 @@ internal static class Program
             ("cpp_kw", "--cpp-out", "reinterpret_cast"),
             ("cs_kw", "--csharp-out", "to_string"),
             ("py_kw", "--python-out", "lambda"),
+            ("js_kw", "--js-out", "instanceof"),
         ]:
             kw_f = tmp / f"{kw_label}.bistro"
             kw_f.write_text(f'syntax = "bistro1"; package p; struct S {{ uint8 {field_name}; }}\n', encoding="utf-8")
@@ -1076,9 +1283,11 @@ struct SingleSignedEnum {
         enum_cpp = tmp / "enum_cpp"
         enum_cs = tmp / "enum_cs"
         enum_py = tmp / "enum_py"
+        enum_js = tmp / "enum_js"
         subprocess.run(
             [sys.executable, str(repo / "tools" / "bistroc.py"), str(enum_schema),
-             "--cpp-out", str(enum_cpp), "--csharp-out", str(enum_cs), "--python-out", str(enum_py)],
+             "--cpp-out", str(enum_cpp), "--csharp-out", str(enum_cs),
+             "--python-out", str(enum_py), "--js-out", str(enum_js)],
             check=True,
         )
         sys.path.insert(0, str(enum_py))
@@ -1326,6 +1535,59 @@ static class Program
                 env=env,
             )
 
+        if args.node:
+            (enum_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_enum_test = enum_js / "check_enums.mjs"
+            js_enum_test.write_text(f'''\
+import assert from "node:assert/strict";
+import {{
+  SCHEMA_HASH, Eu8, Ei8, Es5, Eu16, Ei16, Eu32, Ei32, Eu64, Ei64,
+  AllEnums, SingleVarEnum, SingleSignedEnum, BistroCodecError, BistroErrorCode,
+}} from "./enum_types.bistro.js";
+
+assert.equal(SCHEMA_HASH, 0x{et_mod.SCHEMA_HASH:08X});
+assert.equal(typeof Eu64.MAX, "bigint");
+assert.equal(typeof Ei64.MIN, "bigint");
+
+function verify(name, tx, exp) {{
+  const wire = tx.encode();
+  assert.deepEqual([...wire], exp, `${{name}}: encode mismatch`);
+  const {{ value: rx, bytesRead }} = AllEnums.decode(new Uint8Array(exp));
+  assert.equal(bytesRead, exp.length);
+  assert.deepEqual([...rx.encode()], exp, `${{name}}: re-encode mismatch`);
+}}
+
+verify("zero", new AllEnums(), [{hex_array_js(ev_zero)}]);
+verify("small", new AllEnums({{
+  u8: Eu8.MAX, i8: Ei8.NEG, s5: Es5.NEG,
+  u16: Eu16.SMALL, i16: Ei16.NEG, u32: Eu32.ZERO,
+  i32: Ei32.NEG, u64: Eu64.ZERO, i64: Ei64.NEG,
+}}), [{hex_array_js(ev_small)}]);
+verify("extreme", new AllEnums({{
+  u8: Eu8.MAX, i8: Ei8.MIN, s5: Es5.MIN,
+  u16: Eu16.MAX, i16: Ei16.MIN, u32: Eu32.BIG,
+  i32: Ei32.MIN, u64: Eu64.MAX, i64: Ei64.MIN,
+}}), [{hex_array_js(ev_extreme)}]);
+
+assert.throws(
+  () => new SingleSignedEnum({{ val: -2 }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+assert.throws(
+  () => new SingleVarEnum({{ val: 42 }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+assert.throws(
+  () => SingleVarEnum.decode(new Uint8Array([{hex_array_js(noncanon_wire)}])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_VARINT,
+);
+assert.throws(
+  () => SingleSignedEnum.decode(new Uint8Array([{hex_array_js(bad_s5_wire)}])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_ENUM,
+);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_enum_test)], check=True)
+
         # Verify subdirectory imports preserve relative paths in C++ #include AND Python subpackages
         # (including same-stem files in root vs subdirectory!)
         sub_root = tmp / "sub_schemas"
@@ -1360,9 +1622,11 @@ message Wrapper {
 ''', encoding="utf-8")
         sub_cpp = tmp / "sub_cpp"
         sub_py = tmp / "sub_py"
+        sub_js = tmp / "sub_js"
         subprocess.run(
             [sys.executable, str(repo / "tools" / "bistroc.py"),
-             str(sub_root / "commands.bistro"), "--cpp-out", str(sub_cpp), "--python-out", str(sub_py)],
+             str(sub_root / "commands.bistro"), "--cpp-out", str(sub_cpp),
+             "--python-out", str(sub_py), "--js-out", str(sub_js)],
             check=True,
         )
         bist_hpp = (sub_cpp / "commands.bistro.hpp").read_text(encoding="utf-8")
@@ -1372,6 +1636,69 @@ message Wrapper {
         assert (sub_cpp / "legacy" / "types.bistro.hpp").is_file()
         assert (sub_py / "legacy" / "__init__.py").is_file()
         assert (sub_py / "legacy" / "commands_bistro.py").is_file()
+        assert (sub_js / "legacy" / "types.bistro.js").is_file()
+        assert (sub_js / "legacy" / "commands.bistro.js").is_file()
+        if args.node:
+            (sub_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            sub_js_test = sub_js / "check_sub.mjs"
+            sub_js_test.write_text('''\
+import assert from "node:assert/strict";
+import { Wrapper } from "./commands.bistro.js";
+import { LegacyCmd } from "./legacy/commands.bistro.js";
+import { Mode } from "./legacy/types.bistro.js";
+
+const tx = new Wrapper({ cmd: new LegacyCmd({ mode: Mode.RUN, arg: 42 }) });
+const wire = tx.encode();
+const { value: rx, bytesRead } = Wrapper.decode(wire);
+assert.equal(bytesRead, wire.length);
+assert.equal(rx.cmd.mode, Mode.RUN);
+assert.equal(rx.cmd.arg, 42);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(sub_js_test)], check=True)
+
+            # Verify >32-field message (BigInt mask path, M = 40) matches Python bit-for-bit
+            wide_schema = tmp / "wide_msg.bistro"
+            wide_fields = "\n".join(f"  uint8 f{i};" for i in range(40))
+            wide_schema.write_text(
+                f'syntax = "bistro1";\npackage wide.test;\nmessage WideMsg {{\n{wide_fields}\n}}\n',
+                encoding="utf-8",
+            )
+            wide_py = tmp / "wide_py"
+            wide_js = tmp / "wide_js"
+            subprocess.run(
+                [sys.executable, str(repo / "tools" / "bistroc.py"), str(wide_schema),
+                 "--python-out", str(wide_py), "--js-out", str(wide_js)],
+                check=True,
+            )
+            sys.path.insert(0, str(wide_py))
+            import wide_msg_bistro as wm_mod
+            w_sparse = wm_mod.WideMsg(f0=11, f35=22, f39=33).encode()
+            w_full = wm_mod.WideMsg(**{f"f{i}": (i + 1) for i in range(40)}).encode()
+            (wide_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            wide_test = wide_js / "check_wide.mjs"
+            wide_test.write_text(f'''\
+import assert from "node:assert/strict";
+import {{ WideMsg }} from "./wide_msg.bistro.js";
+
+const s = new WideMsg({{ f0: 11, f35: 22, f39: 33 }});
+const sWire = s.encode();
+assert.deepEqual([...sWire], [{hex_array_js(w_sparse)}]);
+const {{ value: sDec, bytesRead: sN }} = WideMsg.decode(sWire);
+assert.equal(sN, sWire.length);
+assert.equal(sDec.f0, 11);
+assert.equal(sDec.f35, 22);
+assert.equal(sDec.f39, 33);
+assert.equal(sDec.f1, 0);
+
+const fullInit = {{}};
+for (let i = 0; i < 40; i++) fullInit[`f${{i}}`] = i + 1;
+const fWire = new WideMsg(fullInit).encode();
+assert.deepEqual([...fWire], [{hex_array_js(w_full)}]);
+const {{ value: fDec, bytesRead: fN }} = WideMsg.decode(fWire);
+assert.equal(fN, fWire.length);
+assert.equal(fDec.f39, 40);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(wide_test)], check=True)
 
         sub_check_src = tmp / "check_sub_inc.cpp"
         sub_check_exe = tmp / "check_sub_inc"

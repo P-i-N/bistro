@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="Wire size comparison: BISTRO v1 vs Protobuf proto3 vs minified JSON">
+  <defs>
+    <style>
+      .bg { fill: #111317; }
+      .border { fill: none; stroke: #252a34; stroke-width: 1; }
+      .title { fill: #e6eaf0; font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .sub { fill: #8f99a8; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .label { fill: #e6eaf0; font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .label-sub { fill: #6e7889; font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .val-bistro { fill: #38bdf8; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .val-pb { fill: #cbd5e1; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .val-json { fill: #8f99a8; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .grid { stroke: #1e232d; stroke-width: 1; }
+      .ref-line { stroke: #3b82f6; stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.65; }
+      .ref-line-2 { stroke: #34d399; stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.65; }
+      .ref-text { fill: #60a5fa; font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .ref-text-2 { fill: #34d399; font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .axis { fill: #6e7889; font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .legend { fill: #cbd5e1; font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0.5" y="0.5" width="879" height="429" rx="10" />
+  <rect class="border" x="0.5" y="0.5" width="879" height="429" rx="10" />
+
+  <!-- Header -->
+  <text class="title" x="24" y="34">Wire Payload Size: BISTRO v1 vs. Protobuf (proto3) vs. JSON</text>
+  <text class="sub" x="24" y="53">Measured on sensor.node.Packet payloads (fewer bytes is better)</text>
+
+  <!-- Legend -->
+  <g transform="translate(556, 24)">
+    <rect x="0" y="0" width="11" height="11" rx="2" fill="#38bdf8" />
+    <text class="legend" x="17" y="10">BISTRO v1</text>
+    <rect x="95" y="0" width="11" height="11" rx="2" fill="#64748b" />
+    <text class="legend" x="112" y="10">Protobuf</text>
+    <rect x="180" y="0" width="11" height="11" rx="2" fill="#2e3543" stroke="#475166" stroke-width="1" />
+    <text class="legend" x="197" y="10">JSON (min)</text>
+  </g>
+
+  <!-- Plot area: x = 210 .. 770 (width = 560px for 200 bytes => 2.8px per byte) -->
+  <!-- Gridlines: 0, 50, 100, 150, 200 -->
+  <g>
+    <line class="grid" x1="210" y1="84" x2="210" y2="386" />
+    <line class="grid" x1="350" y1="84" x2="350" y2="386" />
+    <line class="grid" x1="490" y1="84" x2="490" y2="386" />
+    <line class="grid" x1="630" y1="84" x2="630" y2="386" />
+    <line class="grid" x1="770" y1="84" x2="770" y2="386" />
+
+    <!-- Protocol MTU Reference Lines: CAN 2.0 = 8B (x=232.4), BLE 4.x ATT = 20B (x=266) -->
+    <line class="ref-line" x1="232" y1="84" x2="232" y2="386" />
+    <text class="ref-text" x="232" y="77" text-anchor="middle">CAN 8B</text>
+
+    <line class="ref-line-2" x1="266" y1="84" x2="266" y2="386" />
+    <text class="ref-text-2" x="272" y="77" text-anchor="start">BLE ATT 20B</text>
+
+    <!-- X Axis labels -->
+    <text class="axis" x="210" y="405" text-anchor="middle">0 B</text>
+    <text class="axis" x="350" y="405" text-anchor="middle">50 B</text>
+    <text class="axis" x="490" y="405" text-anchor="middle">100 B</text>
+    <text class="axis" x="630" y="405" text-anchor="middle">150 B</text>
+    <text class="axis" x="770" y="405" text-anchor="middle">200 B</text>
+  </g>
+
+  <!-- Row 1: Heartbeat (1B / 2B / 16B) -->
+  <g transform="translate(0, 96)">
+    <text class="label" x="24" y="15">Heartbeat</text>
+    <text class="label-sub" x="24" y="31">unit variant · 2 bits</text>
+    <rect x="210" y="2" width="4" height="11" rx="2" fill="#38bdf8" />
+    <text class="val-bistro" x="220" y="11">1 B</text>
+    <rect x="210" y="16" width="6" height="11" rx="2" fill="#64748b" />
+    <text class="val-pb" x="222" y="25">2 B (2.0x)</text>
+    <rect x="210" y="30" width="45" height="11" rx="2" fill="#2e3543" />
+    <text class="val-json" x="261" y="39">16 B (16x)</text>
+  </g>
+
+  <!-- Row 2: Sparse NodeCommand (2B / 6B / 62B) -->
+  <g transform="translate(0, 154)">
+    <text class="label" x="24" y="15">Sparse NodeCommand</text>
+    <text class="label-sub" x="24" y="31">Mode 1 mask · arg=0</text>
+    <rect x="210" y="2" width="6" height="11" rx="2" fill="#38bdf8" />
+    <text class="val-bistro" x="222" y="11">2 B</text>
+    <rect x="210" y="16" width="17" height="11" rx="2" fill="#64748b" />
+    <text class="val-pb" x="233" y="25">6 B (3.0x)</text>
+    <rect x="210" y="30" width="174" height="11" rx="2" fill="#2e3543" />
+    <text class="val-json" x="390" y="39">62 B (31x)</text>
+  </g>
+
+  <!-- Row 3: Full NodeCommand (3B / 11B / 63B) -->
+  <g transform="translate(0, 212)">
+    <text class="label" x="24" y="15">Full NodeCommand</text>
+    <text class="label-sub" x="24" y="31">Mode 0 · all fields set</text>
+    <rect x="210" y="2" width="8" height="11" rx="2" fill="#38bdf8" />
+    <text class="val-bistro" x="224" y="11">3 B</text>
+    <rect x="210" y="16" width="31" height="11" rx="2" fill="#64748b" />
+    <text class="val-pb" x="247" y="25">11 B (3.7x)</text>
+    <rect x="210" y="30" width="176" height="11" rx="2" fill="#2e3543" />
+    <text class="val-json" x="392" y="39">63 B (21x)</text>
+  </g>
+
+  <!-- Row 4: Active Telemetry (14B / 37B / 150B) -->
+  <g transform="translate(0, 270)">
+    <text class="label" x="24" y="15">Active Telemetry</text>
+    <text class="label-sub" x="24" y="31">IMU + 4 RSSI + float16</text>
+    <rect x="210" y="2" width="39" height="11" rx="2" fill="#38bdf8" />
+    <text class="val-bistro" x="255" y="11">14 B</text>
+    <rect x="210" y="16" width="104" height="11" rx="2" fill="#64748b" />
+    <text class="val-pb" x="320" y="25">37 B (2.6x)</text>
+    <rect x="210" y="30" width="420" height="11" rx="2" fill="#2e3543" />
+    <text class="val-json" x="636" y="39">150 B (10.7x)</text>
+  </g>
+
+  <!-- Row 5: Full Telemetry (22B / 57B / 193B) -->
+  <g transform="translate(0, 328)">
+    <text class="label" x="24" y="15">Full Telemetry</text>
+    <text class="label-sub" x="24" y="31">IMU + 16 RSSI + uptime</text>
+    <rect x="210" y="2" width="62" height="11" rx="2" fill="#38bdf8" />
+    <text class="val-bistro" x="278" y="11">22 B</text>
+    <rect x="210" y="16" width="160" height="11" rx="2" fill="#64748b" />
+    <text class="val-pb" x="376" y="25">57 B (2.6x)</text>
+    <rect x="210" y="30" width="540" height="11" rx="2" fill="#2e3543" />
+    <text class="val-json" x="756" y="39">193 B (8.8x)</text>
+  </g>
+</svg>

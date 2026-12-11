@@ -26,6 +26,7 @@ if(BISTRO_INSTALL)
             DESTINATION ${CMAKE_INSTALL_DATADIR}/bistro)
     install(FILES tools/bistroc_generator_cpp.py
                   tools/bistroc_generator_csharp.py
+                  tools/bistroc_generator_js.py
                   tools/bistroc_generator_python.py
             DESTINATION ${CMAKE_INSTALL_DATADIR}/bistro)
     install(FILES cmake/bistroHelpers.cmake
@@ -130,14 +131,18 @@ if(BISTRO_TESTS)
         set_tests_properties(no_startup_code PROPERTIES FAIL_REGULAR_EXPRESSION "_GLOBAL__sub_I")
     endif()
 
-    # Cross-language Python <-> C++23 (<-> C#) wire compatibility test.
+    # Cross-language Python <-> C++23 (<-> C# <-> JavaScript) wire compatibility test.
     find_program(BISTRO_DOTNET dotnet)
+    find_program(BISTRO_NODE node)
     set(bistro_wire_compat_args
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wire_compat.py
         --cxx ${CMAKE_CXX_COMPILER}
         --repo ${CMAKE_CURRENT_SOURCE_DIR})
     if(BISTRO_DOTNET)
         list(APPEND bistro_wire_compat_args --dotnet ${BISTRO_DOTNET})
+    endif()
+    if(BISTRO_NODE)
+        list(APPEND bistro_wire_compat_args --node ${BISTRO_NODE})
     endif()
     add_test(NAME wire_compat COMMAND ${bistro_wire_compat_args})
 

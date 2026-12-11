@@ -149,17 +149,17 @@ A field (`M <= 64` total) is **maskable** iff it can be zero **and** its zero re
 
 **Errors:** `Ok`, `BufferTooSmall`, `OutOfRange`, `UnexpectedEof`, `InvalidPadding`, `InvalidEnum`, `InvalidTag`, `InvalidLength`, `InvalidVarint`.
 
-| BISTRO | C++23 (`<bistro/bistro.hpp>`) | C# (.NET 8+, `Bistro`) | Python 3.11+ |
-| :--- | :--- | :--- | :--- |
-| `bool` | `bool` | `bool` | `bool` |
-| `ubits1..64` / `uint8..64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | `byte` / `ushort` / `uint` / `ulong` | `int` |
-| `sbits2..64` / `int8..64` | `int8_t` / `int16_t` / `int32_t` / `int64_t` | `sbyte` / `short` / `int` / `long` | `int` |
-| `float16` / `float` / `double` | `bistro::float16` / `float` / `double` | `Half` / `float` / `double` | `float` |
-| `unorm2..24` / `snorm2..24` | `float` | `float` | `float` |
-| `T[N]` / `T[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` |
-| `bytes[N]` / `bytes[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` |
-| `optional T` / `union` | `bistro::optional<T>` / `struct : bistro::union_of<Tag, T...>` | `T?` / overlapped tagged `struct` | `T \| None` / `@dataclass` |
-| Codec style | Plain aggregates + compact `constexpr` ROM tables + per-type feature-pruned interpreter, `std::expected`, `std::span`, no heap/RTTI/exceptions | `struct : IBistroCodec<T>, IEquatable<T>`, `Span<byte>`, zero-alloc | `encode()` / `decode()` |
+| BISTRO | C++23 (`<bistro/bistro.hpp>`) | C# (.NET 8+, `Bistro`) | Python 3.11+ | JavaScript (ESM) |
+| :--- | :--- | :--- | :--- | :--- |
+| `bool` | `bool` | `bool` | `bool` | `boolean` |
+| `ubits1..64` / `uint8..64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | `byte` / `ushort` / `uint` / `ulong` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
+| `sbits2..64` / `int8..64` | `int8_t` / `int16_t` / `int32_t` / `int64_t` | `sbyte` / `short` / `int` / `long` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
+| `float16` / `float` / `double` | `bistro::float16` / `float` / `double` | `Half` / `float` / `double` | `float` | `number` |
+| `unorm2..24` / `snorm2..24` | `float` | `float` | `float` | `number` |
+| `T[N]` / `T[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` | `Array<T>` |
+| `bytes[N]` / `bytes[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` | `Uint8Array` |
+| `optional T` / `union` | `bistro::optional<T>` / `struct : bistro::union_of<Tag, T...>` | `T?` / overlapped tagged `struct` | `T \| None` / `@dataclass` | `T \| null` / tagged `class` |
+| Codec style | Plain aggregates + compact `constexpr` ROM tables + per-type feature-pruned interpreter, `std::expected`, `std::span`, no heap/RTTI/exceptions | `struct : IBistroCodec<T>, IEquatable<T>`, `Span<byte>`, zero-alloc | `encode()` / `decode()` | `encode()` / `encodeInto()` / `decode()` |
 
 ---
 
