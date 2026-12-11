@@ -14,11 +14,21 @@ namespace {
 
 static_assert( std::is_standard_layout_v<Packet> );
 static_assert( std::is_standard_layout_v<DuplicateTypes> );
+static_assert( MAX_VALUES == 16u );
+static_assert( MAX_RAW_BYTES == 8u );
+static_assert( MAC_LEN == 4u );
 static_assert( bistro::traits<BootloaderCommand>::schema_hash != 0 );
 static_assert( bistro::traits<BootloaderCommand>::schema_hash != bistro::traits<WeaponStatus>::schema_hash );
 static_assert( bistro::enum_traits<Command>::schema_hash != 0 );
 static_assert( !bistro::traits<NonZeroMessage>::can_be_zero );
 static_assert( !bistro::traits<CompoundArrays>::can_be_zero );
+// Unified maskability: optional & <=1-bit zero fields are non-maskable
+static_assert( bistro::traits<WeaponStatus>::mask_bits == 6 );
+static_assert( bistro::traits<UnmaskedMessage>::mask_bits == 0 );
+static_assert( bistro::traits<NonZeroMessage>::mask_bits == 1 );
+// Per-type feature pruning: BootloaderCommand & AccelVec do not pull in unused 64-bit / float paths
+static_assert( ( bistro::traits<BootloaderCommand>::own_features & ( bistro::FEAT_BITS64 | bistro::FEAT_UNORM ) ) == 0 );
+static_assert( bistro::traits<AccelVec>::own_features == bistro::FEAT_SNORM );
 
 bool test_bootloader_golden_bytes()
 {
@@ -75,7 +85,6 @@ bool test_weapon_status_and_quantized_zero()
 		.flags = 0,
 		.last_shot_delta = 255,
 		.shot_counter = 12,
-		.charging = true,
 		.ammo = 30,
 		.values = { { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
 	};
@@ -92,7 +101,7 @@ bool test_weapon_status_and_quantized_zero()
 	if ( !read || *read != *written || !( rx == tx ) )
 		return false;
 
-	// Negative zero & near-zero quantized suppression: -0.0f and 0.01f (unorm4 q == 0) suppress to 2B
+	// Negative zero & near-zero quantized suppression: -0.0f and 0.01f (unorm4 q == 0) suppress to 1B (8 bits)!
 	for ( float near_zero : { -0.0f, 0.01f } )
 	{
 		WeaponStatus nz{
@@ -101,10 +110,13 @@ bool test_weapon_status_and_quantized_zero()
 		if ( !bistro::is_zero( nz ) )
 			return false;
 		const auto wz = bistro::encode( nz, wire );
-		if ( !wz || *wz != 2 ) // Mode 1: 1 + 7 + 1 (charging) = 9b = 2B
+		if ( !wz || *wz != 1 || bistro::encoded_bits( nz ) != 8 ) // Mode 1: 1 + 6 (mask) + 1 (accel=None) = 8b = 1B
 			return false;
+		static_cast<void>( rx.values.push_back( 9 ) );
+		rx.accel = AccelVec{ 0.5f, 0.5f, 0.5f };
 		const auto rz = bistro::decode( std::span<const uint8_t>( wire ).first( *wz ), rx );
-		if ( !rz || *rz != 2 || rx.battery != 0.0f || std::bit_cast<uint32_t>( rx.battery ) != 0u )
+		if ( !rz || *rz != 1 || rx.battery != 0.0f || std::bit_cast<uint32_t>( rx.battery ) != 0u ||
+		     rx.accel.has_value() || !rx.values.empty() )
 			return false;
 	}
 
@@ -121,14 +133,58 @@ bool test_weapon_status_and_quantized_zero()
 	return true;
 }
 
+bool test_unmasked_and_m1_messages()
+{
+	std::array<uint8_t, 16> wire{};
+
+	// UnmaskedMessage has M == 0 -> 0 header bits (4 inline bits when empty)
+	const UnmaskedMessage um_empty{};
+	if ( bistro::encoded_bits( um_empty ) != 4 || bistro::encoded_size( um_empty ) != 1 )
+		return false;
+	const auto wu0 = bistro::encode( um_empty, wire );
+	if ( !wu0 || *wu0 != 1 )
+		return false;
+	UnmaskedMessage um_rx{};
+	um_rx.opt_u32 = 123u;
+	um_rx.flag = true;
+	const auto ru0 = bistro::decode( std::span<const uint8_t>( wire ).first( *wu0 ), um_rx );
+	if ( !ru0 || *ru0 != 1 || !( um_rx == um_empty ) )
+		return false;
+
+	// NonZeroMessage has M == 1 -> Mode 1 omits the 1-bit mask (1 hdr + 2b Ping = 3 bits = 1B when tag_id == 0)
+	NonZeroMessage nz0{};
+	nz0.required_pkt = Packet::make_Ping();
+	nz0.tag_id = 0;
+	if ( bistro::encoded_bits( nz0 ) != 3 || bistro::encoded_size( nz0 ) != 1 )
+		return false;
+	const auto wn0 = bistro::encode( nz0, wire );
+	if ( !wn0 || *wn0 != 1 )
+		return false;
+	NonZeroMessage nz_rx{};
+	nz_rx.tag_id = 0xEEu;
+	const auto rn0 = bistro::decode( std::span<const uint8_t>( wire ).first( *wn0 ), nz_rx );
+	if ( !rn0 || *rn0 != 1 || nz_rx.tag_id != 0 || !nz_rx.required_pkt.holds<Packet::Tag::Ping>() )
+		return false;
+
+	// When tag_id != 0, Mode 0 is used: 1 hdr + 2b Ping + 8b tag_id = 11 bits = 2B
+	nz0.tag_id = 77;
+	if ( bistro::encoded_bits( nz0 ) != 11 || bistro::encoded_size( nz0 ) != 2 )
+		return false;
+	const auto wn1 = bistro::encode( nz0, wire );
+	if ( !wn1 || *wn1 != 2 )
+		return false;
+	const auto rn1 = bistro::decode( std::span<const uint8_t>( wire ).first( *wn1 ), nz_rx );
+	return rn1 && *rn1 == 2 && nz_rx == nz0;
+}
+
 bool test_union_packet_and_match()
 {
-	Packet pkt = BootloaderCommand{
+	Packet pkt = Packet::make_boot( BootloaderCommand{
 		.request_id = 7,
 		.failed = false,
 		.cmd = Command::RUN,
 		.param = 42,
-	};
+	} );
 
 	std::array<uint8_t, bistro::traits<Packet>::max_bytes> wire{};
 	const auto written = bistro::encode( pkt, wire );
@@ -210,6 +266,7 @@ bool test_kitchen_sink_compound_and_errors()
 	tx.u24 = 0.5f;
 	tx.s24 = -0.5f;
 	tx.raw = { { 0xDEu, 0xADu, 0xBEu, 0xEFu } };
+	tx.mac = { 0x11u, 0x22u, 0x33u, 0x44u };
 	tx.fixed_arr = { 1, 2, 3, 7 };
 	tx.opt_arr = bistro::repeated<uint8_t, 4>{}; // Some([])!
 	tx.opt_pkt = Packet::make_Ping();            // Some(Ping)
@@ -217,7 +274,7 @@ bool test_kitchen_sink_compound_and_errors()
 	tx.u1 = 1;
 	tx.u64_fixed = 0xFEEDFACECAFEBEEFULL;
 	tx.s64_fixed = std::numeric_limits<int64_t>::min();
-	tx.single_bounded = { { 9 } }; // Max == 1 -> 0 length bits in Mode 1
+	tx.single_bounded = { { 9 } }; // Max == 1 -> non-maskable inline 1-bit len
 	tx.dup = DuplicateTypes::make_channel( 12 );
 
 	std::array<uint8_t, bistro::traits<KitchenSink>::max_bytes> wire{};
@@ -233,7 +290,7 @@ bool test_kitchen_sink_compound_and_errors()
 		return false;
 	if ( rx.f16 != tx.f16 || rx.f32 != tx.f32 || rx.f64 != tx.f64 )
 		return false;
-	if ( rx.raw != tx.raw || rx.fixed_arr != tx.fixed_arr )
+	if ( rx.raw != tx.raw || rx.mac != tx.mac || rx.fixed_arr != tx.fixed_arr )
 		return false;
 	if ( !rx.opt_arr.has_value() || !rx.opt_arr->empty() )
 		return false;
@@ -305,8 +362,8 @@ bool test_kitchen_sink_compound_and_errors()
 int main()
 {
 	return ( test_bootloader_golden_bytes() && test_weapon_status_and_quantized_zero() &&
-	         test_union_packet_and_match() && test_empty_and_single_variant() &&
-	         test_kitchen_sink_compound_and_errors() )
+	         test_unmasked_and_m1_messages() && test_union_packet_and_match() &&
+	         test_empty_and_single_variant() && test_kitchen_sink_compound_and_errors() )
 	         ? 0
 	         : 1;
 }

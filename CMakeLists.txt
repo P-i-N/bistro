@@ -14,15 +14,22 @@ target_include_directories(bistro INTERFACE
 )
 target_compile_features(bistro INTERFACE cxx_std_23)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bistroHelpers.cmake)
+
 if(BISTRO_INSTALL)
     include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
 
     install(TARGETS bistro EXPORT bistroTargets)
     install(DIRECTORY src/bistro DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-    install(PROGRAMS tools/bistroc.py tools/bistroc_generator_cpp.py
-                     tools/bistroc_generator_csharp.py tools/bistroc_generator_python.py
-            DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(PROGRAMS tools/bistroc.py
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/bistro)
+    install(FILES tools/bistroc_generator_cpp.py
+                  tools/bistroc_generator_csharp.py
+                  tools/bistroc_generator_python.py
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/bistro)
+    install(FILES cmake/bistroHelpers.cmake
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/bistro)
     install(EXPORT bistroTargets
             FILE bistroTargets.cmake
             NAMESPACE bistro::
@@ -35,6 +42,7 @@ if(BISTRO_INSTALL)
     )
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bistroConfig.cmake
         "include(\"\${CMAKE_CURRENT_LIST_DIR}/bistroTargets.cmake\")\n"
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/bistroHelpers.cmake\")\n"
     )
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/bistroConfig.cmake

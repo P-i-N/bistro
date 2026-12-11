@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <memory>
 #include <span>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,6 +52,12 @@ struct repeated
 	[[nodiscard]] constexpr T& operator[]( size_t index ) noexcept { return _items[index]; }
 	[[nodiscard]] constexpr const T& operator[]( size_t index ) const noexcept { return _items[index]; }
 
+	/// Sequence must not be `empty()`.
+	[[nodiscard]] constexpr T& front() noexcept { return _items[0]; }
+	[[nodiscard]] constexpr const T& front() const noexcept { return _items[0]; }
+	[[nodiscard]] constexpr T& back() noexcept { return _items[_count - 1u]; }
+	[[nodiscard]] constexpr const T& back() const noexcept { return _items[_count - 1u]; }
+
 	[[nodiscard]] constexpr std::span<T> span() noexcept { return { _items.data(), _count }; }
 	[[nodiscard]] constexpr std::span<const T> span() const noexcept { return { _items.data(), _count }; }
 	[[nodiscard]] constexpr operator std::span<const T>() const noexcept { return span(); }
@@ -65,7 +72,7 @@ struct repeated
 		return true;
 	}
 
-	/// Constructs an element in-place at the end; returns `nullptr` when full.
+	/// Constructs an element directly in-place at the end; returns `nullptr` when full.
 	template <typename... Args>
 		requires std::is_constructible_v<T, Args...>
 	[[nodiscard]] constexpr T* emplace_back( Args&&... args )
@@ -73,9 +80,28 @@ struct repeated
 		if ( _count == N )
 			return nullptr;
 
-		T& slot = _items[_count++];
-		slot = T( std::forward<Args>( args )... );
-		return &slot;
+		T* slot = std::construct_at( &_items[_count], std::forward<Args>( args )... );
+		++_count;
+		return slot;
+	}
+
+	/// Removes the last element when non-empty.
+	constexpr void pop_back() noexcept
+	{
+		if ( _count > 0 )
+			--_count;
+	}
+
+	/// Resizes to `new_size` (`<= N`), value-initializing any newly exposed elements.
+	[[nodiscard]] constexpr bool resize( size_t new_size )
+		requires std::is_default_constructible_v<T>
+	{
+		if ( new_size > N )
+			return false;
+		for ( size_t i = _count; i < new_size; ++i )
+			std::construct_at( &_items[i] );
+		_count = static_cast<count_type>( new_size );
+		return true;
 	}
 
 	/// Copies `items` into the buffer. Returns `false` without changing the buffer when `items.size() > N`.
@@ -95,6 +121,11 @@ struct repeated
 	[[nodiscard]] constexpr bool operator==( const repeated<T, M>& other ) const
 	{
 		return _count == other.size() && std::equal( begin(), end(), other.begin() );
+	}
+
+	[[nodiscard]] friend constexpr bool operator==( const repeated& a, std::span<const T> b )
+	{
+		return a.size() == b.size() && std::equal( a.begin(), a.end(), b.begin() );
 	}
 
 protected:

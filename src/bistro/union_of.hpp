@@ -67,59 +67,92 @@ template <typename U, typename... Ts>
 		return sizeof...( Ts );
 }
 
-template <typename... Ts>
-union union_storage;
-
-template <>
-union union_storage<>
-{};
-
-template <typename Head, typename... Tail>
-union union_storage<Head, Tail...>
+/// Balanced binary-tree union (`O(log K)` depth instead of `O(K)` recursion for up to 255 variants).
+template <size_t Start, size_t Count, typename... Ts>
+union union_tree
 {
+	static constexpr size_t Mid = Count / 2;
+
 	struct
 	{} empty;
-	Head head;
-	union_storage<Tail...> tail;
+	union_tree<Start, Mid, Ts...> left;
+	union_tree<Start + Mid, Count - Mid, Ts...> right;
 
-	constexpr union_storage() noexcept : empty{} {}
-	constexpr union_storage( const union_storage& ) = default;
-	constexpr union_storage& operator=( const union_storage& ) = default;
-	constexpr ~union_storage() = default;
+	constexpr union_tree() noexcept : empty{} {}
+	constexpr union_tree( const union_tree& ) = default;
+	constexpr union_tree& operator=( const union_tree& ) = default;
+	constexpr ~union_tree() = default;
 
 	template <size_t I, typename... Args>
 	constexpr auto& emplace_at( Args&&... args )
 	{
-		if constexpr ( I == 0 )
+		if constexpr ( I < Start + Mid )
 		{
-			std::construct_at( const_cast<std::remove_const_t<Head>*>( &head ), std::forward<Args>( args )... );
-			return head;
+			std::construct_at( &left );
+			return left.template emplace_at<I>( std::forward<Args>( args )... );
 		}
 		else
 		{
-			std::construct_at( &tail );
-			return tail.template emplace_at<I - 1>( std::forward<Args>( args )... );
+			std::construct_at( &right );
+			return right.template emplace_at<I>( std::forward<Args>( args )... );
 		}
 	}
 
 	template <size_t I>
 	[[nodiscard]] constexpr auto& at() noexcept
 	{
-		if constexpr ( I == 0 )
-			return head;
+		if constexpr ( I < Start + Mid )
+			return left.template at<I>();
 		else
-			return tail.template at<I - 1>();
+			return right.template at<I>();
 	}
 
 	template <size_t I>
 	[[nodiscard]] constexpr const auto& at() const noexcept
 	{
-		if constexpr ( I == 0 )
-			return head;
+		if constexpr ( I < Start + Mid )
+			return left.template at<I>();
 		else
-			return tail.template at<I - 1>();
+			return right.template at<I>();
 	}
 };
+
+template <size_t Start, typename... Ts>
+union union_tree<Start, 1, Ts...>
+{
+	using Leaf = typename type_at<Start, Ts...>::type;
+
+	struct
+	{} empty;
+	Leaf value;
+
+	constexpr union_tree() noexcept : empty{} {}
+	constexpr union_tree( const union_tree& ) = default;
+	constexpr union_tree& operator=( const union_tree& ) = default;
+	constexpr ~union_tree() = default;
+
+	template <size_t I, typename... Args>
+	constexpr Leaf& emplace_at( Args&&... args )
+	{
+		std::construct_at( const_cast<std::remove_const_t<Leaf>*>( &value ), std::forward<Args>( args )... );
+		return value;
+	}
+
+	template <size_t I>
+	[[nodiscard]] constexpr Leaf& at() noexcept
+	{
+		return value;
+	}
+
+	template <size_t I>
+	[[nodiscard]] constexpr const Leaf& at() const noexcept
+	{
+		return value;
+	}
+};
+
+template <typename... Ts>
+using union_storage = union_tree<0, sizeof...( Ts ), Ts...>;
 
 } // namespace detail
 
@@ -303,21 +336,57 @@ struct union_of
 	{
 		if ( _tag != other._tag )
 			return false;
-		return equal_at( other, std::make_index_sequence<sizeof...( Ts )>{} );
+		return equal_switch<0>( index(), other );
 	}
 
 private:
 	friend struct detail::union_access;
 	friend struct detail::match_access;
 
-	template <size_t... Is>
-	[[nodiscard]] constexpr bool equal_at( const union_of& other, std::index_sequence<Is...> ) const
+	template <size_t Base>
+	[[nodiscard]] constexpr bool equal_switch( size_t idx, const union_of& other ) const
 	{
-		bool eq = false;
-		static_cast<void>(
-		  ( ( index() == Is && ( eq = ( _storage.template at<Is>() == other._storage.template at<Is>() ), true ) ) ||
-		    ... ) );
-		return eq;
+		constexpr size_t N = sizeof...( Ts );
+		switch ( idx )
+		{
+			case Base + 0:
+				if constexpr ( Base + 0 < N )
+					return _storage.template at<Base + 0>() == other._storage.template at<Base + 0>();
+				[[fallthrough]];
+			case Base + 1:
+				if constexpr ( Base + 1 < N )
+					return _storage.template at<Base + 1>() == other._storage.template at<Base + 1>();
+				[[fallthrough]];
+			case Base + 2:
+				if constexpr ( Base + 2 < N )
+					return _storage.template at<Base + 2>() == other._storage.template at<Base + 2>();
+				[[fallthrough]];
+			case Base + 3:
+				if constexpr ( Base + 3 < N )
+					return _storage.template at<Base + 3>() == other._storage.template at<Base + 3>();
+				[[fallthrough]];
+			case Base + 4:
+				if constexpr ( Base + 4 < N )
+					return _storage.template at<Base + 4>() == other._storage.template at<Base + 4>();
+				[[fallthrough]];
+			case Base + 5:
+				if constexpr ( Base + 5 < N )
+					return _storage.template at<Base + 5>() == other._storage.template at<Base + 5>();
+				[[fallthrough]];
+			case Base + 6:
+				if constexpr ( Base + 6 < N )
+					return _storage.template at<Base + 6>() == other._storage.template at<Base + 6>();
+				[[fallthrough]];
+			case Base + 7:
+				if constexpr ( Base + 7 < N )
+					return _storage.template at<Base + 7>() == other._storage.template at<Base + 7>();
+				[[fallthrough]];
+			default:
+				if constexpr ( Base + 8 < N )
+					return equal_switch<Base + 8>( idx, other );
+				else
+					return false;
+		}
 	}
 
 	detail::union_storage<Ts...> _storage;
@@ -374,6 +443,8 @@ struct union_access
 	template <typename U>
 	[[nodiscard]] static consteval uint16_t tag_offset() noexcept
 	{
+		static_assert( sizeof( decltype( U::_storage ) ) <= UINT16_MAX,
+		               "bistro: union payload exceeds 65535-byte compact descriptor limit" );
 		return static_cast<uint16_t>( sizeof( decltype( U::_storage ) ) );
 	}
 };
@@ -654,17 +725,50 @@ template <typename Union, typename... Fs>
 using match_return_t =
   decltype( deduce_match_return<Union, Fs...>( std::make_index_sequence<std::remove_cvref_t<Union>::variant_count>{} ) );
 
-template <typename Union, typename... Fs, size_t... Is>
-constexpr decltype( auto ) dispatch_match( size_t idx, std::index_sequence<Is...>, Union&& value, Fs&&... fns )
+template <size_t Base, typename Union, typename... Fs>
+constexpr match_return_t<Union, Fs...> dispatch_match_switch( size_t idx, Union&& value, Fs&&... fns )
 {
-	using R = match_return_t<Union, Fs...>;
-	using fn_t = R ( * )( Union&&, Fs&&... );
-	constexpr fn_t table[]{ +[]( Union&& v, Fs&&... fs ) -> R {
-		return dispatch_variant<Is>( std::forward<Union>( v ), std::forward<Fs>( fs )... );
-	}... };
-	if ( idx >= sizeof...( Is ) )
-		std::unreachable();
-	return table[idx]( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+	constexpr size_t N = std::remove_cvref_t<Union>::variant_count;
+	switch ( idx )
+	{
+		case Base + 0:
+			if constexpr ( Base + 0 < N )
+				return dispatch_variant<Base + 0>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 1:
+			if constexpr ( Base + 1 < N )
+				return dispatch_variant<Base + 1>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 2:
+			if constexpr ( Base + 2 < N )
+				return dispatch_variant<Base + 2>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 3:
+			if constexpr ( Base + 3 < N )
+				return dispatch_variant<Base + 3>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 4:
+			if constexpr ( Base + 4 < N )
+				return dispatch_variant<Base + 4>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 5:
+			if constexpr ( Base + 5 < N )
+				return dispatch_variant<Base + 5>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 6:
+			if constexpr ( Base + 6 < N )
+				return dispatch_variant<Base + 6>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		case Base + 7:
+			if constexpr ( Base + 7 < N )
+				return dispatch_variant<Base + 7>( std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			[[fallthrough]];
+		default:
+			if constexpr ( Base + 8 < N )
+				return dispatch_match_switch<Base + 8>( idx, std::forward<Union>( value ), std::forward<Fs>( fns )... );
+			else
+				std::unreachable();
+	}
 }
 
 } // namespace detail
@@ -694,11 +798,7 @@ constexpr decltype( auto ) match( Union&& value, Fs&&... fns )
 		static_assert( detail::check_match_return<Union, Fs...>(),
 		               "bistro: match_return_type: all callables in bistro::match must return the same type" );
 	else
-		return detail::dispatch_match(
-		  value.index(),
-		  std::make_index_sequence<std::remove_cvref_t<Union>::variant_count>{},
-		  std::forward<Union>( value ),
-		  std::forward<Fs>( fns )... );
+		return detail::dispatch_match_switch<0>( value.index(), std::forward<Union>( value ), std::forward<Fs>( fns )... );
 }
 
 /// Overload that accepts a generated union type inheriting from `bistro::union_of`.

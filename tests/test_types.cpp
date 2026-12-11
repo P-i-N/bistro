@@ -25,6 +25,21 @@ enum class DupTag : uint8_t
 	EMPTY = 2,
 };
 
+enum class BigTag : uint8_t
+{
+	V0 = 0,
+	V1 = 1,
+	V2 = 2,
+	V3 = 3,
+	V4 = 4,
+	V5 = 5,
+	V6 = 6,
+	V7 = 7,
+	V8 = 8,
+	V9 = 9,
+	V10 = 10,
+};
+
 // Verify standard-layout guarantees relied upon by the compact ROM-table interpreter.
 static_assert( std::is_standard_layout_v<bytes<8>> );
 static_assert( std::is_standard_layout_v<repeated<uint16_t, 8>> );
@@ -53,11 +68,19 @@ constexpr bool test_optional()
 constexpr bool test_repeated()
 {
 	repeated<uint8_t, 4> seq{ { 1, 2, 3 } };
-	if ( seq.size() != 3 || seq.capacity() != 4 || seq.empty() )
+	if ( seq.size() != 3 || seq.capacity() != 4 || seq.empty() || seq.front() != 1 || seq.back() != 3 )
 		return false;
 	if ( !seq.push_back( 4 ) || seq.push_back( 5 ) )
 		return false;
 	if ( seq.size() != 4 || seq[3] != 4 )
+		return false;
+	const std::array<uint8_t, 4> exp4{ 1, 2, 3, 4 };
+	if ( !( seq == std::span<const uint8_t>( exp4 ) ) )
+		return false;
+	seq.pop_back();
+	if ( seq.size() != 3 || seq.back() != 3 )
+		return false;
+	if ( !seq.resize( 4 ) || seq[3] != 0 || seq.resize( 5 ) )
 		return false;
 	seq.clear();
 	if ( !seq.emplace_back( uint8_t{ 7 } ) || seq.size() != 1 || seq[0] != 7 )
@@ -86,6 +109,7 @@ constexpr bool test_bytes()
 constexpr bool test_union_of_and_match()
 {
 	using U = union_of<SampleTag, unit, uint32_t, bytes<8>>;
+	static_assert( std::is_standard_layout_v<U> );
 
 	U u;
 	if ( u.tag() != SampleTag::PING || !u.holds<SampleTag::PING>() || !holds_alternative<unit>( u ) )
@@ -137,7 +161,21 @@ constexpr bool test_union_of_and_match()
 	  []( union_tag<DupTag::FIRST>, uint8_t x ) { return static_cast<int>( x ) + 10; },
 	  []( union_tag<DupTag::SECOND>, uint8_t x ) { return static_cast<int>( x ) + 20; },
 	  []( union_tag<DupTag::EMPTY> ) { return 0; } );
-	return r3 == 27;
+	if ( r3 != 27 )
+		return false;
+
+	// > 8 variants exercises balanced union_tree & multi-chunk switch dispatch + equality
+	using Big = union_of<BigTag, unit, uint8_t, uint16_t, uint32_t, uint64_t, int8_t, int16_t, int32_t, int64_t, float, double>;
+	static_assert( std::is_standard_layout_v<Big> );
+	const Big b1 = Big::make<BigTag::V10>( 3.5 );
+	const Big b2 = Big::make<BigTag::V10>( 3.5 );
+	if ( !( b1 == b2 ) )
+		return false;
+	const int rb = match(
+	  b1,
+	  []( double x ) { return static_cast<int>( x * 2.0 ); },
+	  []( otherwise_t ) { return 0; } );
+	return rb == 7;
 }
 
 static_assert( test_optional() );

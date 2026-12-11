@@ -57,21 +57,30 @@ def main() -> int:
         rc = bistroc.main(bistroc_args)
         assert rc == 0, f"bistroc failed: {rc}"
 
+        # Verify write_if_changed preserves timestamps on identical regeneration
+        common_hpp = out_cpp / "common.bistro.hpp"
+        mtime_before = common_hpp.stat().st_mtime_ns
+        assert bistroc.main(bistroc_args) == 0
+        assert common_hpp.stat().st_mtime_ns == mtime_before, "write_if_changed should preserve mtime"
+
         sys.path.insert(0, str(out_py))
         import bistro_runtime as br
         import commands_bistro as cmd
         import common_bistro as cb
 
-        # Verify Python float16 overflow parity (65520.0 -> +Inf 0x7C00) and wrong-length fixed array error
+        assert cmd.MAX_VALUES == 16 and cb.MAC_LEN == 4
+
+        # Verify Python float16 overflow parity (65520.0 -> +Inf 0x7C00) and wrong-length fixed array/bytes error
         ks_inf = cmd.KitchenSink(f16=65520.0)
         dec_inf, _ = cmd.KitchenSink.decode(ks_inf.encode())
         assert math.isinf(dec_inf.f16) and dec_inf.f16 > 0
 
-        try:
-            cmd.KitchenSink(fixed_arr=[0, 0, 0]).encode()
-            raise AssertionError("Expected OUT_OF_RANGE for wrong-length fixed_arr")
-        except br.BistroCodecError as exc:
-            assert exc.code == br.BistroErrorCode.OUT_OF_RANGE
+        for bad_kwargs in ({"fixed_arr": [0, 0, 0]}, {"mac": b"\x01\x02"}):
+            try:
+                cmd.KitchenSink(**bad_kwargs).encode()
+                raise AssertionError(f"Expected OUT_OF_RANGE for {bad_kwargs}")
+            except br.BistroCodecError as exc:
+                assert exc.code == br.BistroErrorCode.OUT_OF_RANGE
 
         # Build test vectors in Python and capture reference wire bytes.
         v_boot_full = cmd.BootloaderCommand(request_id=5, failed=True, cmd=cmd.Command.WRITE, param=0xA5).encode()
@@ -82,9 +91,8 @@ def main() -> int:
             shot_counter=42,
             accel=None,
             battery=0.5,
-            charging=True,
             ammo=17,
-            flags=0,
+            flags=1,
             last_shot_delta=12,
             values=[],
         ).encode()
@@ -93,12 +101,11 @@ def main() -> int:
             battery=0.01,
             accel=cb.AccelVec(x=0.0, y=0.0, z=0.0),
         ).encode()
-        assert len(cmd.WeaponStatus(battery=0.01).encode()) == 2
+        assert len(cmd.WeaponStatus(battery=0.01).encode()) == 1
         v_weapon_full = cmd.WeaponStatus(
             shot_counter=255,
             accel=cb.AccelVec(x=-1.0, y=0.0, z=1.0),
             battery=1.0,
-            charging=True,
             ammo=200,
             flags=0xCAFE,
             last_shot_delta=65535,
@@ -108,7 +115,6 @@ def main() -> int:
             shot_counter=1,
             accel=None,
             battery=0.0,
-            charging=False,
             ammo=0,
             flags=0,
             last_shot_delta=0,
@@ -135,6 +141,7 @@ def main() -> int:
             u24=0.75,
             s24=-0.25,
             raw=bytes([0xDE, 0xAD, 0xBE, 0xEF]),
+            mac=bytes([0x11, 0x22, 0x33, 0x44]),
             fixed_arr=[1, 2, 3, 7],
             opt_arr=[],
             opt_pkt=cmd.Packet(cmd.Packet.Tag.Ping, None),
@@ -147,6 +154,19 @@ def main() -> int:
         ).encode()
 
         v_sink_empty = cmd.KitchenSink().encode()
+
+        v_nz_zero = cmd.NonZeroMessage(required_pkt=cmd.Packet.make_Ping(), tag_id=0).encode()
+        assert len(v_nz_zero) == 1
+        v_nz_full = cmd.NonZeroMessage(required_pkt=cmd.Packet.make_Ping(), tag_id=77).encode()
+
+        v_unmasked_empty = cmd.UnmaskedMessage().encode()
+        assert len(v_unmasked_empty) == 1
+        v_unmasked_full = cmd.UnmaskedMessage(
+            one_b=cb.OneBitStruct(flag=True),
+            opt_u32=500,
+            opt_like=[7],
+            flag=True,
+        ).encode()
 
         v_compound = cmd.CompoundArrays(
             fixed_vecs=[cb.AccelVec(x=-1.0, y=0.0, z=1.0), cb.AccelVec(x=0.0001, y=-0.0001, z=0.0)],
@@ -258,8 +278,8 @@ int main()
 
 	ok &= verify_vector( "weapon_typical",
 		WeaponStatus{{
-			.accel = std::nullopt, .battery = 0.5f, .flags = 0, .last_shot_delta = 12,
-			.shot_counter = 42, .charging = true, .ammo = 17, .values = {{}},
+			.accel = std::nullopt, .battery = 0.5f, .flags = 1, .last_shot_delta = 12,
+			.shot_counter = 42, .ammo = 17, .values = {{}},
 		}},
 		std::array<uint8_t, {len(v_weapon_typical)}>{{ {hex_array(v_weapon_typical)} }} );
 
@@ -272,7 +292,7 @@ int main()
 	ok &= verify_vector( "weapon_full",
 		WeaponStatus{{
 			.accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .flags = 0xCAFEu, .last_shot_delta = 65535,
-			.shot_counter = 255, .charging = true, .ammo = 200,
+			.shot_counter = 255, .ammo = 200,
 			.values = {{ {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_full)}>{{ {hex_array(v_weapon_full)} }} );
@@ -280,7 +300,7 @@ int main()
 	ok &= verify_vector( "weapon_opt_a",
 		WeaponStatus{{
 			.accel = std::nullopt, .battery = 0.0f, .flags = 0, .last_shot_delta = 0,
-			.shot_counter = 1, .charging = false, .ammo = 0,
+			.shot_counter = 1, .ammo = 0,
 			.values = {{ {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_opt_a)}>{{ {hex_array(v_weapon_opt_a)} }} );
@@ -307,6 +327,7 @@ int main()
 	sink.u24 = 0.75f;
 	sink.s24 = -0.25f;
 	sink.raw = {{ {{ 0xDEu, 0xADu, 0xBEu, 0xEFu }} }};
+	sink.mac = {{ 0x11u, 0x22u, 0x33u, 0x44u }};
 	sink.fixed_arr = {{ 1, 2, 3, 7 }};
 	sink.opt_arr = bistro::repeated<uint8_t, 4>{{}};
 	sink.opt_pkt = Packet::make_Ping();
@@ -324,6 +345,33 @@ int main()
 	ok &= verify_vector( "kitchen_sink_empty",
 		KitchenSink{{}},
 		std::array<uint8_t, {len(v_sink_empty)}>{{ {hex_array(v_sink_empty)} }} );
+
+	NonZeroMessage nz0{{}};
+	nz0.required_pkt = Packet::make_Ping();
+	nz0.tag_id = 0;
+	ok &= verify_vector( "nz_zero",
+		nz0,
+		std::array<uint8_t, {len(v_nz_zero)}>{{ {hex_array(v_nz_zero)} }} );
+
+	NonZeroMessage nz1{{}};
+	nz1.required_pkt = Packet::make_Ping();
+	nz1.tag_id = 77;
+	ok &= verify_vector( "nz_full",
+		nz1,
+		std::array<uint8_t, {len(v_nz_full)}>{{ {hex_array(v_nz_full)} }} );
+
+	ok &= verify_vector( "unmasked_empty",
+		UnmaskedMessage{{}},
+		std::array<uint8_t, {len(v_unmasked_empty)}>{{ {hex_array(v_unmasked_empty)} }} );
+
+	UnmaskedMessage um1{{}};
+	um1.one_b = OneBitStruct{{ .flag = true }};
+	um1.opt_u32 = 500u;
+	um1.opt_like = {{ {{ 7 }} }};
+	um1.flag = true;
+	ok &= verify_vector( "unmasked_full",
+		um1,
+		std::array<uint8_t, {len(v_unmasked_full)}>{{ {hex_array(v_unmasked_full)} }} );
 
 	CompoundArrays ca{{}};
 	ca.fixed_vecs[0] = AccelVec{{ -1.0f, 0.0f, 1.0f }};
@@ -435,7 +483,7 @@ using Bistro;
 internal static class Program
 {{
     private static bool Verify<T>(string name, in T msg, ReadOnlySpan<byte> expected)
-        where T : struct, IBistroCodec<T>
+        where T : struct, IBistroCodec<T>, IEquatable<T>
     {{
         Span<byte> buf = stackalloc byte[256];
         var err = msg.Encode(buf, out int written);
@@ -467,7 +515,7 @@ internal static class Program
 
     public static int Main()
     {{
-        uint hUnit = BistroSchema.SchemaHash;
+        uint hUnit = Bist.Commands.BistroSchema.SchemaHash;
         uint hBoot = BootloaderCommand.SchemaHash;
         uint hWeap = WeaponStatus.SchemaHash;
         uint hPkt = Packet.SchemaHash;
@@ -497,7 +545,7 @@ internal static class Program
             new byte[] {{ {hex_array_cs(v_boot_zero)} }});
 
         ok &= Verify("weapon_typical",
-            new WeaponStatus {{ ShotCounter = 42, Accel = null, Battery = 0.5f, Charging = true, Ammo = 17, Flags = 0, LastShotDelta = 12 }},
+            new WeaponStatus {{ ShotCounter = 42, Accel = null, Battery = 0.5f, Ammo = 17, Flags = 1, LastShotDelta = 12 }},
             new byte[] {{ {hex_array_cs(v_weapon_typical)} }});
 
         ok &= Verify("weapon_near_zero",
@@ -509,7 +557,6 @@ internal static class Program
             ShotCounter = 255,
             Accel = new AccelVec {{ X = -1.0f, Y = 0.0f, Z = 1.0f }},
             Battery = 1.0f,
-            Charging = true,
             Ammo = 200,
             Flags = 0xCAFE,
             LastShotDelta = 65535,
@@ -537,10 +584,30 @@ internal static class Program
             Dup = DuplicateTypes.FromChannel(12),
         }};
         sink.Raw.TrySet(new byte[] {{ 0xDE, 0xAD, 0xBE, 0xEF }});
+        (stackalloc byte[] {{ 0x11, 0x22, 0x33, 0x44 }}).CopyTo(sink.Mac.AsSpan());
         sink.FixedArr[0] = 1; sink.FixedArr[1] = 2; sink.FixedArr[2] = 3; sink.FixedArr[3] = 7;
         sink.SingleBounded.TryAdd(9);
         ok &= Verify("kitchen_sink", sink, new byte[] {{ {hex_array_cs(v_sink)} }});
         ok &= Verify("kitchen_sink_empty", default(KitchenSink), new byte[] {{ {hex_array_cs(v_sink_empty)} }});
+
+        ok &= Verify("nz_zero",
+            new NonZeroMessage {{ RequiredPkt = Packet.FromPing(), TagId = 0 }},
+            new byte[] {{ {hex_array_cs(v_nz_zero)} }});
+        ok &= Verify("nz_full",
+            new NonZeroMessage {{ RequiredPkt = Packet.FromPing(), TagId = 77 }},
+            new byte[] {{ {hex_array_cs(v_nz_full)} }});
+
+        ok &= Verify("unmasked_empty",
+            default(UnmaskedMessage),
+            new byte[] {{ {hex_array_cs(v_unmasked_empty)} }});
+        var um1 = new UnmaskedMessage
+        {{
+            OneB = new OneBitStruct {{ Flag = true }},
+            OptU32 = 500u,
+            Flag = true,
+        }};
+        um1.OptLike.TryAdd(7);
+        ok &= Verify("unmasked_full", um1, new byte[] {{ {hex_array_cs(v_unmasked_full)} }});
 
         var ca = new CompoundArrays
         {{
@@ -597,7 +664,8 @@ internal static class Program
                 env=env,
             )
 
-        # Verify compiler semantic rules: enum must define 0, non-empty enum, direct-import visibility, 0-bit arrays
+        # Verify compiler semantic rules: enum must define 0, non-empty enum, direct-import visibility, 0-bit arrays,
+        # bare bytes, invalid const bound, non-transitive const import, target-language reserved keywords
         def expect_compile_error(name: str, schema_text: str, needle: str, extra_files: dict[str, str] | None = None) -> None:
             d = tmp / f"neg_{name}"
             d.mkdir(parents=True, exist_ok=True)
@@ -627,6 +695,16 @@ internal static class Program
             "cannot have 0 wire bits",
         )
         expect_compile_error(
+            "bare_bytes",
+            'syntax = "bistro1"; package p; struct S { bytes raw; }',
+            "requires a fixed or bounded length",
+        )
+        expect_compile_error(
+            "bad_const_bound",
+            'syntax = "bistro1"; package p; const BAD = 0; struct S { uint8[BAD] a; }',
+            "Array bound must be in 1..65535",
+        )
+        expect_compile_error(
             "transitive_import",
             'syntax = "bistro1"; package a; import "b.bistro"; struct A { c.Leaf x; }',
             "missing import 'c.bistro'",
@@ -635,6 +713,26 @@ internal static class Program
                 "c.bistro": 'syntax = "bistro1"; package c; struct Leaf { uint8 v; }',
             },
         )
+        expect_compile_error(
+            "transitive_const_import",
+            'syntax = "bistro1"; package a; import "b.bistro"; struct A { uint8[c.CAP] x; }',
+            "missing import 'c.bistro'",
+            extra_files={
+                "b.bistro": 'syntax = "bistro1"; package b; import "c.bistro"; struct B { uint8[c.CAP] y; }',
+                "c.bistro": 'syntax = "bistro1"; package c; const CAP = 4;',
+            },
+        )
+
+        # Target-language keyword collisions must fail cleanly via CLI with exit code 1
+        for kw_label, flag_name, field_name in [
+            ("cpp_kw", "--cpp-out", "reinterpret_cast"),
+            ("cs_kw", "--csharp-out", "to_string"),
+            ("py_kw", "--python-out", "lambda"),
+        ]:
+            kw_f = tmp / f"{kw_label}.bistro"
+            kw_f.write_text(f'syntax = "bistro1"; package p; struct S {{ uint8 {field_name}; }}\n', encoding="utf-8")
+            rc_kw = bistroc.main([str(kw_f), flag_name, str(tmp / f"{kw_label}_out")])
+            assert rc_kw == 1, f"Expected failure for {kw_label}"
 
         # Verify Protobuf naming warnings + C++ verbatim names + C# PascalCase names
         clean_unit = bistroc.compile_schema(
@@ -647,6 +745,8 @@ internal static class Program
         bad_schema.write_text('''\
 syntax = "bistro1";
 package BadPkg.Sub;
+
+const bad_const = 4;
 
 enum bad_enum : ubits2 {
   not_upper = 0;
@@ -672,6 +772,7 @@ union bad_union {
         for expected_sub in [
             "package segment 'BadPkg'",
             "package segment 'Sub'",
+            "const name 'bad_const'",
             "enum name 'bad_enum'",
             "enum value 'not_upper'",
             "struct name 'bad_struct'",
@@ -1129,7 +1230,7 @@ int main()
         )
         subprocess.run([str(enum_cpp_exe)], check=True)
 
-        # Verify C# bit-identical encode/decode + errors for all new enum underlying types
+        # Verify C# bit-identical encode/decode + errors for all enum underlying types
         if args.dotnet and Path(args.dotnet).exists():
             tfm = _detect_dotnet_tfm(args.dotnet)
             cs_enum_dir = tmp / "cs_enum_proj"
@@ -1165,7 +1266,7 @@ static class Program
             return false;
         }}
         var d = AllEnums.Decode(exp, out var rx, out int read);
-        if (d != BistroError.Ok || read != exp.Length || !rx.Equals(tx))
+        if (d != BistroError.Ok || read != exp.Length || rx != tx)
         {{
             Console.Error.WriteLine($"FAIL decode {{name}}: err={{d}} read={{read}}");
             return false;
@@ -1189,7 +1290,7 @@ static class Program
         {{
             U8 = Eu8.Max, I8 = Ei8.Min, S5 = Es5.Min,
             U16 = Eu16.Max, I16 = Ei16.Min, U32 = Eu32.Big,
-            I32 = Ei32.Min, U64 = Eu64.Max, I64 = Ei64.Min,
+            I32 = Ei32.Min, U64 = Eu64.Max, I64 = Ei64.MIN,
         }}, new byte[] {{ {hex_array_cs(ev_extreme)} }});
 
         Span<byte> buf = stackalloc byte[16];
@@ -1206,7 +1307,7 @@ static class Program
         return ok ? 0 : 6;
     }}
 }}
-''', encoding="utf-8")
+'''.replace("Ei64.MIN", "Ei64.Min"), encoding="utf-8")
             build_cmd = [
                 args.dotnet, "build", str(cs_enum_dir / "CsEnums.csproj"),
                 "-c", "Release",
@@ -1225,7 +1326,8 @@ static class Program
                 env=env,
             )
 
-        # Verify subdirectory imports preserve relative paths in C++ #include and output tree
+        # Verify subdirectory imports preserve relative paths in C++ #include AND Python subpackages
+        # (including same-stem files in root vs subdirectory!)
         sub_root = tmp / "sub_schemas"
         (sub_root / "legacy").mkdir(parents=True)
         (sub_root / "legacy" / "types.bistro").write_text('''\
@@ -1247,7 +1349,7 @@ struct LegacyCmd {
   uint8 arg;
 }
 ''', encoding="utf-8")
-        (sub_root / "bist.bistro").write_text('''\
+        (sub_root / "commands.bistro").write_text('''\
 syntax = "bistro1";
 package bist;
 import "legacy/commands.bistro";
@@ -1257,22 +1359,25 @@ message Wrapper {
 }
 ''', encoding="utf-8")
         sub_cpp = tmp / "sub_cpp"
+        sub_py = tmp / "sub_py"
         subprocess.run(
             [sys.executable, str(repo / "tools" / "bistroc.py"),
-             str(sub_root / "bist.bistro"), "--cpp-out", str(sub_cpp)],
+             str(sub_root / "commands.bistro"), "--cpp-out", str(sub_cpp), "--python-out", str(sub_py)],
             check=True,
         )
-        bist_hpp = (sub_cpp / "bist.bistro.hpp").read_text(encoding="utf-8")
+        bist_hpp = (sub_cpp / "commands.bistro.hpp").read_text(encoding="utf-8")
         legacy_hpp = (sub_cpp / "legacy" / "commands.bistro.hpp").read_text(encoding="utf-8")
         assert '#include "legacy/commands.bistro.hpp"' in bist_hpp, bist_hpp
         assert '#include "types.bistro.hpp"' in legacy_hpp, legacy_hpp
         assert (sub_cpp / "legacy" / "types.bistro.hpp").is_file()
+        assert (sub_py / "legacy" / "__init__.py").is_file()
+        assert (sub_py / "legacy" / "commands_bistro.py").is_file()
 
         sub_check_src = tmp / "check_sub_inc.cpp"
         sub_check_exe = tmp / "check_sub_inc"
         sub_check_src.write_text('''\
 #include <array>
-#include "bist.bistro.hpp"
+#include "commands.bistro.hpp"
 
 int main()
 {

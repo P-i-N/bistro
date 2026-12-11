@@ -18,7 +18,7 @@ consteval std::array<detail::field_desc, 64> make_mask64_fields()
 {
 	std::array<detail::field_desc, 64> out{};
 	for ( uint16_t i = 0; i < 64; ++i )
-		out[i] = { static_cast<uint8_t>( detail::OP_UBITS | detail::FL_MASKABLE ), 8, 0, i, 0 };
+		out[i] = { static_cast<uint8_t>( detail::OP_UBITS | detail::FL_MASKABLE ), 8, 0, 1, i, 0 };
 	return out;
 }
 
@@ -43,7 +43,7 @@ struct traits<Mask64Msg>
 		64,
 		detail::pack_align_flags( alignof( Mask64Msg ), true ),
 		sizeof( Mask64Msg ),
-		0,
+		65,
 		fields.data(),
 		nullptr,
 	};

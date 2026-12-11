@@ -5,6 +5,12 @@
 #include <stdint.h>
 #include <type_traits>
 
+#if defined( __OPTIMIZE_SIZE__ ) && ( defined( __GNUC__ ) || defined( __clang__ ) )
+#define BISTRO_SIZE_NOINLINE [[gnu::noinline]]
+#else
+#define BISTRO_SIZE_NOINLINE
+#endif
+
 namespace bistro {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -106,14 +112,9 @@ namespace detail {
 		if ( frac == 0 )
 			return std::bit_cast<float>( sign );
 
-		uint32_t m = frac;
-		uint32_t e = 113;
-		while ( ( m & 0x400u ) == 0 )
-		{
-			m <<= 1;
-			--e;
-		}
-		m &= 0x3FFu;
+		const auto shift = static_cast<uint32_t>( std::countl_zero( frac ) ) - 21u;
+		const uint32_t m = ( frac << shift ) & 0x3FFu;
+		const uint32_t e = 113u - shift;
 		return std::bit_cast<float>( sign | ( e << 23 ) | ( m << 13 ) );
 	}
 
@@ -250,6 +251,34 @@ using count_type_t = std::conditional_t<N <= 255, uint8_t, std::conditional_t<N 
 	if ( n <= 1 )
 		return 0;
 	return static_cast<size_t>( std::bit_width( n - 1 ) );
+}
+
+/// Returns `k` (`0..7`) where `n = k + 1` is the minimum byte width needed to represent `value`.
+[[nodiscard]] constexpr uint8_t varuint_k( uint64_t value ) noexcept
+{
+	return static_cast<uint8_t>( static_cast<unsigned>( std::bit_width( value | 1ULL ) - 1 ) >> 3u );
+}
+
+/// Returns the encoded bit count of a prefix varint (`max_bytes` in `{2, 4, 8}`).
+[[nodiscard]] constexpr size_t varuint_bits( uint64_t value, size_t max_bytes ) noexcept
+{
+	size_t k = varuint_k( value );
+	if ( k >= max_bytes )
+		k = max_bytes - 1u;
+	const size_t prefix = ( k + 1u < max_bytes ) ? ( k + 1u ) : ( max_bytes - 1u );
+	return prefix + 8u * ( k + 1u );
+}
+
+[[nodiscard]] constexpr uint64_t zigzag_enc_raw( int64_t v, size_t byte_width ) noexcept
+{
+	const auto bits = static_cast<unsigned>( byte_width * 8u );
+	const uint64_t mask = ( bits >= 64u ) ? ~uint64_t{ 0 } : ( ( uint64_t{ 1 } << bits ) - 1u );
+	return ( ( static_cast<uint64_t>( v ) << 1 ) ^ static_cast<uint64_t>( v >> 63 ) ) & mask;
+}
+
+[[nodiscard]] constexpr uint64_t zigzag_dec_raw( uint64_t u ) noexcept
+{
+	return ( u >> 1 ) ^ ( ~( u & 1ULL ) + 1ULL );
 }
 
 template <typename Signed>

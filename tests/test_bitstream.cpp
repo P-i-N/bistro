@@ -90,6 +90,64 @@ constexpr bool test_64bit_unaligned()
 	return p0 && *p0 == 0b101 && p1 && *p1 == pattern && p2 && *p2 == 0x1FFFFFFFFFFFFFFULL && read && *read == 16;
 }
 
+constexpr bool test_bulk_bytes()
+{
+	constexpr std::array<uint8_t, 5> payload{ 0xDEu, 0xADu, 0xBEu, 0xEFu, 0x42u };
+
+	// Byte-aligned bulk write & read (after 8 bits, plus buffered bytes in reader)
+	{
+		std::array<uint8_t, 8> buf{};
+		bit_writer w( buf );
+		if ( !w.write_bits( 0xA5u, 8 ) || !w.write_bytes( payload ) || !w.write_bits( 0b11u, 2 ) )
+			return false;
+		const auto written = w.finish();
+		if ( !written || *written != 7 )
+			return false;
+
+		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+		const auto h0 = r.read_bits( 3 );
+		const auto h1 = r.read_bits( 5 ); // back to byte boundary
+		std::array<uint8_t, 5> out{};
+		if ( !h0 || !h1 || ( *h0 | ( *h1 << 3 ) ) != 0xA5u || !r.read_bytes( out ) )
+			return false;
+		const auto tail = r.read_bits( 2 );
+		const auto fin = r.finish();
+		if ( out != payload || !tail || *tail != 0b11u || !fin || *fin != 7 )
+			return false;
+	}
+
+	// Unaligned bulk write & read (offset by 3 bits)
+	{
+		std::array<uint8_t, 8> buf{};
+		bit_writer w( buf );
+		if ( !w.write_bits( 0b101u, 3 ) || !w.write_bytes( payload ) || !w.write_bits( 0b0110u, 4 ) )
+			return false;
+		const auto written = w.finish();
+		if ( !written || *written != 6 )
+			return false;
+
+		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+		const auto pre = r.read_bits( 3 );
+		std::array<uint8_t, 5> out{};
+		if ( !pre || *pre != 0b101u || !r.read_bytes( out ) )
+			return false;
+		const auto post = r.read_bits( 4 );
+		const auto fin = r.finish();
+		if ( out != payload || !post || *post != 0b0110u || !fin || *fin != 6 )
+			return false;
+	}
+
+	// Overflow when unaligned trailing bits cannot fit
+	{
+		std::array<uint8_t, 5> tight{};
+		bit_writer w( tight );
+		if ( !w.write_bits( 1u, 1 ) || w.write_bytes( payload ) )
+			return false;
+	}
+
+	return true;
+}
+
 constexpr bool test_ubits_sbits()
 {
 	std::array<uint8_t, 32> buf{};
@@ -301,6 +359,7 @@ static_assert( test_ceil_log2() );
 static_assert( test_zigzag() );
 static_assert( test_lsb_bit_packing() );
 static_assert( test_64bit_unaligned() );
+static_assert( test_bulk_bytes() );
 static_assert( test_ubits_sbits() );
 static_assert( test_prefix_varint() );
 static_assert( test_padding_and_eof() );
@@ -312,8 +371,8 @@ static_assert( test_unorm_snorm() );
 int main()
 {
 	return ( test_ceil_log2() && test_zigzag() && test_lsb_bit_packing() && test_64bit_unaligned() &&
-	         test_ubits_sbits() && test_prefix_varint() && test_padding_and_eof() && test_float16() &&
-	         test_unorm_snorm() )
+	         test_bulk_bytes() && test_ubits_sbits() && test_prefix_varint() && test_padding_and_eof() &&
+	         test_float16() && test_unorm_snorm() )
 	         ? 0
 	         : 1;
 }

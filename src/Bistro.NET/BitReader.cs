@@ -1,66 +1,97 @@
 using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace Bistro;
 
 /// Zero-allocation LSB-first bitstream reader over a <see cref="ReadOnlySpan{Byte}"/>.
-/// Rejects non-zero end padding bits in <see cref="Finish"/>.
+/// Uses a 64-bit accumulator and rejects non-zero end padding bits in <see cref="Finish"/>.
 public ref struct BitReader
 {
     private readonly ReadOnlySpan<byte> _src;
     private int _bytePos;
-    private int _bitPos;
+    private ulong _acc;
+    private int _accBits;
 
     public BitReader(ReadOnlySpan<byte> src)
     {
         _src = src;
         _bytePos = 0;
-        _bitPos = 0;
+        _acc = 0;
+        _accBits = 0;
     }
 
-    /// Reads <paramref name="count"/> bits (0..64), LSB-first.
-    public BistroError ReadBits(int count, out ulong value)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private BistroError ReadBits56(int count, out ulong value)
     {
-        value = 0;
-        if ((uint)count > 64u)
-            return BistroError.OutOfRange;
-        if (count == 0)
-            return BistroError.Ok;
-
-        int availBytes = _src.Length - _bytePos;
-        if (availBytes < 9 && availBytes * 8 - _bitPos < count)
-            return BistroError.UnexpectedEof;
-
-        ulong acc = 0;
-        int done = 0;
-        while (done < count)
+        while (_accBits < count && _bytePos < _src.Length)
         {
-            int remain = count - done;
-            int inByte = 8 - _bitPos;
-            int take = remain < inByte ? remain : inByte;
-            int mask = take == 8 ? 0xFF : ((1 << take) - 1);
-            ulong chunk = (ulong)((_src[_bytePos] >> _bitPos) & mask);
-            acc |= chunk << done;
-            done += take;
-            _bitPos += take;
-            if (_bitPos == 8)
-            {
-                _bitPos = 0;
-                _bytePos++;
-            }
+            _acc |= (ulong)_src[_bytePos++] << _accBits;
+            _accBits += 8;
         }
-        value = acc;
+        if (_accBits < count)
+        {
+            value = 0;
+            return BistroError.UnexpectedEof;
+        }
+        ulong mask = (1UL << count) - 1UL;
+        value = _acc & mask;
+        _acc >>= count;
+        _accBits -= count;
         return BistroError.Ok;
     }
 
+    /// Reads <paramref name="count"/> bits (0..64), LSB-first.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError ReadBits(int count, out ulong value)
+    {
+        if ((uint)count > 64u)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
+        if (count == 0)
+        {
+            value = 0;
+            return BistroError.Ok;
+        }
+        if (count <= 56)
+            return ReadBits56(count, out value);
+
+        int remBytes = _src.Length - _bytePos;
+        if (remBytes < 8 && _accBits + remBytes * 8 < count)
+        {
+            value = 0;
+            return BistroError.UnexpectedEof;
+        }
+        var err = ReadBits56(32, out ulong lo);
+        if (err != BistroError.Ok)
+        {
+            value = 0;
+            return err;
+        }
+        err = ReadBits56(count - 32, out ulong hi);
+        if (err != BistroError.Ok)
+        {
+            value = 0;
+            return err;
+        }
+        value = lo | (hi << 32);
+        return BistroError.Ok;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadBool(out bool value)
     {
-        var err = ReadBits(1, out ulong raw);
+        var err = ReadBits56(1, out ulong raw);
         value = raw != 0;
         return err;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadUBits(int width, out ulong value) => ReadBits(width, out value);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadSBits(int width, out long value)
     {
         var err = ReadBits(width, out ulong raw);
@@ -69,12 +100,8 @@ public ref struct BitReader
             value = 0;
             return err;
         }
-        if (width < 64)
-        {
-            ulong signBit = 1UL << (width - 1);
-            if ((raw & signBit) != 0)
-                raw |= ~((1UL << width) - 1UL);
-        }
+        if (width < 64 && (raw & (1UL << (width - 1))) != 0)
+            raw |= ~((1UL << width) - 1UL);
         value = unchecked((long)raw);
         return BistroError.Ok;
     }
@@ -82,19 +109,23 @@ public ref struct BitReader
     public BistroError ReadVarUInt(int maxBytes, out ulong value)
     {
         value = 0;
-        int k = 0;
-        while (k + 1 < maxBytes)
+        int maxP = maxBytes - 1;
+        if (_accBits < maxP && _bytePos < _src.Length)
         {
-            var err = ReadBits(1, out ulong bit);
-            if (err != BistroError.Ok)
-                return err;
-            if (bit == 0)
-                break;
-            k++;
+            _acc |= (ulong)_src[_bytePos++] << _accBits;
+            _accBits += 8;
         }
-        var err2 = ReadBits(8 * (k + 1), out ulong u);
-        if (err2 != BistroError.Ok)
-            return err2;
+        ulong low = _acc & ((1UL << maxP) - 1UL);
+        int k = BitOperations.TrailingZeroCount(~low);
+        int consume = k < maxP ? (k + 1) : maxP;
+        if (_accBits < consume)
+            return BistroError.UnexpectedEof;
+        _acc >>= consume;
+        _accBits -= consume;
+
+        var err = ReadBits(8 * (k + 1), out ulong u);
+        if (err != BistroError.Ok)
+            return err;
         if (k > 0 && u < (1UL << (8 * k)))
             return BistroError.InvalidVarint;
         value = u;
@@ -113,20 +144,23 @@ public ref struct BitReader
         return BistroError.Ok;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadFloat16(out Half value)
     {
-        var err = ReadBits(16, out ulong raw);
+        var err = ReadBits56(16, out ulong raw);
         value = err == BistroError.Ok ? BitConverter.UInt16BitsToHalf((ushort)raw) : default;
         return err;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadFloat32(out float value)
     {
-        var err = ReadBits(32, out ulong raw);
+        var err = ReadBits56(32, out ulong raw);
         value = err == BistroError.Ok ? BitConverter.UInt32BitsToSingle((uint)raw) : default;
         return err;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadFloat64(out double value)
     {
         var err = ReadBits(64, out ulong raw);
@@ -136,7 +170,7 @@ public ref struct BitReader
 
     public BistroError ReadUNorm(int width, out float value)
     {
-        var err = ReadBits(width, out ulong raw);
+        var err = ReadBits56(width, out ulong raw);
         if (err != BistroError.Ok)
         {
             value = 0;
@@ -172,19 +206,49 @@ public ref struct BitReader
         int n = lenOffset;
         if (lenBits > 0)
         {
-            var err = ReadBits(lenBits, out ulong rawLen);
+            var err = ReadBits56(lenBits, out ulong rawLen);
             if (err != BistroError.Ok)
                 return err;
             n = (int)rawLen + lenOffset;
         }
         if (n > maxLen || n > dest.Length)
             return BistroError.InvalidLength;
+        if (n == 0)
+            return BistroError.Ok;
+
+        int remBytes = _src.Length - _bytePos;
+        if (remBytes + (_accBits >> 3) < n)
+            return BistroError.UnexpectedEof;
+
+        if ((_accBits & 7) == 0)
+        {
+            int i = 0;
+            while (_accBits > 0 && i < n)
+            {
+                dest[i++] = (byte)(_acc & 0xFFUL);
+                _acc >>= 8;
+                _accBits -= 8;
+            }
+            int tail = n - i;
+            if (tail > 0)
+            {
+                _src.Slice(_bytePos, tail).CopyTo(dest.Slice(i, tail));
+                _bytePos += tail;
+            }
+            count = n;
+            return BistroError.Ok;
+        }
+
         for (int i = 0; i < n; i++)
         {
-            var err = ReadBits(8, out ulong b);
-            if (err != BistroError.Ok)
-                return err;
-            dest[i] = (byte)b;
+            if (_accBits < 8)
+            {
+                _acc |= (ulong)_src[_bytePos++] << _accBits;
+                _accBits += 8;
+            }
+            dest[i] = (byte)(_acc & 0xFFUL);
+            _acc >>= 8;
+            _accBits -= 8;
         }
         count = n;
         return BistroError.Ok;
@@ -193,16 +257,20 @@ public ref struct BitReader
     /// Validates that unused trailing bits in the final partial byte are zero and reports bytes read.
     public BistroError Finish(out int bytesRead)
     {
-        if (_bitPos != 0)
+        int rem = _accBits & 7;
+        if (rem != 0)
         {
-            if ((_src[_bytePos] >> _bitPos) != 0)
+            if ((_acc & ((1UL << rem) - 1UL)) != 0)
             {
                 bytesRead = 0;
                 return BistroError.InvalidPadding;
             }
-            _bytePos++;
-            _bitPos = 0;
+            _acc >>= rem;
+            _accBits -= rem;
         }
+        _bytePos -= _accBits >> 3;
+        _acc = 0;
+        _accBits = 0;
         bytesRead = _bytePos;
         return BistroError.Ok;
     }

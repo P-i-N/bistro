@@ -10,7 +10,8 @@ file         = "syntax" "=" "\"bistro1\"" ";"
                { "import" string ";" }
                { decl } ;
 
-decl         = enum_decl | struct_decl | message_decl | union_decl ;
+decl         = const_decl | enum_decl | struct_decl | message_decl | union_decl ;
+const_decl   = "const" ident "=" [ "-" ] uint ";" ;
 enum_decl    = "enum" ident ":" enum_type "{" { ident "=" [ "-" ] uint ";" } "}" ;
 enum_type    = ubits_type | sbits_type
              | "uint8" | "uint16" | "uint32" | "uint64"
@@ -20,7 +21,8 @@ message_decl = "message" ident "{" { field } "}" ;
 union_decl   = "union" ident "{" { ( type ident | ident ) ";" } "}" ;
 
 field        = [ "optional" ] type ident ";" ;
-type         = base_type [ "[" ( uint | ".." uint ) "]" ] ;
+type         = base_type [ "[" ( bound | ".." bound ) "]" ] ;
+bound        = uint | qual_ident ;
 base_type    = "bool" | ubits_type | sbits_type
              | "uint8" | "uint16" | "uint32" | "uint64"
              | "int8"  | "int16"  | "int32"  | "int64"
@@ -36,9 +38,10 @@ snorm_type   = "snorm2" .. "snorm24" ;
 
 **Static Rules:**
 * Declaration order is wire order (no field numbers). Comments: `//` and `/* ... */`.
-* No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types must be declared in the current file or a direct `import`).
+* No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types and `const` bounds must be declared in the current file or a direct `import`).
+* `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..65535`.
 * `uint8` / `int8` are exact aliases for fixed 8-bit `ubits8` / `sbits8`.
-* `bytes[..Max]` requires a bound and is wire-identical to `ubits8[..Max]`.
+* `bytes[N]` and `bytes[..Max]` require a fixed or bounded length and are wire-identical to `ubits8[N]` and `ubits8[..Max]`.
 * `enum`: explicit integer underlying type (`ubits1..ubits64`, `sbits2..sbits64`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`); `>= 1` enumerators; unique values within the underlying type's range (negative values allowed for signed types); MUST define an enumerator with value `0`.
 * `struct`: max **255 fields**. `message`: max **64 fields**. `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
 * `optional T` is allowed on any type except nested `optional`. Array bounds `1 <= N, Max <= 65535`; array element types MUST have `MaxBits >= 1`.
@@ -66,12 +69,12 @@ snorm_type   = "snorm2" .. "snorm24" ;
 | `unormW` | `W` | `[0.0, 1.0]` quantized as `ubitsW` (§3.2) |
 | `snormW` | `W` | `[-1.0, 1.0]` quantized as `sbitsW` (§3.2) |
 | `enum : T` | Same as `T` | Encoded as its underlying integer type `T` (`ubitsW`/`sbitsW` fixed, `uint8`/`int8` fixed 8-bit, `uint16..64`/`int16..64` prefix varint); undefined value on encode → `OutOfRange`, on decode → `InvalidEnum` |
-| `T[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
-| `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` |
-| `optional T` *(normal)* | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
+| `T[N]` / `bytes[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
+| `T[..Max]` / `bytes[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` |
+| `optional T` | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
 | `struct` | `sum(bits(field_i))` | **0 header bits**; fields inline in declaration order |
 | `union` (`K` variants) | `ceil(log2(K)) + bits(V_i)` | Tag `0..K-1` (0 bits if `K == 1`) + active payload; tag `>= K` → `InvalidTag` |
-| `message` | See §4 | **1-bit header** + optional `M`-bit zero-suppression mask |
+| `message` | See §4 | **1-bit header** + zero-suppression mask |
 
 ### 3.1 Prefix Varint (`uint16`, `uint32`, `uint64`)
 For a `B`-byte varint (`B` in `{2, 4, 8}`), choose the smallest byte count `n = k + 1` in `[1, B]` that holds `u`:
@@ -99,31 +102,32 @@ Rounding uses **round half away from zero** for exact cross-language determinism
 
 ## 4. `message` Zero-Suppression
 
-A field is **non-maskable** if it is:
-1. A non-optional 1-bit scalar (`bool`, `ubits1`, `enum : ubits1`), or
-2. A non-optional `union`, or any `struct` / `message` / `T[N]` that cannot be zero.
+A field (`M <= 64` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other fields are **non-maskable** — specifically:
+1. Any field whose Mode `0` zero encoding is `0` or `1` bit (`bool`, `ubits1`, `enum : ubits1`, `optional T`, `T[..1]`, `bytes[..1]`, 0/1-bit `struct` / `message` / `T[N]`), or
+2. Any field that cannot be zero (a non-optional `union`, or an `enum` / `struct` / `message` / `T[N]` that cannot be zero).
 
-All other fields (`M <= 64`) are **maskable**. *(If `M == 0`, omit header; identical to `struct`.)*
+*(If `M == 0`, omit the 1-bit header; wire-identical to `struct`.)*
 
-**Zero definition (for maskable fields):**
+**Zero definition:**
 * Integers / enums: `== 0`.
 * `float16` / `float` / `double`: `== +0.0` or `-0.0` *(suppressed `-0.0` decodes as `+0.0`)*.
 * `unormW` / `snormW`: in-range value whose quantized wire integer `q == 0` *(suppressed near-zero values decode as `+0.0`; out-of-range / `NaN` values are **not** zero so `encode` rejects them with `OutOfRange`)*.
 * `T[..Max]` / `bytes[..Max]`: `len == 0`.
-* `T[N]` / `struct` / `message`: all elements/fields are zero (recursively).
+* `T[N]` / `bytes[N]` / `struct` / `message`: all elements/fields are zero (recursively).
 * `optional T`: absent (`nullopt` / `null`). *(`Some(0)` and `Some([])` are **not** zero.)*
 
 **Wire Modes (when `M > 0`):**
 * **Mode `0` (Full):** `0` bit + all fields encoded normally (§3).
-* **Mode `1` (Masked):** `1` bit + `M`-bit mask (bit `i` = `1` iff maskable field `i` is non-zero), then fields in order:
-  * **Non-maskable field:** written inline.
-  * **Mask bit `0`:** omitted; decoded as zero / absent.
-  * **Mask bit `1`:**
-    * **`optional T`:** write `T` directly with **no** 1-bit presence flag. *(If `T` is `U[..Max]`, `len` still uses `ceil(log2(Max + 1))` bits so `Some([])` works.)*
-    * **Non-optional `T[..Max]` / `bytes[..Max]`:** write `len - 1` in `ceil(log2(Max))` bits *(0 bits if `Max == 1`)*, then `len` elements; `len > Max` → `InvalidLength`.
-    * **All other types:** written normally (§3).
+* **Mode `1` (Masked):**
+  * When `M == 1`: `1` bit + **0 mask bits** (`mask` is implicitly `0`: the single maskable field is zero/omitted; only non-maskable fields are written inline).
+  * When `M >= 2`: `1` bit + `M`-bit mask (bit `i` = `1` iff maskable field `i` is non-zero), then fields in order:
+    * **Non-maskable field:** written inline (§3).
+    * **Mask bit `0`:** omitted; decoded as zero.
+    * **Mask bit `1`:**
+      * **Bounded `T[..Max]` / `bytes[..Max]` (`Max >= 2`):** write `len - 1` in `ceil(log2(Max))` bits, then `len` elements; `len > Max` → `InvalidLength`.
+      * **All other maskable types:** written normally (§3).
 
-**Selection & Bound:** Encoder emits Mode `1` iff `bits_masked < bits_full`, else Mode `0`. `MaxBits` = worst-case Mode `0`; `MaxBytes = ceil(MaxBits / 8)`.
+**Selection & Bound:** Encoder emits Mode `1` iff `bits_masked < bits_full` (equivalently `mask == 0` when `M == 1`, or `saved_bits > M` when `M >= 2`), else Mode `0`. `MaxBits` = worst-case Mode `0`; `MaxBytes = ceil(MaxBits / 8)`.
 
 ---
 
@@ -132,7 +136,7 @@ All other fields (`M <= 64`) are **maskable**. *(If `M == 0`, omit header; ident
 1. Collect the target type set and sort lexicographically by fully qualified name (`pkg.Type`):
    * **Unit `SchemaHash`** (`kSchemaHash` / `BistroSchema.SchemaHash` / module `SCHEMA_HASH`): all types declared in the compiled root unit + imports.
    * **Per-Type `SchemaHash`** (`bistro::traits<T>::schema_hash` / `T.SchemaHash` / `T.SCHEMA_HASH`): `T` plus all types transitively reachable from `T`.
-2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, imports, or top-level order; preserving member names, order, kinds, widths, bounds, and sorted enum values):
+2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, `const` aliases, imports, or top-level order; preserving member names, order, kinds, widths, resolved bounds, and sorted enum values):
    * `E:<fqn>:<uW|sW|vu16|vu32|vu64|vs16|vs32|vs64>:<name>=<val>,...;`
    * `S:<fqn>:<name>:<type_sig>,...;`
    * `M:<fqn>:<name>:<type_sig>,...;`
@@ -153,9 +157,9 @@ All other fields (`M <= 64`) are **maskable**. *(If `M == 0`, omit header; ident
 | `float16` / `float` / `double` | `bistro::float16` / `float` / `double` | `Half` / `float` / `double` | `float` |
 | `unorm2..24` / `snorm2..24` | `float` | `float` | `float` |
 | `T[N]` / `T[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` |
-| `bytes[..Max]` | `bistro::bytes<Max>` | `BistroBytes<Buf>` | `bytes` |
-| `optional T` / `union` | `bistro::optional<T>` / `struct : bistro::union_of<Tag, T...>` | `T?` / tagged `struct` | `T \| None` / `@dataclass` |
-| Codec style | Plain aggregates + compact `constexpr` ROM tables + feature-pruned interpreter, `std::expected`, `std::span`, no heap/RTTI/exceptions | `struct : IBistroCodec<T>`, `Span<byte>`, zero-alloc | `encode()` / `decode()` |
+| `bytes[N]` / `bytes[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` |
+| `optional T` / `union` | `bistro::optional<T>` / `struct : bistro::union_of<Tag, T...>` | `T?` / overlapped tagged `struct` | `T \| None` / `@dataclass` |
+| Codec style | Plain aggregates + compact `constexpr` ROM tables + per-type feature-pruned interpreter, `std::expected`, `std::span`, no heap/RTTI/exceptions | `struct : IBistroCodec<T>, IEquatable<T>`, `Span<byte>`, zero-alloc | `encode()` / `decode()` |
 
 ---
 
@@ -164,6 +168,8 @@ All other fields (`M <= 64`) are **maskable**. *(If `M == 0`, omit header; ident
 ```bistro
 syntax = "bistro1";
 package sensor.node;
+
+const MAX_RSSI_HIST = 16;
 
 enum Mode : ubits3 {
   IDLE = 0; SLEEP = 1; SAMPLE = 2; CALIBRATE = 3;
@@ -187,11 +193,10 @@ message TelemetryFrame {
   uint8 frame_id;
   optional ImuVec accel;
   unorm4 battery;
-  bool charging;
   float16 temp_c;
-  ubits16 status_flags;
-  uint16 uptime_s;
-  ubits4[..16] rssi_hist;
+  ubits16 status_flags; // bit 0: charging, ...
+  uint32 uptime_s;
+  ubits4[..MAX_RSSI_HIST] rssi_hist;
 }
 
 union Packet {

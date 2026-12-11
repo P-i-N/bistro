@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import keyword
 import re
 from pathlib import Path
 
@@ -16,9 +17,9 @@ from bistroc import (
     TypeRef,
     UnionDecl,
     VARINT_BYTES,
-    ceil_log2,
     max_bytes,
     parse_fixed_prim,
+    write_if_changed,
 )
 
 _PY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -28,7 +29,6 @@ _PY_RUNTIME = '''\
 from __future__ import annotations
 
 import enum
-import math
 import struct
 
 
@@ -52,54 +52,79 @@ class BistroCodecError(ValueError):
 
 class _BitWriter:
     def __init__(self) -> None:
-        self._buf = bytearray()
-        self._cur = 0
-        self._bit = 0
+        self._acc = 0
+        self._nbits = 0
 
     def write_bits(self, val: int, count: int) -> None:
-        for _ in range(count):
-            if val & 1:
-                self._cur |= 1 << self._bit
-            val >>= 1
-            self._bit += 1
-            if self._bit == 8:
-                self._buf.append(self._cur)
-                self._cur = 0
-                self._bit = 0
+        if count:
+            self._acc |= (val & ((1 << count) - 1)) << self._nbits
+            self._nbits += count
+
+    def write_bytes(self, data: bytes | bytearray | memoryview) -> None:
+        n = len(data)
+        if n:
+            self._acc |= int.from_bytes(data, "little") << self._nbits
+            self._nbits += n << 3
 
     def finish(self) -> bytes:
-        if self._bit:
-            self._buf.append(self._cur)
-            self._cur = 0
-            self._bit = 0
-        return bytes(self._buf)
+        if self._nbits == 0:
+            return b""
+        return self._acc.to_bytes((self._nbits + 7) >> 3, "little")
 
 
 class _BitReader:
     def __init__(self, data: bytes | bytearray | memoryview) -> None:
         self._data = memoryview(data)
-        self._bit_pos = 0
-        self._total_bits = len(self._data) * 8
+        self._nbytes = len(self._data)
+        self._byte_pos = 0
+        self._acc = 0
+        self._acc_bits = 0
 
     def read_bits(self, count: int) -> int:
-        if self._bit_pos + count > self._total_bits:
-            raise BistroCodecError(BistroErrorCode.UNEXPECTED_EOF)
-        out = 0
-        for i in range(count):
-            byte_i = self._bit_pos >> 3
-            bit_i = self._bit_pos & 7
-            if (self._data[byte_i] >> bit_i) & 1:
-                out |= 1 << i
-            self._bit_pos += 1
+        if count == 0:
+            return 0
+        if self._acc_bits < count:
+            need_bytes = (count - self._acc_bits + 7) >> 3
+            end = self._byte_pos + need_bytes
+            if end > self._nbytes:
+                raise BistroCodecError(BistroErrorCode.UNEXPECTED_EOF)
+            chunk = int.from_bytes(self._data[self._byte_pos:end], "little")
+            self._acc |= chunk << self._acc_bits
+            self._acc_bits += need_bytes << 3
+            self._byte_pos = end
+        out = self._acc & ((1 << count) - 1)
+        self._acc >>= count
+        self._acc_bits -= count
         return out
 
+    def read_bytes(self, n: int) -> bytes:
+        if n == 0:
+            return b""
+        if (self._acc_bits & 7) == 0:
+            prefix = bytearray()
+            while self._acc_bits and n:
+                prefix.append(self._acc & 0xFF)
+                self._acc >>= 8
+                self._acc_bits -= 8
+                n -= 1
+            if self._byte_pos + n > self._nbytes:
+                raise BistroCodecError(BistroErrorCode.UNEXPECTED_EOF)
+            tail = bytes(self._data[self._byte_pos:self._byte_pos + n])
+            self._byte_pos += n
+            return bytes(prefix) + tail if prefix else tail
+        return self.read_bits(n << 3).to_bytes(n, "little")
+
     def finish(self) -> int:
-        rem = self._bit_pos & 7
+        rem = self._acc_bits & 7
         if rem:
-            pad = self.read_bits(8 - rem)
-            if pad != 0:
+            if self._acc & ((1 << rem) - 1):
                 raise BistroCodecError(BistroErrorCode.INVALID_PADDING)
-        return self._bit_pos >> 3
+            self._acc >>= rem
+            self._acc_bits -= rem
+        self._byte_pos -= self._acc_bits >> 3
+        self._acc = 0
+        self._acc_bits = 0
+        return self._byte_pos
 
 
 def _w_ubits(w: _BitWriter, v: int, bits: int) -> None:
@@ -126,9 +151,9 @@ def _r_sbits(r: _BitReader, bits: int) -> int:
 
 
 def _varuint_bits(v: int, max_b: int) -> int:
-    k = 0
-    while k < max_b - 1 and v >= (1 << (8 * (k + 1))):
-        k += 1
+    k = ((v.bit_length() - 1) >> 3) if v > 0 else 0
+    if k >= max_b:
+        k = max_b - 1
     return min(k + 1, max_b - 1) + 8 * (k + 1)
 
 
@@ -143,13 +168,9 @@ def _zigzag_dec(u: int) -> int:
 def _w_varuint(w: _BitWriter, v: int, max_b: int) -> None:
     if not isinstance(v, int) or isinstance(v, bool) or v < 0 or v >= (1 << (8 * max_b)):
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"uint{8 * max_b}: {v}")
-    k = 0
-    while k < max_b - 1 and v >= (1 << (8 * (k + 1))):
-        k += 1
-    if k:
-        w.write_bits((1 << k) - 1, k)
-    if k < max_b - 1:
-        w.write_bits(0, 1)
+    k = ((v.bit_length() - 1) >> 3) if v > 0 else 0
+    pbits = (k + 1) if (k + 1 < max_b) else (max_b - 1)
+    w.write_bits((1 << k) - 1, pbits)
     w.write_bits(v, 8 * (k + 1))
 
 
@@ -190,7 +211,7 @@ def _w_float(w: _BitWriter, v: float, fmt: str, bits: int) -> None:
 
 
 def _r_float(r: _BitReader, fmt: str, bits: int) -> float:
-    return struct.unpack(fmt, r.read_bits(bits).to_bytes(bits // 8, "little"))[0]
+    return struct.unpack(fmt, r.read_bits(bits).to_bytes(bits >> 3, "little"))[0]
 
 
 def _f32_bits(v: float) -> int | None:
@@ -299,15 +320,26 @@ def _r_enum(r: _BitReader, cls: type[enum.IntEnum], kind: str, param: int) -> en
         raise BistroCodecError(BistroErrorCode.INVALID_ENUM, f"{cls.__name__}: {raw}") from e
 
 
+def _w_fixed_bytes(w: _BitWriter, v: bytes, size: int) -> None:
+    if not isinstance(v, (bytes, bytearray, memoryview)) or len(v) != size:
+        raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"bytes[{size}]")
+    w.write_bytes(v)
+
+
+def _r_fixed_bytes(r: _BitReader, size: int) -> bytes:
+    return r.read_bytes(size)
+
+
 def _w_bytes(w: _BitWriter, v: bytes, cap: int, masked: bool) -> None:
+    if not isinstance(v, (bytes, bytearray, memoryview)):
+        raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"bytes[..{cap}]")
     n = len(v)
     if n < (1 if masked else 0) or n > cap:
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"bytes[..{cap}]: len={n}")
     lb = (cap - 1).bit_length() if masked else cap.bit_length()
     if lb:
         w.write_bits(n - 1 if masked else n, lb)
-    for b in v:
-        w.write_bits(b, 8)
+    w.write_bytes(v)
 
 
 def _r_bytes(r: _BitReader, cap: int, masked: bool) -> bytes:
@@ -315,20 +347,31 @@ def _r_bytes(r: _BitReader, cap: int, masked: bool) -> bytes:
     n = (r.read_bits(lb) if lb else 0) + (1 if masked else 0)
     if n > cap:
         raise BistroCodecError(BistroErrorCode.INVALID_LENGTH, f"bytes[..{cap}]: len={n}")
-    return bytes(r.read_bits(8) for _ in range(n))
+    return r.read_bytes(n)
 '''
 
 
-def _mod_stem(sf: SchemaFile) -> str:
-    mod = f"{sf.path.stem}_bistro"
-    if not _PY_IDENT_RE.match(mod):
-        raise BistroError(f"Schema filename {sf.path.name!r} cannot form a valid Python module name", sf.package_loc)
-    return mod
+def _check_py_ident(name: str, kind: str, loc) -> None:
+    if keyword.iskeyword(name) or name in ("None", "True", "False"):
+        raise BistroError(f"Python reserved keyword {name!r} cannot be used as {kind}", loc)
+
+
+def _mod_parts(sf: SchemaFile) -> tuple[str, ...]:
+    rel = sf.rel_path or Path(sf.path.name)
+    parts = (*rel.parts[:-1], f"{rel.stem}_bistro")
+    for p in parts:
+        if not _PY_IDENT_RE.match(p) or keyword.iskeyword(p):
+            raise BistroError(f"Schema path {rel.as_posix()!r} cannot form a valid Python module name", sf.package_loc)
+    return parts
+
+
+def _mod_name(sf: SchemaFile) -> str:
+    return ".".join(_mod_parts(sf))
 
 
 def _ref_py(d: Decl, sf: SchemaFile, file_by_decl: dict[str, SchemaFile]) -> str:
     owner = file_by_decl[d.fqn]
-    return d.name if owner.path == sf.path else f"{_mod_stem(owner)}.{d.name}"
+    return d.name if owner.path == sf.path else f"{_mod_name(owner)}.{d.name}"
 
 
 def _base_py_type(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
@@ -375,6 +418,8 @@ def _field_default_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) ->
     if t.optional:
         return "None"
     if t.base == "bytes":
+        if t.array_kind == "fixed":
+            return f'b"\\x00" * {t.array_size}'
         return 'b""'
     if t.array_kind == "bounded":
         return "dataclasses.field(default_factory=list)"
@@ -409,6 +454,10 @@ def _is_zero_base_py(t: TypeRef, expr: str) -> str:
 def _is_zero_field_py(t: TypeRef, expr: str) -> str:
     if t.optional:
         return f"({expr} is None)"
+    if t.base == "bytes":
+        if t.array_kind == "fixed":
+            return f"(isinstance({expr}, (bytes, bytearray, memoryview)) and len({expr}) == {t.array_size} and not any({expr}))"
+        return f"(len({expr}) == 0)"
     if t.array_kind == "bounded":
         return f"(len({expr}) == 0)"
     if t.array_kind == "fixed":
@@ -451,20 +500,29 @@ def _measure_base_py(t: TypeRef, expr: str) -> str:
     return str(fp[1])
 
 
-def _measure_field_py(t: TypeRef, expr: str, masked: bool) -> str:
+def _bounded_lb_py(t: TypeRef, masked_var: str | None) -> str:
+    l0 = t.length_bits(False)
+    l1 = t.length_bits(True)
+    if masked_var is None or l0 == l1:
+        return str(l0)
+    return f"({l1} if {masked_var} else {l0})"
+
+
+def _measure_field_py(t: TypeRef, expr: str, masked_var: str | None) -> str:
     if t.optional:
-        inner = TypeRef(base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved)
-        im = _measure_field_py(inner, expr, False)
-        if masked:
-            return im
+        inner = TypeRef(
+            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
+        )
+        im = _measure_field_py(inner, expr, None)
         return f"(1 + ({im}) if {expr} is not None else 1)"
     if t.base == "bytes":
         assert t.array_size is not None
-        lb = ceil_log2(t.array_size) if masked else t.array_size.bit_length()
+        if t.array_kind == "fixed":
+            return str(t.array_size * 8)
+        lb = _bounded_lb_py(t, masked_var)
         return f"({lb} + len({expr}) * 8)"
     if t.array_kind == "bounded":
-        assert t.array_size is not None
-        lb = ceil_log2(t.array_size) if masked else t.array_size.bit_length()
+        lb = _bounded_lb_py(t, masked_var)
         return f"({lb} + sum({_measure_base_py(t, '_e')} for _e in {expr}))"
     if t.array_kind == "fixed":
         return f"sum({_measure_base_py(t, '_e')} for _e in {expr})"
@@ -497,28 +555,39 @@ def _write_base_py(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
 
 
 def _emit_write_field_py(
-    t: TypeRef, expr: str, masked: bool, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str
+    t: TypeRef,
+    expr: str,
+    masked_var: str | None,
+    sf: SchemaFile,
+    fbd: dict[str, SchemaFile],
+    lines: list[str],
+    ind: str,
 ) -> None:
     if t.optional:
-        inner = TypeRef(base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved)
-        if not masked:
-            lines.append(f"{ind}w.write_bits(1 if {expr} is not None else 0, 1)")
-            lines.append(f"{ind}if {expr} is not None:")
-            _emit_write_field_py(inner, expr, False, sf, fbd, lines, ind + "    ")
-        else:
-            _emit_write_field_py(inner, expr, False, sf, fbd, lines, ind)
+        inner = TypeRef(
+            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
+        )
+        lines.append(f"{ind}w.write_bits(1 if {expr} is not None else 0, 1)")
+        lines.append(f"{ind}if {expr} is not None:")
+        _emit_write_field_py(inner, expr, None, sf, fbd, lines, ind + "    ")
         return
     if t.base == "bytes":
-        lines.append(f"{ind}_w_bytes(w, {expr}, {t.array_size}, {masked})")
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}_w_fixed_bytes(w, {expr}, {t.array_size})")
+        else:
+            m_arg = masked_var if masked_var is not None else "False"
+            lines.append(f"{ind}_w_bytes(w, {expr}, {t.array_size}, {m_arg})")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
-        lb = ceil_log2(t.array_size) if masked else t.array_size.bit_length()
-        lo = 1 if masked else 0
-        lines.append(f"{ind}if not ({lo} <= len({expr}) <= {t.array_size}): raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)")
-        if lb:
-            val_e = f"len({expr}) - 1" if masked else f"len({expr})"
-            lines.append(f"{ind}w.write_bits({val_e}, {lb})")
+        lb_e = _bounded_lb_py(t, masked_var)
+        off_e = f"(1 if {masked_var} else 0)" if masked_var is not None else "0"
+        lines.append(f"{ind}_off = {off_e}")
+        lines.append(
+            f"{ind}if not (_off <= len({expr}) <= {t.array_size}): raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)"
+        )
+        lines.append(f"{ind}_lb = {lb_e}")
+        lines.append(f"{ind}if _lb: w.write_bits(len({expr}) - _off, _lb)")
         lines.append(f"{ind}for _e in {expr}:")
         lines.append(f"{ind}    {_write_base_py(t, '_e', sf, fbd)}")
         return
@@ -556,27 +625,36 @@ def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
 
 
 def _emit_read_field_py(
-    t: TypeRef, target: str, masked: bool, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str
+    t: TypeRef,
+    target: str,
+    masked_var: str | None,
+    sf: SchemaFile,
+    fbd: dict[str, SchemaFile],
+    lines: list[str],
+    ind: str,
 ) -> None:
     if t.optional:
-        inner = TypeRef(base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved)
-        if not masked:
-            lines.append(f"{ind}if r.read_bits(1):")
-            _emit_read_field_py(inner, target, False, sf, fbd, lines, ind + "    ")
-            lines.append(f"{ind}else:")
-            lines.append(f"{ind}    {target} = None")
-        else:
-            _emit_read_field_py(inner, target, False, sf, fbd, lines, ind)
+        inner = TypeRef(
+            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
+        )
+        lines.append(f"{ind}if r.read_bits(1):")
+        _emit_read_field_py(inner, target, None, sf, fbd, lines, ind + "    ")
+        lines.append(f"{ind}else:")
+        lines.append(f"{ind}    {target} = None")
         return
     if t.base == "bytes":
-        lines.append(f"{ind}{target} = _r_bytes(r, {t.array_size}, {masked})")
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}{target} = _r_fixed_bytes(r, {t.array_size})")
+        else:
+            m_arg = masked_var if masked_var is not None else "False"
+            lines.append(f"{ind}{target} = _r_bytes(r, {t.array_size}, {m_arg})")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
-        lb = ceil_log2(t.array_size) if masked else t.array_size.bit_length()
-        off = 1 if masked else 0
-        raw_e = f"r.read_bits({lb})" if lb else "0"
-        lines.append(f"{ind}_n = ({raw_e}) + {off}")
+        lb_e = _bounded_lb_py(t, masked_var)
+        off_e = f"(1 if {masked_var} else 0)" if masked_var is not None else "0"
+        lines.append(f"{ind}_lb = {lb_e}")
+        lines.append(f"{ind}_n = (r.read_bits(_lb) if _lb else 0) + {off_e}")
         lines.append(f"{ind}if _n > {t.array_size}: raise BistroCodecError(BistroErrorCode.INVALID_LENGTH)")
         lines.append(f"{ind}{target} = [{_read_base_py(t, sf, fbd)} for _ in range(_n)]")
         return
@@ -586,7 +664,24 @@ def _emit_read_field_py(
     lines.append(f"{ind}{target} = {_read_base_py(t, sf, fbd)}")
 
 
+def _validate_py_file(sf: SchemaFile) -> None:
+    for c in sf.consts:
+        _check_py_ident(c.name, "const name", c.loc)
+    for d in sf.decls:
+        _check_py_ident(d.name, "type name", d.loc)
+        if isinstance(d, EnumDecl):
+            for it in d.items:
+                _check_py_ident(it.name, f"enumerator in {d.fqn}", it.loc)
+        elif isinstance(d, (StructDecl, MessageDecl)):
+            for f in d.fields:
+                _check_py_ident(f.name, f"field in {d.fqn}", f.loc)
+        elif isinstance(d, UnionDecl):
+            for v in d.variants:
+                _check_py_ident(v.name, f"variant in {d.fqn}", v.loc)
+
+
 def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
+    _validate_py_file(sf)
     file_decl_fqns = {d.fqn for d in sf.decls}
     ordered = [d for d in unit.topo_order if d.fqn in file_decl_fqns]
 
@@ -599,17 +694,22 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
         "from typing import Any",
         "from bistro_runtime import (",
         "    BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
-        "    _is_zero_snorm, _is_zero_unorm, _r_bytes, _r_enum, _r_float, _r_sbits, _r_snorm,",
-        "    _r_ubits, _r_unorm, _r_varsint, _r_varuint, _varuint_bits, _w_bytes, _w_enum,",
-        "    _w_float, _w_sbits, _w_snorm, _w_ubits, _w_unorm, _w_varsint, _w_varuint, _zigzag_enc,",
+        "    _is_zero_snorm, _is_zero_unorm, _r_bytes, _r_enum, _r_fixed_bytes, _r_float,",
+        "    _r_sbits, _r_snorm, _r_ubits, _r_unorm, _r_varsint, _r_varuint, _varuint_bits,",
+        "    _w_bytes, _w_enum, _w_fixed_bytes, _w_float, _w_sbits, _w_snorm, _w_ubits,",
+        "    _w_unorm, _w_varsint, _w_varuint, _zigzag_enc,",
         ")",
     ]
     for imp in sf.resolved_imports:
-        lines.append(f"import {_mod_stem(unit.files[imp])}")
+        lines.append(f"import {_mod_name(unit.files[imp])}")
 
     lines.append("")
     if sf.path == unit.root.path:
         lines += [f"SCHEMA_HASH = 0x{unit.schema_hash:08X}", ""]
+    if sf.consts:
+        for c in sf.consts:
+            lines.append(f"{c.name} = {c.value}")
+        lines.append("")
 
     for d in ordered:
         if isinstance(d, EnumDecl):
@@ -643,69 +743,84 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
                 lines.append(f"    def _is_zero(self) -> bool: return {cond}")
             lines.append("")
 
-            # _measure_bits / _compute_modes
+            # _select_mode & _measure_bits
             if not is_msg:
                 lines.append("    def _measure_bits(self) -> int:")
                 if not d.fields:
                     lines.append("        return 0")
                 else:
-                    terms = " + ".join(_measure_field_py(f.type, f"self.{f.name}", False) for f in d.fields)
+                    terms = " + ".join(_measure_field_py(f.type, f"self.{f.name}", None) for f in d.fields)
                     lines.append(f"        return {terms}")
                 lines.append("")
             else:
                 assert isinstance(d, MessageDecl)
+                mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
                 lines += [
-                    "    def _compute_modes(self) -> tuple[int, int, int]:",
-                    "        full_b = 1",
-                    f"        mask_b = 1 + {d.mask_bits}",
+                    "    def _select_mode(self) -> tuple[bool, int]:",
                     "        mask = 0",
                 ]
+                if d.mask_bits > 1:
+                    lines.append("        saved = 0")
                 for f in d.fields:
-                    lines.append(f"        full_b += {_measure_field_py(f.type, f'self.{f.name}', False)}")
                     if not f.maskable:
-                        lines.append(f"        mask_b += {_measure_field_py(f.type, f'self.{f.name}', False)}")
+                        continue
+                    assert f.mask_index is not None
+                    zcond = _is_zero_field_py(f.type, f"self.{f.name}")
+                    if d.mask_bits == 1:
+                        lines.append(f"        if not {zcond}: mask = 1")
                     else:
-                        assert f.mask_index is not None
-                        lines.append(f"        if not {_is_zero_field_py(f.type, f'self.{f.name}')}:")
+                        lines.append(f"        if {zcond}:")
+                        lines.append(f"            saved += {f.zero_bits}")
+                        lines.append("        else:")
                         lines.append(f"            mask |= 1 << {f.mask_index}")
-                        lines.append(f"            mask_b += {_measure_field_py(f.type, f'self.{f.name}', True)}")
+                        if f.masked_nonzero_savings:
+                            lines.append(f"            saved += {f.masked_nonzero_savings}")
+                if d.mask_bits == 1:
+                    lines.append("        return (mask == 0), mask")
+                else:
+                    lines.append(f"        return (saved > {d.mask_bits}), mask")
                 lines += [
-                    "        return full_b, mask_b, mask",
                     "",
                     "    def _measure_bits(self) -> int:",
-                    "        fb, mb, _ = self._compute_modes()",
-                    "        return mb if mb < fb else fb",
-                    "",
+                    "        _masked, _mask = self._select_mode()",
+                    f"        _bits = 1 + ({mask_wire} if _masked else 0)",
+                    "        _eff = _mask if _masked else -1",
                 ]
+                for f in d.fields:
+                    if not f.maskable:
+                        lines.append(f"        _bits += {_measure_field_py(f.type, f'self.{f.name}', None)}")
+                    else:
+                        assert f.mask_index is not None
+                        lines.append(f"        if (_eff >> {f.mask_index}) & 1:")
+                        lines.append(f"            _bits += {_measure_field_py(f.type, f'self.{f.name}', '_masked')}")
+                lines += ["        return _bits", ""]
 
-            # _write_to
+            # _write_to (single pass)
             lines.append("    def _write_to(self, w: _BitWriter) -> None:")
             if not is_msg:
                 if not d.fields:
                     lines.append("        pass")
                 for f in d.fields:
-                    _emit_write_field_py(f.type, f"self.{f.name}", False, sf, fbd, lines, "        ")
+                    _emit_write_field_py(f.type, f"self.{f.name}", None, sf, fbd, lines, "        ")
             else:
                 assert isinstance(d, MessageDecl)
                 lines += [
-                    "        fb, mb, mask = self._compute_modes()",
-                    "        if mb < fb:",
-                    "            w.write_bits(1, 1)",
-                    f"            w.write_bits(mask, {d.mask_bits})",
+                    "        _masked, _mask = self._select_mode()",
+                    "        w.write_bits(1 if _masked else 0, 1)",
                 ]
+                if d.mask_bits > 1:
+                    lines.append(f"        if _masked: w.write_bits(_mask, {d.mask_bits})")
+                lines.append("        _eff = _mask if _masked else -1")
                 for f in d.fields:
                     if not f.maskable:
-                        _emit_write_field_py(f.type, f"self.{f.name}", False, sf, fbd, lines, "            ")
+                        _emit_write_field_py(f.type, f"self.{f.name}", None, sf, fbd, lines, "        ")
                     else:
                         assert f.mask_index is not None
-                        lines.append(f"            if (mask >> {f.mask_index}) & 1:")
-                        _emit_write_field_py(f.type, f"self.{f.name}", True, sf, fbd, lines, "                ")
-                lines += ["        else:", "            w.write_bits(0, 1)"]
-                for f in d.fields:
-                    _emit_write_field_py(f.type, f"self.{f.name}", False, sf, fbd, lines, "            ")
+                        lines.append(f"        if (_eff >> {f.mask_index}) & 1:")
+                        _emit_write_field_py(f.type, f"self.{f.name}", "_masked", sf, fbd, lines, "            ")
             lines.append("")
 
-            # _read_from
+            # _read_from (single pass)
             lines += [
                 "    @classmethod",
                 f"    def _read_from(cls, r: _BitReader) -> {d.name}:",
@@ -713,23 +828,21 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
             ]
             if not is_msg:
                 for f in d.fields:
-                    _emit_read_field_py(f.type, f"obj.{f.name}", False, sf, fbd, lines, "        ")
+                    _emit_read_field_py(f.type, f"obj.{f.name}", None, sf, fbd, lines, "        ")
             else:
                 assert isinstance(d, MessageDecl)
-                lines += [
-                    "        if r.read_bits(1):",
-                    f"            mask = r.read_bits({d.mask_bits})",
-                ]
+                lines.append("        _masked = bool(r.read_bits(1))")
+                if d.mask_bits == 1:
+                    lines.append("        _eff = 0 if _masked else -1")
+                else:
+                    lines.append(f"        _eff = r.read_bits({d.mask_bits}) if _masked else -1")
                 for f in d.fields:
                     if not f.maskable:
-                        _emit_read_field_py(f.type, f"obj.{f.name}", False, sf, fbd, lines, "            ")
+                        _emit_read_field_py(f.type, f"obj.{f.name}", None, sf, fbd, lines, "        ")
                     else:
                         assert f.mask_index is not None
-                        lines.append(f"            if (mask >> {f.mask_index}) & 1:")
-                        _emit_read_field_py(f.type, f"obj.{f.name}", True, sf, fbd, lines, "                ")
-                lines.append("        else:")
-                for f in d.fields:
-                    _emit_read_field_py(f.type, f"obj.{f.name}", False, sf, fbd, lines, "            ")
+                        lines.append(f"        if (_eff >> {f.mask_index}) & 1:")
+                        _emit_read_field_py(f.type, f"obj.{f.name}", "_masked", sf, fbd, lines, "            ")
             lines += [
                 "        return obj",
                 "",
@@ -779,7 +892,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
                 if v.type is None:
                     lines.append(f"            return {d.tag_bits}")
                 else:
-                    lines.append(f"            return {d.tag_bits} + {_measure_field_py(v.type, 'self.value', False)}")
+                    lines.append(f"            return {d.tag_bits} + {_measure_field_py(v.type, 'self.value', None)}")
             lines += ["        raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)", ""]
 
             lines.append("    def _write_to(self, w: _BitWriter) -> None:")
@@ -792,7 +905,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
                 if v.type is None:
                     lines.append("            pass")
                 else:
-                    _emit_write_field_py(v.type, "self.value", False, sf, fbd, lines, "            ")
+                    _emit_write_field_py(v.type, "self.value", None, sf, fbd, lines, "            ")
             lines += ["        else:", "            raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)", ""]
 
             lines += ["    @classmethod", f"    def _read_from(cls, r: _BitReader) -> {d.name}:"]
@@ -808,7 +921,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
                 if v.type is None:
                     lines.append("            return cls(tag, None)")
                 else:
-                    _emit_read_field_py(v.type, "_val", False, sf, fbd, lines, "            ")
+                    _emit_read_field_py(v.type, "_val", None, sf, fbd, lines, "            ")
                     lines.append("            return cls(tag, _val)")
             lines += [
                 "        raise BistroCodecError(BistroErrorCode.INVALID_TAG)",
@@ -834,7 +947,7 @@ def generate(unit: CompiledUnit, out_dir: Path) -> list[Path]:
     seen_mods: dict[str, Path] = {}
     fbd: dict[str, SchemaFile] = {}
     for sf in unit.files.values():
-        mod_key = _mod_stem(sf).lower()
+        mod_key = _mod_name(sf).lower()
         if mod_key in seen_mods and seen_mods[mod_key] != sf.path:
             raise BistroError(
                 f"Conflicting Python module name for {sf.path.name!r} and {seen_mods[mod_key].name!r}",
@@ -843,11 +956,18 @@ def generate(unit: CompiledUnit, out_dir: Path) -> list[Path]:
         seen_mods[mod_key] = sf.path
         for d in sf.decls:
             fbd[d.fqn] = sf
+
     rt_path = out_dir / "bistro_runtime.py"
-    rt_path.write_text(_PY_RUNTIME, encoding="utf-8")
+    write_if_changed(rt_path, _PY_RUNTIME)
     written: list[Path] = [rt_path]
     for sf in unit.files.values():
-        out_path = out_dir / f"{_mod_stem(sf)}.py"
-        out_path.write_text(_emit_file(unit, sf, fbd), encoding="utf-8")
+        parts = _mod_parts(sf)
+        cur_dir = out_dir
+        for pkg_seg in parts[:-1]:
+            cur_dir = cur_dir / pkg_seg
+            init_py = cur_dir / "__init__.py"
+            write_if_changed(init_py, "")
+        out_path = cur_dir / f"{parts[-1]}.py"
+        write_if_changed(out_path, _emit_file(unit, sf, fbd))
         written.append(out_path)
     return written

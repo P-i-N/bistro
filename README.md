@@ -1,6 +1,6 @@
 # bistro
 
-**BISTRO** (*Bit-Stream Objects*) — A bit-packed serialization DSL and zero-allocation runtime for tiny payloads (3–15+ bytes) with matching schemas on both ends.
+**BISTRO** (*Bit-Stream Objects*) — A bit-packed serialization DSL and zero-allocation runtime for tiny payloads (1–15+ bytes) with matching schemas on both ends.
 
 See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, bitstream rules, zero-suppression algorithm, and canonical `SchemaHash` definition.
 
@@ -12,9 +12,9 @@ BISTRO uses a Protobuf-inspired schema language, but optimizes for tight bit bud
 | :--- | :--- | :--- |
 | **Schema evolution** | Field numbers, wire types, unknown-field skipping on every message. | **Matching schemas on both ends** (no field numbers or wire tags). Verified out-of-band via a deterministic 32-bit `SchemaHash` over the canonical AST. |
 | **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** with zero alignment padding between fields or nested objects. |
-| **Default/zero omission** | Per-field tags omit zero scalars; nested submessages carry length prefixes. | Explicit **`struct`** (0 header bits, always inline) vs. **`message`** (1-bit header picking full Mode `0` or an `M`-bit zero-suppression mask in Mode `1`, plus `len - 1` on non-optional bounded arrays). |
+| **Default/zero omission** | Per-field tags omit zero scalars; nested submessages carry length prefixes. | Explicit **`struct`** (0 header bits, always inline) vs. **`message`** (1-bit header picking full Mode `0` or Mode `1` zero-suppression over fields with `>= 2` zero bits, 0-bit mask when `M == 1`, plus `len - 1` on masked bounded arrays). |
 | **Numeric types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 bytes for 64-bit). | Arbitrary fixed bit-widths (`ubits1..64`, `sbits2..64`), normalized floats (`unorm2..24`, `snorm2..24`), `float16`, and **prefix varints** (`uint16`: 9/17b, `uint32`: 9..35b, `uint64`: 9..71b). |
-| **Bounds & buffer sizes** | Unbounded in `.proto` (requires external `.options` sidecar for embedded fixed capacities). | Fixed (`T[N]`) and bounded (`T[..Max]`, `bytes[..Max]`) lengths live directly in `.bistro`, giving exact compile-time `MaxBits` / `MaxBytes` for every type. No `string` type (use raw `bytes` or a full serializer for text). |
+| **Bounds & buffer sizes** | Unbounded in `.proto` (requires external `.options` sidecar for embedded fixed capacities). | Named `const` bounds, fixed (`T[N]`, `bytes[N]`), and bounded (`T[..Max]`, `bytes[..Max]`) lengths live directly in `.bistro`, giving exact compile-time `MaxBits` / `MaxBytes` for every type. No `string` type (use raw `bytes` or a full serializer for text). |
 | **Sum types** | `oneof` (always nullable, shares parent field-number space). | Named **`union`** with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable `oneof` semantics. |
 | **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict canonical wire format:** rejects out-of-range values on encode and rejects non-zero end padding, invalid enums, invalid tags, invalid lengths, and non-canonical varints on decode. |
 
@@ -26,6 +26,8 @@ Define your schema in `.bistro`:
 // sensor_node.bistro
 syntax = "bistro1";
 package sensor.node;
+
+const MAX_RSSI_HIST = 16;
 
 enum Mode : ubits3 {
   IDLE = 0; SLEEP = 1; SAMPLE = 2; CALIBRATE = 3;
@@ -49,11 +51,10 @@ message TelemetryFrame {
   uint8 frame_id;
   optional ImuVec accel;
   unorm4 battery;
-  bool charging;
   float16 temp_c;
-  ubits16 status_flags;
-  uint16 uptime_s;
-  ubits4[..16] rssi_hist;
+  ubits16 status_flags; // bit 0: charging, ...
+  uint32 uptime_s;
+  ubits4[..MAX_RSSI_HIST] rssi_hist;
 }
 
 union Packet {
@@ -90,7 +91,7 @@ Stream order (bits written left to right):
 
 ### `message` zero-suppression (`NodeCommand`)
 
-`NodeCommand` has 3 maskable fields (`seq`, `mode`, `arg`); 1-bit `ack_required` (`bool`) is always inline because masking a 1-bit field can never save bits. The encoder compares Mode `0` vs. Mode `1` and picks whichever is shorter.
+`NodeCommand` has 3 maskable fields (`seq`, `mode`, `arg`); 1-bit `ack_required` (`bool`) is always inline because fields whose Mode `0` zero form is `<= 1` bit (`bool`, `optional T`, `T[..1]`, 0/1-bit structs) can never save bits by masking. The encoder selects Mode `1` iff `saved_bits > M` (or `mask == 0` when `M == 1`, where the 1-bit mask itself is omitted).
 
 ```text
 Full (seq=5, ack_required=true, mode=SAMPLE(2), arg=0xA5) -> Mode 0, 19 bits (3 bytes):
@@ -132,14 +133,13 @@ struct ImuVec (0 header bits, always inline = 30 bits):
 +------------------+------------------+------------------+
       10 bits            10 bits            10 bits
 
-optional T (in Mode 0 or inside a struct):
+optional T (always inline, non-maskable since None is already 1 bit):
   None: [ 0 ]
   Some: [ 1 ][ encoded T ... ]
-  (In Mode 1 masked message, the message mask bit replaces the 1-bit flag.)
 
 Bounded array ubits4[..16] (17 possible lengths 0..16):
-  Mode 0 / struct / optional:  [ len (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 (4b) ]
-  Mode 1 (non-optional, N>=1): [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 (4b) ]  (saves 1 bit)
+  Mode 0 / struct / optional:        [ len (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 (4b) ]
+  Mode 1 (non-optional, Max>=2, N>=1): [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 (4b) ]  (saves 1 bit)
 
 union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
   Heartbeat (unit):  [ 00 ][ 000000 pad ]                                  -> 2 bits  [ 0x00 ]
@@ -149,7 +149,7 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
 
 ## C++23 (`src/bistro/`)
 
-Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a single compact `constexpr` ROM-table interpreter with automatic schema-level compile-time feature pruning (~1.5 KB Flash for a single command, ~6.1 KB Flash for a 20-message protocol on Arm Cortex-M4F). By default, `bistroc` reorders C++ struct members by descending alignment to eliminate internal padding without affecting wire order; pass `--strict-order` to preserve `.bistro` declaration order.
+Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact `constexpr` ROM-table interpreter with automatic per-type compile-time feature pruning (~1.1 KB Flash for a single command on Arm Cortex-M4F; define `BISTRO_FEATURES` to share a single engine instantiation across many types). By default, `bistroc` reorders struct members by descending alignment to eliminate internal padding without affecting wire order; pass `--strict-order` to preserve `.bistro` declaration order.
 
 ```cpp
 #include "sensor_node.bistro.hpp"
@@ -194,12 +194,12 @@ const uint8_t value = bistro::match(
 
 ### C++ integration
 
-* **CMake:** `add_subdirectory(bistro)` (or `FetchContent` / `find_package(bistro CONFIG)`) and `target_link_libraries(app PRIVATE bistro::bistro)`.
+* **CMake:** `add_subdirectory(bistro)` (or `FetchContent` / `find_package(bistro CONFIG)`), `target_link_libraries(app PRIVATE bistro::bistro)`, and `bistro_generate_cpp(TARGET app SCHEMAS sensor_node.bistro)`.
 * **Header-only:** add `src/` to your include path and compile with `-std=c++23`.
 
 ## C# (.NET 8+, `src/Bistro.NET/`)
 
-Zero-allocation runtime (`namespace Bistro`) using `Span<byte>`, `ReadOnlySpan<byte>`, `Half`, and `[InlineArray]` buffers with zero managed heap allocations during encode/decode.
+Zero-allocation runtime (`namespace Bistro`) using `Span<byte>`, `ReadOnlySpan<byte>`, `Half`, overlapped explicit-layout unions, value-semantic `IEquatable<T>`, and `[InlineArray]` buffers with zero managed heap allocations during encode/decode.
 
 ```csharp
 using System;
@@ -221,7 +221,7 @@ if (tx.Encode(wire, out int written) != BistroError.Ok)
 
 if (NodeCommand.Decode(wire[..written], out var rx, out int read) == BistroError.Ok)
 {
-    // rx.Mode == Mode.Sample, rx.Arg == 0xA5
+    // rx == tx
 }
 ```
 

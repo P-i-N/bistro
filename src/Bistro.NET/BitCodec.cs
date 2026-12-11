@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace Bistro;
@@ -21,12 +22,18 @@ public static class BitCodec
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int VarUIntByteIndex(ulong value)
+    {
+        return (63 - BitOperations.LeadingZeroCount(value | 1UL)) >> 3;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int MeasureVarUInt(ulong value, int maxBytes)
     {
-        int k = 0;
-        while (k + 1 < maxBytes && value >= (1UL << (8 * (k + 1))))
-            k++;
-        int prefix = (k + 1 < maxBytes - 1) ? (k + 1) : (maxBytes - 1);
+        int k = VarUIntByteIndex(value);
+        if (k >= maxBytes)
+            k = maxBytes - 1;
+        int prefix = (k + 1 < maxBytes) ? (k + 1) : (maxBytes - 1);
         return prefix + 8 * (k + 1);
     }
 

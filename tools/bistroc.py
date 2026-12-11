@@ -28,7 +28,7 @@ RESERVED_BASES = {
     "bool", "uint8", "int8", "bytes",
     *VARINT_BYTES, *FLOAT_BITS,
 }
-KEYWORDS = {"syntax", "package", "import", "enum", "struct", "message", "union", "optional"}
+KEYWORDS = {"syntax", "package", "import", "const", "enum", "struct", "message", "union", "optional"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,6 +48,15 @@ class BistroError(Exception):
 
 
 @dataclasses.dataclass
+class ConstDecl:
+    name: str
+    fqn: str
+    package: str
+    value: int
+    loc: SourceLoc
+
+
+@dataclasses.dataclass
 class TypeRef:
     base: str
     array_kind: Literal["none", "fixed", "bounded"] = "none"
@@ -55,10 +64,18 @@ class TypeRef:
     optional: bool = False
     loc: SourceLoc | None = None
     resolved: Decl | None = None  # populated during semantic pass for named types
+    array_bound_ref: str | None = None
+    array_bound_loc: SourceLoc | None = None
 
     @property
     def is_primitive(self) -> bool:
         return self.resolved is None
+
+    def length_bits(self, masked: bool = False) -> int:
+        if self.array_kind != "bounded":
+            return 0
+        assert self.array_size is not None
+        return ceil_log2(self.array_size) if masked else ceil_log2(self.array_size + 1)
 
 
 @dataclasses.dataclass
@@ -119,6 +136,18 @@ class Field:
     loc: SourceLoc
     maskable: bool = False
     mask_index: int | None = None
+    zero_bits: int = 0
+
+    @property
+    def masked_nonzero_savings(self) -> int:
+        if (
+            self.maskable
+            and self.type.array_kind == "bounded"
+            and self.type.array_size is not None
+            and (self.type.array_size & (self.type.array_size - 1)) == 0
+        ):
+            return 1
+        return 0
 
 
 @dataclasses.dataclass
@@ -129,6 +158,7 @@ class StructDecl:
     fields: list[Field]
     loc: SourceLoc
     max_bits: int = 0
+    zero_bits: int = 0
     can_be_zero: bool = True
     schema_hash: int = 0
 
@@ -141,6 +171,7 @@ class MessageDecl:
     fields: list[Field]
     loc: SourceLoc
     max_bits: int = 0
+    zero_bits: int = 0
     mask_bits: int = 0
     can_be_zero: bool = True
     schema_hash: int = 0
@@ -174,6 +205,7 @@ class SchemaFile:
     package: str
     imports: list[tuple[str, SourceLoc]]
     decls: list[Decl]
+    consts: list[ConstDecl] = dataclasses.field(default_factory=list)
     resolved_imports: list[Path] = dataclasses.field(default_factory=list)
     package_loc: SourceLoc | None = None
     rel_path: Path | None = None
@@ -187,6 +219,8 @@ class CompiledUnit:
     topo_order: list[Decl]
     schema_hash: int
     canonical_desc: str
+    consts: dict[str, ConstDecl] = dataclasses.field(default_factory=dict)
+    reachable: dict[str, dict[str, Decl]] = dataclasses.field(default_factory=dict)
     warnings: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -233,10 +267,44 @@ def type_max_bits(t: TypeRef) -> int:
         bits = t.array_size * elem
     elif t.array_kind == "bounded":
         assert t.array_size is not None
-        bits = t.array_size.bit_length() + t.array_size * elem
+        bits = t.length_bits(False) + t.array_size * elem
     else:
         bits = elem
     return bits + (1 if t.optional else 0)
+
+
+def base_zero_bits(t: TypeRef) -> int:
+    if t.resolved is not None:
+        if isinstance(t.resolved, EnumDecl):
+            return 9 if t.resolved.is_varint else t.resolved.width
+        if isinstance(t.resolved, (StructDecl, MessageDecl)):
+            return t.resolved.zero_bits
+        return 0
+    b = t.base
+    if b == "bool":
+        return 1
+    if b == "bytes":
+        return 8
+    if b in FLOAT_BITS:
+        return FLOAT_BITS[b]
+    if b in VARINT_BYTES:
+        return 9
+    fp = parse_fixed_prim(b)
+    if fp:
+        return fp[1]
+    raise AssertionError(f"Unknown base type: {b}")
+
+
+def type_zero_bits(t: TypeRef) -> int:
+    if t.optional:
+        return 1
+    if t.array_kind == "bounded":
+        return t.length_bits(False)
+    elem = base_zero_bits(t)
+    if t.array_kind == "fixed":
+        assert t.array_size is not None
+        return t.array_size * elem
+    return elem
 
 
 def max_bytes(bits: int) -> int:
@@ -249,6 +317,17 @@ def fnv1a_32(data: bytes) -> int:
         h ^= b
         h = (h * 0x01000193) & 0xFFFFFFFF
     return h
+
+
+def write_if_changed(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return
+        except OSError:
+            pass
+    path.write_text(content, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +484,13 @@ class Parser:
             parts.append(self.expect("IDENT").value)
         return ".".join(parts), first.loc
 
+    def parse_bound(self) -> tuple[int | None, str | None, SourceLoc]:
+        if self.peek().kind in ("INT", "-"):
+            val, loc = self.parse_int()
+            return val, None, loc
+        ref, loc = self.parse_qual_ident()
+        return None, ref, loc
+
     def parse_file(self) -> SchemaFile:
         # syntax = "bistro1";
         self.expect("IDENT", "syntax")
@@ -429,9 +515,12 @@ class Parser:
 
         # declarations
         decls: list[Decl] = []
+        consts: list[ConstDecl] = []
         while self.peek().kind != "EOF":
             tok = self.peek()
-            if tok.kind == "IDENT" and tok.value == "enum":
+            if tok.kind == "IDENT" and tok.value == "const":
+                consts.append(self.parse_const(pkg))
+            elif tok.kind == "IDENT" and tok.value == "enum":
                 decls.append(self.parse_enum(pkg))
             elif tok.kind == "IDENT" and tok.value == "struct":
                 decls.append(self.parse_struct(pkg))
@@ -442,13 +531,28 @@ class Parser:
             else:
                 raise BistroError(f"Expected declaration, got {tok.value!r}", tok.loc)
 
-        return SchemaFile(path=self.path, package=pkg, imports=imports, decls=decls, package_loc=pkg_loc)
+        return SchemaFile(
+            path=self.path,
+            package=pkg,
+            imports=imports,
+            decls=decls,
+            consts=consts,
+            package_loc=pkg_loc,
+        )
 
     def _expect_decl_name(self, kind: str) -> str:
         tok = self.expect("IDENT")
         if tok.value in KEYWORDS or is_builtin_base(tok.value):
             raise BistroError(f"Invalid {kind} name {tok.value!r} (reserved keyword or built-in type)", tok.loc)
         return tok.value
+
+    def parse_const(self, pkg: str) -> ConstDecl:
+        kw = self.expect("IDENT", "const")
+        name = self._expect_decl_name("const")
+        self.expect("=")
+        val, _ = self.parse_int()
+        self.expect(";")
+        return ConstDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, value=val, loc=kw.loc)
 
     def parse_enum(self, pkg: str) -> EnumDecl:
         kw = self.expect("IDENT", "enum")
@@ -504,18 +608,27 @@ class Parser:
 
         array_kind: Literal["none", "fixed", "bounded"] = "none"
         array_size: int | None = None
+        bound_ref: str | None = None
+        bound_loc: SourceLoc | None = None
         if self.peek().kind == "[":
             self.advance()
             if self.peek().kind == "DOTDOT":
                 self.advance()
                 array_kind = "bounded"
-                array_size, _ = self.parse_uint()
             else:
                 array_kind = "fixed"
-                array_size, _ = self.parse_uint()
+            array_size, bound_ref, bound_loc = self.parse_bound()
             self.expect("]")
 
-        return TypeRef(base=base, array_kind=array_kind, array_size=array_size, optional=opt, loc=loc)
+        return TypeRef(
+            base=base,
+            array_kind=array_kind,
+            array_size=array_size,
+            optional=opt,
+            loc=loc,
+            array_bound_ref=bound_ref,
+            array_bound_loc=bound_loc,
+        )
 
     def parse_field(self) -> Field:
         t = self.parse_type(allow_optional=True)
@@ -592,11 +705,55 @@ def _compute_rel_path(path: Path, root_dir: Path, include_dirs: list[Path]) -> P
 MAX_ARRAY_BOUND = 65535
 
 
+def _resolve_symbol(
+    ref: str,
+    kind_label: str,
+    loc: SourceLoc | None,
+    file: SchemaFile,
+    table: dict[str, Decl] | dict[str, ConstDecl],
+    owner_file: dict[str, SchemaFile],
+    visible_files: set[Path],
+):
+    if "." in ref:
+        item = table.get(ref)
+        if item is None:
+            raise BistroError(f"Unknown {kind_label} {ref!r}", loc)
+        owner = owner_file[item.fqn]
+        if owner.path not in visible_files:
+            raise BistroError(
+                f"{kind_label.capitalize()} {item.fqn!r} is not visible in {file.path.name} "
+                f"(missing import {owner.path.name!r})",
+                loc,
+            )
+        return item
+
+    same_pkg = table.get(f"{file.package}.{ref}")
+    if same_pkg is not None and owner_file[same_pkg.fqn].path in visible_files:
+        return same_pkg
+
+    matches = [d for d in table.values() if d.name == ref and owner_file[d.fqn].path in visible_files]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        fqns = ", ".join(m.fqn for m in matches)
+        raise BistroError(f"Ambiguous {kind_label} {ref!r} (matches: {fqns}); qualify with package", loc)
+    if same_pkg is not None:
+        owner = owner_file[same_pkg.fqn]
+        raise BistroError(
+            f"{kind_label.capitalize()} {same_pkg.fqn!r} is not visible in {file.path.name} "
+            f"(missing import {owner.path.name!r})",
+            loc,
+        )
+    raise BistroError(f"Unknown {kind_label} {ref!r}", loc)
+
+
 def _validate_and_normalize_type(
     t: TypeRef,
     file: SchemaFile,
     all_types: dict[str, Decl],
+    all_consts: dict[str, ConstDecl],
     decl_file: dict[str, SchemaFile],
+    const_file: dict[str, SchemaFile],
     visible_files: set[Path],
 ) -> None:
     # Normalize uint8/int8 aliases to ubits8/sbits8
@@ -605,10 +762,15 @@ def _validate_and_normalize_type(
     elif t.base == "int8":
         t.base = "sbits8"
 
-    # Validate array bounds
+    # Resolve symbolic const bound & validate array bounds
     if t.array_kind != "none":
+        if t.array_bound_ref is not None:
+            c = _resolve_symbol(
+                t.array_bound_ref, "const", t.array_bound_loc or t.loc, file, all_consts, const_file, visible_files
+            )
+            t.array_size = c.value
         if t.array_size is None or not (1 <= t.array_size <= MAX_ARRAY_BOUND):
-            raise BistroError(f"Array bound must be in 1..{MAX_ARRAY_BOUND}", t.loc)
+            raise BistroError(f"Array bound must be in 1..{MAX_ARRAY_BOUND}", t.array_bound_loc or t.loc)
 
     # Validate built-in vs user-defined base type
     fp = parse_fixed_prim(t.base)
@@ -625,50 +787,16 @@ def _validate_and_normalize_type(
         return
 
     if t.base == "bytes":
-        if t.array_kind != "bounded":
-            raise BistroError("'bytes' must have a bounded length (bytes[..Max])", t.loc)
+        if t.array_kind == "none":
+            raise BistroError("'bytes' requires a fixed or bounded length (bytes[N] or bytes[..Max])", t.loc)
         return
 
     if t.base in ("bool", *VARINT_BYTES, *FLOAT_BITS):
         return
 
-    # Named type resolution (restricted to current file + direct imports)
-    if "." in t.base:
-        decl = all_types.get(t.base)
-        if decl is None:
-            raise BistroError(f"Unknown type {t.base!r}", t.loc)
-        owner = decl_file[decl.fqn]
-        if owner.path not in visible_files:
-            raise BistroError(
-                f"Type {decl.fqn!r} is not visible in {file.path.name} (missing import {owner.path.name!r})",
-                t.loc,
-            )
-        t.resolved = decl
-        t.base = decl.fqn
-        return
-
-    # Unqualified: prefer visible type in current package, else unique match in direct imports
-    same_pkg = all_types.get(f"{file.package}.{t.base}")
-    if same_pkg is not None and decl_file[same_pkg.fqn].path in visible_files:
-        t.resolved = same_pkg
-        t.base = same_pkg.fqn
-        return
-
-    matches = [d for d in all_types.values() if d.name == t.base and decl_file[d.fqn].path in visible_files]
-    if len(matches) == 1:
-        t.resolved = matches[0]
-        t.base = matches[0].fqn
-        return
-    if len(matches) > 1:
-        fqns = ", ".join(m.fqn for m in matches)
-        raise BistroError(f"Ambiguous type {t.base!r} (matches: {fqns}); qualify with package", t.loc)
-    if same_pkg is not None:
-        owner = decl_file[same_pkg.fqn]
-        raise BistroError(
-            f"Type {same_pkg.fqn!r} is not visible in {file.path.name} (missing import {owner.path.name!r})",
-            t.loc,
-        )
-    raise BistroError(f"Unknown type {t.base!r}", t.loc)
+    decl = _resolve_symbol(t.base, "type", t.loc, file, all_types, decl_file, visible_files)
+    t.resolved = decl
+    t.base = decl.fqn
 
 
 def _type_can_be_zero(t: TypeRef) -> bool:
@@ -681,20 +809,6 @@ def _type_can_be_zero(t: TypeRef) -> bool:
     if isinstance(t.resolved, (StructDecl, MessageDecl)):
         return t.resolved.can_be_zero
     return t.resolved.has_zero  # EnumDecl
-
-
-def _field_is_maskable(f: Field) -> bool:
-    t = f.type
-    if t.optional or t.array_kind == "bounded":
-        return True
-    if not _type_can_be_zero(t):
-        return False
-    if t.array_kind == "none":
-        if t.base in ("bool", "ubits1"):
-            return False
-        if isinstance(t.resolved, EnumDecl) and t.resolved.max_bits == 1:
-            return False
-    return True
 
 
 def _canonical_type_sig(t: TypeRef) -> str:
@@ -759,6 +873,9 @@ def _check_naming_warnings(files: dict[Path, SchemaFile]) -> list[str]:
         for seg in sf.package.split("."):
             if not _LOWER_SNAKE_RE.match(seg):
                 warnings.append(f"{pkg_loc}: package segment {seg!r} should be lower_snake_case")
+        for c in sf.consts:
+            if not _UPPER_SNAKE_RE.match(c.name):
+                warnings.append(f"{c.loc}: const name {c.name!r} should be UPPER_SNAKE_CASE")
         for d in sf.decls:
             kind = type(d).__name__.removesuffix("Decl").lower()
             if not _UPPER_CAMEL_RE.match(d.name):
@@ -810,7 +927,9 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
 
     # Index all declarations and check output path collisions
     all_types: dict[str, Decl] = {}
+    all_consts: dict[str, ConstDecl] = {}
     decl_file: dict[str, SchemaFile] = {}
+    const_file: dict[str, SchemaFile] = {}
     seen_rel: dict[str, Path] = {}
     for sf in files.values():
         sf.rel_path = _compute_rel_path(sf.path, root_resolved.parent, include_dirs)
@@ -821,8 +940,15 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 sf.package_loc,
             )
         seen_rel[rel_key] = sf.path
+        for c in sf.consts:
+            if c.fqn in all_consts or c.fqn in all_types:
+                raise BistroError(f"Duplicate declaration {c.fqn!r}", c.loc)
+            if not (-(1 << 63) <= c.value <= (1 << 64) - 1):
+                raise BistroError(f"Constant {c.fqn} value {c.value} out of 64-bit integer range", c.loc)
+            all_consts[c.fqn] = c
+            const_file[c.fqn] = sf
         for d in sf.decls:
-            if d.fqn in all_types:
+            if d.fqn in all_types or d.fqn in all_consts:
                 raise BistroError(f"Duplicate declaration {d.fqn!r}", d.loc)
             all_types[d.fqn] = d
             decl_file[d.fqn] = sf
@@ -861,7 +987,9 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                     if f.name in seen_fields:
                         raise BistroError(f"Duplicate field {f.name!r} in {d.fqn}", f.loc)
                     seen_fields.add(f.name)
-                    _validate_and_normalize_type(f.type, sf, all_types, decl_file, visible_files)
+                    _validate_and_normalize_type(
+                        f.type, sf, all_types, all_consts, decl_file, const_file, visible_files
+                    )
             elif isinstance(d, UnionDecl):
                 if not d.variants:
                     raise BistroError(f"Union {d.fqn} must have at least 1 variant", d.loc)
@@ -873,7 +1001,9 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         raise BistroError(f"Duplicate variant {v.name!r} in {d.fqn}", v.loc)
                     seen_vars.add(v.name)
                     if v.type is not None:
-                        _validate_and_normalize_type(v.type, sf, all_types, decl_file, visible_files)
+                        _validate_and_normalize_type(
+                            v.type, sf, all_types, all_consts, decl_file, const_file, visible_files
+                        )
 
     # Topological sort + cycle check
     state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
@@ -906,7 +1036,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
     for d in all_types.values():
         visit(d)
 
-    # Compute zero-ability, maskability, tag_bits, max_bits, and per-type schema_hash in topological order
+    # Compute zero-ability, zero_bits, maskability, tag_bits, max_bits, and per-type schema_hash
     reachable: dict[str, dict[str, Decl]] = {}
     for d in topo:
         if isinstance(d, (StructDecl, MessageDecl)):
@@ -920,12 +1050,17 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
 
         if isinstance(d, StructDecl):
             d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
+            for f in d.fields:
+                f.zero_bits = type_zero_bits(f.type) if _type_can_be_zero(f.type) else 0
+            d.zero_bits = sum(f.zero_bits for f in d.fields) if d.can_be_zero else 0
             d.max_bits = sum(type_max_bits(f.type) for f in d.fields)
         elif isinstance(d, MessageDecl):
             d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
             m_idx = 0
             for f in d.fields:
-                f.maskable = _field_is_maskable(f)
+                can_z = _type_can_be_zero(f.type)
+                f.zero_bits = type_zero_bits(f.type) if can_z else 0
+                f.maskable = can_z and f.zero_bits >= 2
                 if f.maskable:
                     f.mask_index = m_idx
                     m_idx += 1
@@ -934,6 +1069,13 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             d.mask_bits = m_idx
             header = 1 if d.mask_bits > 0 else 0
             d.max_bits = header + sum(type_max_bits(f.type) for f in d.fields)
+            if not d.can_be_zero:
+                d.zero_bits = 0
+            elif d.mask_bits == 0:
+                d.zero_bits = sum(f.zero_bits for f in d.fields)
+            else:
+                mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
+                d.zero_bits = 1 + mask_wire + sum(f.zero_bits for f in d.fields if not f.maskable)
         elif isinstance(d, UnionDecl):
             d.tag_bits = ceil_log2(len(d.variants))
             d.max_bits = d.tag_bits + max((type_max_bits(v.type) if v.type else 0) for v in d.variants)
@@ -955,6 +1097,8 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
         topo_order=topo,
         schema_hash=schema_hash,
         canonical_desc=canonical,
+        consts=all_consts,
+        reachable=reachable,
         warnings=warnings,
     )
 
@@ -980,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clang-format", action="store_true",
                     help="Format generated C++ headers in-place with clang-format (if available)")
     ap.add_argument("--strict-order", action="store_true",
-                    help="Keep C++ struct fields in .bistro schema order instead of reordering to minimize padding")
+                    help="Keep struct fields in .bistro schema order instead of reordering to minimize padding")
     args = ap.parse_args(argv)
 
     try:
@@ -1015,10 +1159,14 @@ def main(argv: list[str] | None = None) -> int:
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             gen = importlib.import_module(mod_name)
-            if mod_name == "bistroc_generator_cpp":
-                written = gen.generate(unit, out_dir, strict_order=args.strict_order)
-            else:
-                written = gen.generate(unit, out_dir)
+            try:
+                if mod_name in ("bistroc_generator_cpp", "bistroc_generator_csharp"):
+                    written = gen.generate(unit, out_dir, strict_order=args.strict_order)
+                else:
+                    written = gen.generate(unit, out_dir)
+            except BistroError as exc:
+                print(f"bistroc: error: {exc}", file=sys.stderr)
+                return 1
             if args.clang_format and mod_name == "bistroc_generator_cpp" and written:
                 clang_fmt = shutil.which("clang-format")
                 if clang_fmt is None:

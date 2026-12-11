@@ -6,8 +6,8 @@ using System.Runtime.InteropServices;
 namespace Bistro;
 
 /// Fixed-capacity repeated sequence backed by an <see cref="InlineArrayAttribute"/> buffer.
-/// Does not allocate on the managed heap.
-public struct BistroRepeated<T, TBuf>
+/// Does not allocate on the managed heap and compares only active `[0..Count)` items.
+public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
     where TBuf : struct
 {
     private TBuf _buffer;
@@ -47,6 +47,24 @@ public struct BistroRepeated<T, TBuf>
     [UnscopedRef]
     public Span<T> AsWritableSpan() => MemoryMarshal.CreateSpan(ref Unsafe.As<TBuf, T>(ref _buffer), Capacity);
 
+    public ref struct Enumerator
+    {
+        private readonly ReadOnlySpan<T> _span;
+        private int _index;
+
+        internal Enumerator(ReadOnlySpan<T> span)
+        {
+            _span = span;
+            _index = -1;
+        }
+
+        public bool MoveNext() => ++_index < _span.Length;
+        public readonly ref readonly T Current => ref _span[_index];
+    }
+
+    [UnscopedRef]
+    public readonly Enumerator GetEnumerator() => new(AsReadOnlySpan());
+
     public bool TryAdd(T item)
     {
         if ((uint)_count >= (uint)Capacity)
@@ -65,66 +83,61 @@ public struct BistroRepeated<T, TBuf>
     }
 
     public void Clear() => _count = 0;
+
+    public readonly bool Equals(BistroRepeated<T, TBuf> other)
+        => AsReadOnlySpan().SequenceEqual(other.AsReadOnlySpan());
+
+    public override readonly bool Equals(object? obj)
+        => obj is BistroRepeated<T, TBuf> other && Equals(other);
+
+    public override readonly int GetHashCode() => _count;
+
+    public static bool operator ==(BistroRepeated<T, TBuf> left, BistroRepeated<T, TBuf> right) => left.Equals(right);
+    public static bool operator !=(BistroRepeated<T, TBuf> left, BistroRepeated<T, TBuf> right) => !left.Equals(right);
 }
 
 /// Fixed-capacity byte sequence backed by an <see cref="InlineArrayAttribute"/> buffer.
-/// Does not allocate on the managed heap.
-public struct BistroBytes<TBuf>
+/// Wraps <see cref="BistroRepeated{Byte, TBuf}"/> with zero heap allocations.
+public struct BistroBytes<TBuf> : IEquatable<BistroBytes<TBuf>>
     where TBuf : struct
 {
-    private TBuf _buffer;
-    private int _count;
+    private BistroRepeated<byte, TBuf> _inner;
 
     public static int Capacity => Unsafe.SizeOf<TBuf>();
 
     public int Count
     {
-        readonly get => _count;
-        set
-        {
-            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)value, (uint)Capacity);
-            _count = value;
-        }
+        readonly get => _inner.Count;
+        set => _inner.Count = value;
     }
 
     [UnscopedRef]
-    public ref byte this[int index] => ref AsWritableSpan()[index];
+    public ref byte this[int index] => ref _inner[index];
 
     [UnscopedRef]
-    public Span<byte> AsSpan()
-    {
-        int n = _count;
-        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)n, (uint)Capacity);
-        return MemoryMarshal.CreateSpan(ref Unsafe.As<TBuf, byte>(ref _buffer), n);
-    }
+    public Span<byte> AsSpan() => _inner.AsSpan();
 
     [UnscopedRef]
-    public readonly ReadOnlySpan<byte> AsReadOnlySpan()
-    {
-        int n = _count;
-        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)n, (uint)Capacity);
-        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<TBuf, byte>(ref Unsafe.AsRef(in _buffer)), n);
-    }
+    public readonly ReadOnlySpan<byte> AsReadOnlySpan() => _inner.AsReadOnlySpan();
 
     [UnscopedRef]
-    public Span<byte> AsWritableSpan() => MemoryMarshal.CreateSpan(ref Unsafe.As<TBuf, byte>(ref _buffer), Capacity);
+    public Span<byte> AsWritableSpan() => _inner.AsWritableSpan();
 
-    public bool TryAdd(byte value)
-    {
-        if ((uint)_count >= (uint)Capacity)
-            return false;
-        AsWritableSpan()[_count++] = value;
-        return true;
-    }
+    [UnscopedRef]
+    public readonly BistroRepeated<byte, TBuf>.Enumerator GetEnumerator() => _inner.GetEnumerator();
 
-    public bool TrySet(ReadOnlySpan<byte> data)
-    {
-        if (data.Length > Capacity)
-            return false;
-        data.CopyTo(AsWritableSpan());
-        _count = data.Length;
-        return true;
-    }
+    public bool TryAdd(byte value) => _inner.TryAdd(value);
 
-    public void Clear() => _count = 0;
+    public bool TrySet(ReadOnlySpan<byte> data) => _inner.TrySet(data);
+
+    public void Clear() => _inner.Clear();
+
+    public readonly bool Equals(BistroBytes<TBuf> other) => _inner.Equals(other._inner);
+
+    public override readonly bool Equals(object? obj) => obj is BistroBytes<TBuf> other && Equals(other);
+
+    public override readonly int GetHashCode() => _inner.GetHashCode();
+
+    public static bool operator ==(BistroBytes<TBuf> left, BistroBytes<TBuf> right) => left.Equals(right);
+    public static bool operator !=(BistroBytes<TBuf> left, BistroBytes<TBuf> right) => !left.Equals(right);
 }

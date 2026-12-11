@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Bist.Commands;
 using Bist.Common;
 using Bistro;
@@ -108,6 +109,8 @@ internal static class Program
     {
         Span<byte> wire = stackalloc byte[WeaponStatus.MaxBytes];
 
+        Check(Bist.Commands.BistroSchema.MaxValues == 16 && Bist.Common.BistroSchema.MacLen == 4, "const generation");
+
         // BootloaderCommand full golden bytes
         var full = new BootloaderCommand
         {
@@ -119,7 +122,7 @@ internal static class Program
         Check(full.Encode(wire, out int written) == BistroError.Ok && written == 3, "boot full encode");
         Check(wire[0] == 0x8A && wire[1] == 0x2E && wire[2] == 0x05, "boot full golden bytes");
         Check(BootloaderCommand.Decode(wire[..written], out var decFull, out int read) == BistroError.Ok && read == 3, "boot full decode");
-        Check(decFull.RequestId == 5 && decFull.Failed && decFull.Cmd == Command.Write && decFull.Param == 0xA5, "boot full fields");
+        Check(decFull == full, "boot full == equality");
 
         // Sparse Mode 1
         var sparse = new BootloaderCommand
@@ -131,7 +134,7 @@ internal static class Program
         };
         Check(BistroCodec.Encode(sparse, wire, out written) == BistroError.Ok && written == 2, "boot sparse encode");
         Check(BistroCodec.Decode(wire[..written], out BootloaderCommand decSparse, out read) == BistroError.Ok && read == 2, "boot sparse decode");
-        Check(decSparse.RequestId == 5 && !decSparse.Failed && decSparse.Cmd == Command.Version && decSparse.Param == 0, "boot sparse fields");
+        Check(decSparse == sparse, "boot sparse == equality");
 
         // Invalid enum on encode and decode
         var badEnum = new BootloaderCommand { Cmd = (Command)7 };
@@ -139,33 +142,45 @@ internal static class Program
         ReadOnlySpan<byte> badEnumWire = stackalloc byte[] { 0x00, 0x07, 0x00 };
         Check(BootloaderCommand.Decode(badEnumWire, out _, out _) == BistroError.InvalidEnum, "invalid enum decode");
 
-        // WeaponStatus with Option A (16 values) and -0.0f suppression
+        // WeaponStatus with 16 values, foreach enumeration, and 1-byte -0.0f / near-zero suppression
         var ws = new WeaponStatus
         {
             ShotCounter = 12,
             Accel = null,
             Battery = 1.0f,
-            Charging = true,
             Ammo = 30,
-            Flags = 0,
+            Flags = 1,
             LastShotDelta = 255,
         };
         for (byte i = 0; i < 16; i++)
             Check(ws.Values.TryAdd(i), "ws add value");
 
+        int sum = 0;
+        foreach (byte v in ws.Values)
+            sum += v;
+        Check(sum == 120, "foreach on BistroRepeated");
+
         Check(ws.Encode(wire, out written) == BistroError.Ok, "ws encode");
         Check(WeaponStatus.Decode(wire[..written], out var wsDec, out read) == BistroError.Ok && read == written, "ws decode");
-        Check(wsDec.ShotCounter == 12 && !wsDec.Accel.HasValue && wsDec.Battery == 1.0f && wsDec.Charging &&
-              wsDec.Ammo == 30 && wsDec.Flags == 0 && wsDec.LastShotDelta == 255 && wsDec.Values.Count == 16, "ws fields");
+        Check(wsDec == ws, "ws == equality");
+
+        // Dirty buffer after Clear() + TryAdd() must compare equal to fresh buffer
+        WeaponStatus dirtyA = ws;
+        dirtyA.Values.Clear();
+        dirtyA.Values.TryAdd(7);
+        var cleanB = ws;
+        cleanB.Values = default;
+        cleanB.Values.TryAdd(7);
+        Check(dirtyA == cleanB && dirtyA.Equals(cleanB), "dirty BistroRepeated value equality");
 
         var negZero = new WeaponStatus { Battery = -0.0f };
-        Check(negZero.Encode(wire, out written) == BistroError.Ok && written == 2, "ws negZero encode");
-        Check(WeaponStatus.Decode(wire[..written], out var nzDec, out read) == BistroError.Ok && read == 2, "ws negZero decode");
+        Check(negZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ws negZero 1B encode");
+        Check(WeaponStatus.Decode(wire[..written], out var nzDec, out read) == BistroError.Ok && read == 1, "ws negZero decode");
         Check(BitConverter.SingleToUInt32Bits(nzDec.Battery) == 0u, "ws negZero -> +0.0f");
 
-        // Near-zero unorm4 (0.01f -> q == 0) suppressed to 2B; out-of-range 1.5f rejected with OutOfRange
+        // Near-zero unorm4 (0.01f -> q == 0) suppressed to 1B; out-of-range 1.5f rejected with OutOfRange
         var nearZero = new WeaponStatus { Battery = 0.01f };
-        Check(nearZero.Encode(wire, out written) == BistroError.Ok && written == 2, "ws nearZero suppressed");
+        Check(nearZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ws nearZero suppressed to 1B");
         var outRange = new WeaponStatus { Battery = 1.5f };
         Check(outRange.Encode(wire, out _) == BistroError.OutOfRange, "ws outRange rejected");
 
@@ -187,10 +202,27 @@ internal static class Program
     {
         Span<byte> wire = stackalloc byte[KitchenSink.MaxBytes];
 
+        // Overlapped C# union storage verification + active-variant equality
+        Check(Unsafe.SizeOf<Packet>() < Unsafe.SizeOf<WeaponStatus>() + Unsafe.SizeOf<BootloaderCommand>() + 4,
+              "Packet union uses overlapped storage");
+        Packet dirtyUnion = Packet.FromWeapon(new WeaponStatus { ShotCounter = 99, Ammo = 77 });
+        dirtyUnion.Kind = Packet.Tag.Ping;
+        Check(dirtyUnion == Packet.FromPing() && dirtyUnion.Equals(Packet.FromPing()),
+              "union equality ignores inactive variant bytes");
+
+        // UnmaskedMessage (M == 0) & NonZeroMessage (M == 1, 0-bit mask -> 3 bits = 1B when tag_id == 0)
+        var um = default(UnmaskedMessage);
+        Check(um.Encode(wire, out int n) == BistroError.Ok && n == 1, "UnmaskedMessage 4b -> 1B");
+        Check(UnmaskedMessage.Decode(wire[..n], out var umDec, out int r) == BistroError.Ok && r == 1 && umDec == um, "UnmaskedMessage decode");
+
+        var nzm = new NonZeroMessage { RequiredPkt = Packet.FromPing(), TagId = 0 };
+        Check(nzm.Encode(wire, out n) == BistroError.Ok && n == 1, "NonZeroMessage M==1 3b -> 1B");
+        Check(NonZeroMessage.Decode(wire[..n], out var nzmDec, out r) == BistroError.Ok && r == 1 && nzmDec == nzm, "NonZeroMessage decode");
+
         // EmptyStruct / EmptyMessage / SingleVariant
         var es = default(EmptyStruct);
-        Check(es.Encode(wire, out int n) == BistroError.Ok && n == 0, "EmptyStruct encode");
-        Check(EmptyStruct.Decode(ReadOnlySpan<byte>.Empty, out _, out int r) == BistroError.Ok && r == 0, "EmptyStruct decode");
+        Check(es.Encode(wire, out n) == BistroError.Ok && n == 0, "EmptyStruct encode");
+        Check(EmptyStruct.Decode(ReadOnlySpan<byte>.Empty, out _, out r) == BistroError.Ok && r == 0, "EmptyStruct decode");
 
         var em = default(EmptyMessage);
         Check(em.Encode(wire, out n) == BistroError.Ok && n == 0, "EmptyMessage encode");
@@ -204,12 +236,12 @@ internal static class Program
         var pkt = Packet.FromBoot(new BootloaderCommand { RequestId = 7, Cmd = Command.Run, Param = 42 });
         Check(pkt.Encode(wire, out n) == BistroError.Ok, "Packet encode");
         Check(Packet.Decode(wire[..n], out var pktDec, out r) == BistroError.Ok && r == n, "Packet decode");
-        Check(pktDec.Kind == Packet.Tag.Boot && pktDec.Boot.Param == 42, "Packet fields");
+        Check(pktDec == pkt && pktDec.Kind == Packet.Tag.Boot && pktDec.Boot.Param == 42, "Packet fields");
 
         ReadOnlySpan<byte> badTag = stackalloc byte[] { 0x03 };
         Check(Packet.Decode(badTag, out _, out _) == BistroError.InvalidTag, "Packet invalid tag");
 
-        // KitchenSink including optional empty array Some([]), DuplicateTypes
+        // KitchenSink including fixed bytes[4] Mac, optional empty array Some([]), DuplicateTypes
         var ks = new KitchenSink
         {
             S16 = -300,
@@ -233,6 +265,7 @@ internal static class Program
             Dup = DuplicateTypes.FromChannel(12),
         };
         Check(ks.Raw.TrySet(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }), "ks raw");
+        (stackalloc byte[] { 0x11, 0x22, 0x33, 0x44 }).CopyTo(ks.Mac.AsSpan());
         ks.FixedArr[0] = 1;
         ks.FixedArr[1] = 2;
         ks.FixedArr[2] = 3;
@@ -244,21 +277,23 @@ internal static class Program
         Check(ksDec.S16 == ks.S16 && ksDec.S32 == ks.S32 && ksDec.U32 == ks.U32 && ksDec.U64 == ks.U64 && ksDec.S64 == ks.S64, "ks varints");
         Check(ksDec.F16 == ks.F16 && ksDec.F32 == ks.F32 && ksDec.F64 == ks.F64, "ks floats");
         Check(ksDec.Raw.AsSpan().SequenceEqual(ks.Raw.AsSpan()), "ks raw match");
+        Check(ksDec.Mac.AsReadOnlySpan().SequenceEqual(stackalloc byte[] { 0x11, 0x22, 0x33, 0x44 }), "ks fixed bytes[4] match");
         Check(ksDec.OptArr.HasValue && ksDec.OptArr.Value.Count == 0, "ks Some([]) preserved");
         Check(ksDec.OptPkt.HasValue && ksDec.OptPkt.Value.Kind == Packet.Tag.Ping, "ks OptPkt");
         Check(ksDec.I8 == -128 && ksDec.U1 == 1 && ksDec.U64Fixed == ks.U64Fixed && ksDec.S64Fixed == ks.S64Fixed, "ks fixed");
         Check(ksDec.SingleBounded.Count == 1 && ksDec.SingleBounded[0] == 9, "ks single_bounded");
         Check(ksDec.Dup.HasValue && ksDec.Dup.Value.Kind == DuplicateTypes.Tag.Channel && ksDec.Dup.Value.Channel == 12, "ks dup");
 
-        // Verify zero heap allocations during hot encode + decode loop
-        // Warm up JIT first
+        // Verify zero heap allocations during hot encode + decode + Equals loop
         _ = ks.Encode(wire, out n);
         _ = KitchenSink.Decode(wire[..n], out ksDec, out r);
+        _ = ksDec.Equals(ks);
         long before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 100; i++)
         {
             _ = ks.Encode(wire, out n);
             _ = KitchenSink.Decode(wire[..n], out ksDec, out r);
+            _ = ksDec == ks;
         }
         long after = GC.GetAllocatedBytesForCurrentThread();
         Check(after == before, $"zero allocations expected, got {after - before} bytes");

@@ -26,13 +26,13 @@ struct traits<Holder>
 	static constexpr size_t max_bytes = 1;
 	static constexpr uint32_t features = FEAT_ENUM;
 	static inline constexpr detail::field_desc fields[] = {
-		{ detail::OP_ENUM, 8, 0, static_cast<uint16_t>( offsetof( Holder, e ) ), 0 },
+		{ detail::OP_ENUM, 8, 0, 1, static_cast<uint16_t>( offsetof( Holder, e ) ), 0 },
 	};
 	static inline constexpr detail::sub_ref subs[] = {
 		detail::sub_ref{ .fn = &detail::enum_valid_wrap<UnknownEnum> },
 	};
 	static inline constexpr detail::type_desc desc = {
-		detail::TK_STRUCT, 0, 1, detail::pack_align_flags( alignof( Holder ), true ), sizeof( Holder ), 0, fields, subs
+		detail::TK_STRUCT, 0, 1, detail::pack_align_flags( alignof( Holder ), true ), sizeof( Holder ), 8, fields, subs
 	};
 };
 } // namespace bistro

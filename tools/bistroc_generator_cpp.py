@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable
 from pathlib import Path
 
 from bistroc import (
+    BistroError,
     CompiledUnit,
+    ConstDecl,
     Decl,
     EnumDecl,
     MessageDecl,
@@ -16,7 +20,28 @@ from bistroc import (
     VARINT_BYTES,
     max_bytes,
     parse_fixed_prim,
+    write_if_changed,
 )
+
+_CPP_KEYWORDS = {
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+    "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+    "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+    "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+    "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+    "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+    "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+    "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+    "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+    "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+}
+_CPP_UNION_RESERVED = {"Tag", "base_type", "make"}
+
+
+def _check_cpp_ident(name: str, kind: str, loc) -> None:
+    if name in _CPP_KEYWORDS:
+        raise BistroError(f"C++ reserved keyword {name!r} cannot be used as {kind}", loc)
 
 
 def _ns_cpp(pkg: str) -> str:
@@ -27,24 +52,22 @@ def _fqn_cpp(d: Decl) -> str:
     return f"::{_ns_cpp(d.package)}::{d.name}"
 
 
-def _uint_cpp(bits: int) -> str:
+def _uint_bytes(bits: int) -> int:
     if bits <= 8:
-        return "uint8_t"
+        return 1
     if bits <= 16:
-        return "uint16_t"
+        return 2
     if bits <= 32:
-        return "uint32_t"
-    return "uint64_t"
+        return 4
+    return 8
+
+
+def _uint_cpp(bits: int) -> str:
+    return f"uint{_uint_bytes(bits) * 8}_t"
 
 
 def _sint_cpp(bits: int) -> str:
-    if bits <= 8:
-        return "int8_t"
-    if bits <= 16:
-        return "int16_t"
-    if bits <= 32:
-        return "int32_t"
-    return "int64_t"
+    return f"int{_uint_bytes(bits) * 8}_t"
 
 
 def _enum_cpp_type(d: EnumDecl) -> str:
@@ -65,6 +88,14 @@ def _cpp_int_lit(val: int, is_signed: bool) -> str:
     if val > (1 << 31) - 1:
         return f"{val}u"
     return str(val)
+
+
+def _emit_const_cpp(c: ConstDecl) -> str:
+    if c.value < 0:
+        return f"inline constexpr int64_t {c.name} = {_cpp_int_lit(c.value, True)};"
+    if c.value <= 0xFFFFFFFF:
+        return f"inline constexpr uint32_t {c.name} = {c.value}u;"
+    return f"inline constexpr uint64_t {c.name} = {c.value}ULL;"
 
 
 def _base_cpp_type(t: TypeRef, cur_pkg: str) -> str:
@@ -95,7 +126,11 @@ def _base_cpp_type(t: TypeRef, cur_pkg: str) -> str:
 
 def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
     if t.base == "bytes":
-        inner = f"bistro::bytes<{t.array_size}>"
+        inner = (
+            f"std::array<uint8_t, {t.array_size}>"
+            if t.array_kind == "fixed"
+            else f"bistro::bytes<{t.array_size}>"
+        )
     else:
         elem = _base_cpp_type(t, cur_pkg)
         if t.array_kind == "fixed":
@@ -105,16 +140,6 @@ def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
         else:
             inner = elem
     return f"bistro::optional<{inner}>" if t.optional else inner
-
-
-def _uint_align(bits: int) -> int:
-    if bits <= 8:
-        return 1
-    if bits <= 16:
-        return 2
-    if bits <= 32:
-        return 4
-    return 8
 
 
 def _count_align(cap: int) -> int:
@@ -143,7 +168,7 @@ def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if fp:
         kind, w = fp
         if kind in ("ubits", "sbits"):
-            return _uint_align(w)
+            return _uint_bytes(w)
         if kind in ("unorm", "snorm"):
             return 4
     raise AssertionError(f"Unhandled C++ base alignment: {b}")
@@ -152,7 +177,7 @@ def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 def _field_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.base == "bytes":
         assert t.array_size is not None
-        return _count_align(t.array_size)
+        return 1 if t.array_kind == "fixed" else _count_align(t.array_size)
     elem_a = _base_cpp_align(t, decl_align)
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -164,7 +189,7 @@ def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
     decl_align: dict[str, int] = {}
     for d in unit.topo_order:
         if isinstance(d, EnumDecl):
-            decl_align[d.fqn] = _uint_align(d.width)
+            decl_align[d.fqn] = _uint_bytes(d.width)
         elif isinstance(d, (StructDecl, MessageDecl)):
             decl_align[d.fqn] = max((_field_cpp_align(f.type, decl_align) for f in d.fields), default=1)
         elif isinstance(d, UnionDecl):
@@ -187,81 +212,81 @@ def _default_init_cpp(t: TypeRef) -> str:
     return "0"
 
 
-def _compute_unit_features(unit: CompiledUnit) -> str:
+def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
     feats: set[str] = set()
 
     def add_typeref(t: TypeRef) -> None:
         if t.optional:
-            feats.add("FEAT_OPTIONAL")
+            feats.add(f"{prefix}FEAT_OPTIONAL")
         if t.base == "bytes":
-            feats.add("FEAT_BOUNDED")
+            feats.add(f"{prefix}FEAT_FIXED" if t.array_kind == "fixed" else f"{prefix}FEAT_BOUNDED")
             return
         if t.array_kind == "fixed":
-            feats.add("FEAT_FIXED")
+            feats.add(f"{prefix}FEAT_FIXED")
         elif t.array_kind == "bounded":
-            feats.add("FEAT_BOUNDED")
+            feats.add(f"{prefix}FEAT_BOUNDED")
 
         if t.resolved is not None:
             if isinstance(t.resolved, EnumDecl):
-                feats.add("FEAT_ENUM")
+                feats.add(f"{prefix}FEAT_ENUM")
                 if t.resolved.is_varint:
-                    feats.add("FEAT_VARSINT" if t.resolved.is_signed else "FEAT_VARUINT")
+                    feats.add(f"{prefix}FEAT_VARSINT" if t.resolved.is_signed else f"{prefix}FEAT_VARUINT")
                 elif t.resolved.is_signed:
-                    feats.add("FEAT_SBITS")
+                    feats.add(f"{prefix}FEAT_SBITS")
                 if t.resolved.width > 32:
-                    feats.add("FEAT_BITS64")
+                    feats.add(f"{prefix}FEAT_BITS64")
             else:
-                feats.add("FEAT_NESTED")
+                feats.add(f"{prefix}FEAT_NESTED")
             return
 
         b = t.base
         if b == "float16":
-            feats.add("FEAT_F16")
+            feats.add(f"{prefix}FEAT_F16")
         elif b == "float":
-            feats.add("FEAT_F32")
+            feats.add(f"{prefix}FEAT_F32")
         elif b == "double":
-            feats.add("FEAT_F64")
-            feats.add("FEAT_BITS64")
+            feats.add(f"{prefix}FEAT_F64")
+            feats.add(f"{prefix}FEAT_BITS64")
         elif b in VARINT_BYTES:
-            feats.add("FEAT_VARUINT" if b.startswith("u") else "FEAT_VARSINT")
+            feats.add(f"{prefix}FEAT_VARUINT" if b.startswith("u") else f"{prefix}FEAT_VARSINT")
             if VARINT_BYTES[b] > 4:
-                feats.add("FEAT_BITS64")
+                feats.add(f"{prefix}FEAT_BITS64")
         else:
             fp = parse_fixed_prim(b)
             if fp:
                 kind, w = fp
                 if kind == "sbits":
-                    feats.add("FEAT_SBITS")
+                    feats.add(f"{prefix}FEAT_SBITS")
                 elif kind == "unorm":
-                    feats.add("FEAT_UNORM")
+                    feats.add(f"{prefix}FEAT_UNORM")
                 elif kind == "snorm":
-                    feats.add("FEAT_SNORM")
+                    feats.add(f"{prefix}FEAT_SNORM")
                 if w > 32:
-                    feats.add("FEAT_BITS64")
+                    feats.add(f"{prefix}FEAT_BITS64")
 
-    for d in unit.topo_order:
+    for d in decls:
         if isinstance(d, MessageDecl):
             if d.mask_bits > 0:
-                feats.add("FEAT_MSG_MASK")
+                feats.add(f"{prefix}FEAT_MSG_MASK")
                 if d.mask_bits > 32:
-                    feats.add("FEAT_BITS64")
+                    feats.add(f"{prefix}FEAT_BITS64")
             for f in d.fields:
                 add_typeref(f.type)
         elif isinstance(d, StructDecl):
             for f in d.fields:
                 add_typeref(f.type)
         elif isinstance(d, UnionDecl):
-            feats.add("FEAT_UNION")
+            feats.add(f"{prefix}FEAT_UNION")
             for v in d.variants:
                 if v.type is not None:
                     add_typeref(v.type)
 
-    return " | ".join(sorted(feats)) if feats else "FEAT_NONE"
+    return " | ".join(sorted(feats)) if feats else f"{prefix}FEAT_NONE"
 
 
 def _field_op_info(
     t: TypeRef, maskable: bool, sub_map: dict[str, int], sub_list: list[str]
-) -> tuple[str, int, int, int]:
+) -> tuple[str, int, int, int, int]:
     flags: list[str] = []
     if maskable:
         flags.append("detail::FL_MASKABLE")
@@ -272,8 +297,9 @@ def _field_op_info(
     sub_idx = 0
     if t.base == "bytes":
         base_op = "detail::OP_UBITS"
-        flags.append("detail::FL_BOUNDED")
+        flags.append("detail::FL_FIXED" if t.array_kind == "fixed" else "detail::FL_BOUNDED")
         param = 8
+        esz_hint = 1
     else:
         if t.array_kind == "fixed":
             flags.append("detail::FL_FIXED")
@@ -283,6 +309,7 @@ def _field_op_info(
         if t.resolved is not None:
             fqn = _fqn_cpp(t.resolved)
             if isinstance(t.resolved, EnumDecl):
+                esz_hint = _uint_bytes(t.resolved.width)
                 if t.resolved.is_varint:
                     base_op = "detail::OP_ENUM_VS" if t.resolved.is_signed else "detail::OP_ENUM_VU"
                     param = VARINT_BYTES[t.resolved.base_type]
@@ -296,6 +323,7 @@ def _field_op_info(
             else:
                 base_op = "detail::OP_NESTED"
                 param = 0
+                esz_hint = 0
                 key = f"detail::sub_ref{{ .td = &traits<{fqn}>::desc }}"
             if key not in sub_map:
                 sub_map[key] = len(sub_list)
@@ -304,16 +332,17 @@ def _field_op_info(
         else:
             b = t.base
             if b == "bool":
-                base_op, param = "detail::OP_BOOL", 1
+                base_op, param, esz_hint = "detail::OP_BOOL", 1, 1
             elif b == "float16":
-                base_op, param = "detail::OP_F16", 16
+                base_op, param, esz_hint = "detail::OP_F16", 16, 2
             elif b == "float":
-                base_op, param = "detail::OP_F32", 32
+                base_op, param, esz_hint = "detail::OP_F32", 32, 4
             elif b == "double":
-                base_op, param = "detail::OP_F64", 64
+                base_op, param, esz_hint = "detail::OP_F64", 64, 8
             elif b in VARINT_BYTES:
                 base_op = "detail::OP_VARUINT" if b.startswith("u") else "detail::OP_VARSINT"
                 param = VARINT_BYTES[b]
+                esz_hint = param
             else:
                 fp = parse_fixed_prim(b)
                 assert fp is not None
@@ -325,17 +354,43 @@ def _field_op_info(
                     "snorm": "detail::OP_SNORM",
                 }[kind]
                 param = w
+                esz_hint = 4 if kind in ("unorm", "snorm") else _uint_bytes(w)
 
-    return " | ".join([base_op, *flags]), param, sub_idx, bound
+    return " | ".join([base_op, *flags]), param, sub_idx, esz_hint, bound
+
+
+def _validate_cpp_file(sf: SchemaFile) -> None:
+    for seg in sf.package.split("."):
+        _check_cpp_ident(seg, "package segment", sf.package_loc)
+    for c in sf.consts:
+        _check_cpp_ident(c.name, "const name", c.loc)
+    for d in sf.decls:
+        _check_cpp_ident(d.name, "type name", d.loc)
+        if isinstance(d, EnumDecl):
+            for it in d.items:
+                _check_cpp_ident(it.name, f"enumerator in {d.fqn}", it.loc)
+        elif isinstance(d, (StructDecl, MessageDecl)):
+            for f in d.fields:
+                _check_cpp_ident(f.name, f"field in {d.fqn}", f.loc)
+        elif isinstance(d, UnionDecl):
+            for v in d.variants:
+                _check_cpp_ident(v.name, f"variant in {d.fqn}", v.loc)
+                if v.name in _CPP_UNION_RESERVED or f"make_{v.name}" in _CPP_UNION_RESERVED:
+                    raise BistroError(f"C++ union member collision on {v.name!r} in {d.fqn}", v.loc)
+
+
+def _header_rel_path(sf: SchemaFile) -> Path:
+    rel = sf.rel_path or Path(sf.path.name)
+    return rel.with_name(f"{rel.stem}.bistro.hpp")
 
 
 def _emit_file(
     unit: CompiledUnit,
     sf: SchemaFile,
-    unit_features_expr: str,
     decl_align: dict[str, int],
     strict_order: bool,
 ) -> str:
+    _validate_cpp_file(sf)
     file_decl_fqns = {d.fqn for d in sf.decls}
     ordered_decls = [d for d in unit.topo_order if d.fqn in file_decl_fqns]
 
@@ -348,10 +403,11 @@ def _emit_file(
         "#include <stdint.h>",
         "#include <bistro/bistro.hpp>",
     ]
-    for rel_imp, _loc in sf.imports:
-        inc = Path(rel_imp.replace("\\", "/"))
-        inc_hdr = inc.with_name(f"{inc.stem}.bistro.hpp").as_posix()
-        lines.append(f'#include "{inc_hdr}"')
+    cur_hdr_dir = _header_rel_path(sf).parent
+    for imp_path in sf.resolved_imports:
+        imp_hdr = _header_rel_path(unit.files[imp_path])
+        rel_inc = Path(os.path.relpath(imp_hdr, cur_hdr_dir)).as_posix()
+        lines.append(f'#include "{rel_inc}"')
 
     ns = _ns_cpp(sf.package)
     lines += [
@@ -360,7 +416,17 @@ def _emit_file(
         "",
     ]
     if sf.path == unit.root.path:
-        lines += [f"inline constexpr uint32_t kSchemaHash = 0x{unit.schema_hash:08X}u;", ""]
+        unit_feats = _compute_features_for_decls(unit.topo_order, prefix="bistro::")
+        lines += [
+            f"inline constexpr uint32_t kSchemaHash = 0x{unit.schema_hash:08X}u;",
+            f"inline constexpr uint32_t kUnitFeatures = {unit_feats};",
+            "",
+        ]
+
+    if sf.consts:
+        for c in sf.consts:
+            lines.append(_emit_const_cpp(c))
+        lines.append("")
 
     # Emit plain C++23 types
     for d in ordered_decls:
@@ -425,17 +491,13 @@ def _emit_file(
                         f"  [[nodiscard]] static constexpr {d.name} make_{v.name}(const {vt}& val) "
                         f"{{ return {d.name}(bistro::union_tag<Tag::{v.name}>{{}}, val); }}"
                     )
+                    lines.append(
+                        f"  [[nodiscard]] static constexpr {d.name} make_{v.name}({vt}&& val) "
+                        f"{{ return {d.name}(bistro::union_tag<Tag::{v.name}>{{}}, static_cast<{vt}&&>(val)); }}"
+                    )
             lines += ["};", ""]
 
     lines += [f"}} // namespace {ns}", "", "namespace bistro {", ""]
-
-    feat_macro_guard = [
-        "#ifdef BISTRO_FEATURES",
-        "  static constexpr uint32_t features = BISTRO_FEATURES;",
-        "#else",
-        f"  static constexpr uint32_t features = {unit_features_expr};",
-        "#endif",
-    ]
 
     # Emit bistro::enum_traits / bistro::traits specializations with compact ROM tables
     for d in ordered_decls:
@@ -464,27 +526,38 @@ def _emit_file(
             tk = "detail::TK_MESSAGE" if is_msg else "detail::TK_STRUCT"
             mask_bits = d.mask_bits if is_msg else 0
             cbz = "true" if d.can_be_zero else "false"
+            zbits_sat = min(d.zero_bits, 65535)
+            own_feats = _compute_features_for_decls(unit.reachable[d.fqn].values())
 
             sub_map: dict[str, int] = {}
             sub_list: list[str] = []
             flines: list[str] = []
             for f in d.fields:
-                op_e, param, sidx, bnd = _field_op_info(f.type, f.maskable if is_msg else False, sub_map, sub_list)
+                op_e, param, sidx, esz_h, bnd = _field_op_info(
+                    f.type, f.maskable if is_msg else False, sub_map, sub_list
+                )
                 flines.append(
-                    f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, "
+                    f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {esz_h}, "
                     f"static_cast<uint16_t>(offsetof({fqn}, {f.name})), {bnd} }},"
                 )
 
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
+                f"  static_assert(sizeof({fqn}) <= UINT16_MAX, "
+                '"bistro: type exceeds 65535-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 f"  static constexpr bool is_message = {'true' if is_msg else 'false'};",
                 f"  static constexpr bool can_be_zero = {cbz};",
                 f"  static constexpr size_t mask_bits = {mask_bits};",
                 f"  static constexpr size_t max_bits = {d.max_bits};",
                 f"  static constexpr size_t max_bytes = {max_bytes(d.max_bits)};",
-                *feat_macro_guard,
+                f"  static constexpr uint32_t own_features = {own_feats};",
+                "#ifdef BISTRO_FEATURES",
+                "  static constexpr uint32_t features = BISTRO_FEATURES;",
+                "#else",
+                "  static constexpr uint32_t features = own_features;",
+                "#endif",
             ]
             if flines:
                 lines.append("  static inline constexpr detail::field_desc fields[] = {")
@@ -506,31 +579,39 @@ def _emit_file(
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
                 f"{tk}, {mask_bits}, {len(d.fields)}, detail::pack_align_flags(alignof({fqn}), {cbz}), "
-                f"sizeof({fqn}), 0, {fptr}, {sptr} }};",
+                f"static_cast<uint16_t>(sizeof({fqn})), {zbits_sat}, {fptr}, {sptr} }};",
                 "};",
                 "",
             ]
         elif isinstance(d, UnionDecl):
+            own_feats = _compute_features_for_decls(unit.reachable[d.fqn].values())
             sub_map = {}
             sub_list = []
             flines = []
             for v in d.variants:
                 if v.type is None:
-                    flines.append("    { detail::OP_UNIT, 0, 0, 0, 0 },")
+                    flines.append("    { detail::OP_UNIT, 0, 0, 0, 0, 0 },")
                 else:
-                    op_e, param, sidx, bnd = _field_op_info(v.type, False, sub_map, sub_list)
-                    flines.append(f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, 0, {bnd} }},")
+                    op_e, param, sidx, esz_h, bnd = _field_op_info(v.type, False, sub_map, sub_list)
+                    flines.append(f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {esz_h}, 0, {bnd} }},")
 
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
+                f"  static_assert(sizeof({fqn}) <= UINT16_MAX, "
+                '"bistro: type exceeds 65535-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 "  static constexpr bool is_union = true;",
                 f"  static constexpr size_t tag_bits = {d.tag_bits};",
                 f"  static constexpr size_t max_bits = {d.max_bits};",
                 f"  static constexpr size_t max_bytes = {max_bytes(d.max_bits)};",
                 f"  using tag_type = {fqn}::Tag;",
-                *feat_macro_guard,
+                f"  static constexpr uint32_t own_features = {own_feats};",
+                "#ifdef BISTRO_FEATURES",
+                "  static constexpr uint32_t features = BISTRO_FEATURES;",
+                "#else",
+                "  static constexpr uint32_t features = own_features;",
+                "#endif",
                 "  static inline constexpr detail::field_desc fields[] = {",
                 *flines,
                 "  };",
@@ -547,7 +628,7 @@ def _emit_file(
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
                 f"detail::TK_UNION, {d.tag_bits}, {len(d.variants)}, detail::pack_align_flags(alignof({fqn}), false), "
-                f"sizeof({fqn}), detail::union_access::tag_offset<{fqn}::base_type>(), fields, {sptr} }};",
+                f"static_cast<uint16_t>(sizeof({fqn})), detail::union_access::tag_offset<{fqn}::base_type>(), fields, {sptr} }};",
                 "};",
                 "",
             ]
@@ -557,16 +638,10 @@ def _emit_file(
 
 
 def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = False) -> list[Path]:
-    unit_features_expr = _compute_unit_features(unit)
     decl_align = _compute_decl_alignments(unit)
     written: list[Path] = []
     for sf in unit.files.values():
-        rel = sf.rel_path or Path(sf.path.name)
-        out_path = out_dir / rel.with_name(f"{rel.stem}.bistro.hpp")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            _emit_file(unit, sf, unit_features_expr, decl_align, strict_order),
-            encoding="utf-8",
-        )
+        out_path = out_dir / _header_rel_path(sf)
+        write_if_changed(out_path, _emit_file(unit, sf, decl_align, strict_order))
         written.append(out_path)
     return written

@@ -1,6 +1,8 @@
 syntax = "bistro1";
 package bist.common;
 
+const MAC_LEN = 4;
+
 // 3D normalized acceleration vector
 struct AccelVec {
   snorm10 x;
@@ -9,6 +11,10 @@ struct AccelVec {
 }
 
 struct EmptyStruct {
+}
+
+struct OneBitStruct {
+  bool flag;
 }
 
 message EmptyMessage {

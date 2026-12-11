@@ -50,6 +50,7 @@ public ref struct BitWriter
     }
 
     /// Writes the lowest <paramref name="count"/> bits (0..64) of <paramref name="value"/>, LSB-first.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError WriteBits(ulong value, int count)
     {
         if ((uint)count > 64u)
@@ -68,15 +69,18 @@ public ref struct BitWriter
         return WriteBits56(value, count);
     }
 
-    public BistroError WriteBool(bool value) => WriteBits(value ? 1UL : 0UL, 1);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError WriteBool(bool value) => WriteBits56(value ? 1UL : 0UL, 1);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError WriteUBits(ulong value, int width)
     {
-        if (width < 1 || width > 64 || (width < 64 && value >= (1UL << width)))
+        if (width < 1 || width > 64 || (width < 64 && (value >> width) != 0))
             return BistroError.OutOfRange;
         return WriteBits(value, width);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError WriteSBits(long value, int width)
     {
         if (width < 2 || width > 64)
@@ -92,25 +96,14 @@ public ref struct BitWriter
 
     public BistroError WriteVarUInt(ulong value, int maxBytes)
     {
-        if (maxBytes < 8 && value >= (1UL << (8 * maxBytes)))
+        if (maxBytes < 8 && (value >> (8 * maxBytes)) != 0)
             return BistroError.OutOfRange;
 
-        int k = 0;
-        while (k + 1 < maxBytes && value >= (1UL << (8 * (k + 1))))
-            k++;
-
-        if (k > 0)
-        {
-            var err = WriteBits((1UL << k) - 1UL, k);
-            if (err != BistroError.Ok)
-                return err;
-        }
-        if (k + 1 < maxBytes)
-        {
-            var err = WriteBits(0UL, 1);
-            if (err != BistroError.Ok)
-                return err;
-        }
+        int k = BitCodec.VarUIntByteIndex(value);
+        int pbits = (k + 1 < maxBytes) ? (k + 1) : (maxBytes - 1);
+        var err = WriteBits56((1UL << k) - 1UL, pbits);
+        if (err != BistroError.Ok)
+            return err;
         return WriteBits(value, 8 * (k + 1));
     }
 
@@ -126,24 +119,27 @@ public ref struct BitWriter
         return WriteVarUInt(BitCodec.ZigZagEncode(value, maxBytes), maxBytes);
     }
 
-    public BistroError WriteFloat16(Half value) => WriteBits(BitConverter.HalfToUInt16Bits(value), 16);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError WriteFloat16(Half value) => WriteBits56(BitConverter.HalfToUInt16Bits(value), 16);
 
-    public BistroError WriteFloat32(float value) => WriteBits(BitConverter.SingleToUInt32Bits(value), 32);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError WriteFloat32(float value) => WriteBits56(BitConverter.SingleToUInt32Bits(value), 32);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError WriteFloat64(double value) => WriteBits(BitConverter.DoubleToUInt64Bits(value), 64);
 
     public BistroError WriteUNorm(float value, int width)
     {
         if (width < 2 || width > 24 || !BitCodec.TryQuantizeUNorm(value, width, out uint q))
             return BistroError.OutOfRange;
-        return WriteBits(q, width);
+        return WriteBits56(q, width);
     }
 
     public BistroError WriteSNorm(float value, int width)
     {
         if (width < 2 || width > 24 || !BitCodec.TryQuantizeSNorm(value, width, out int q))
             return BistroError.OutOfRange;
-        return WriteBits(unchecked((ulong)(long)q), width);
+        return WriteBits56(unchecked((ulong)(long)q), width);
     }
 
     public BistroError WriteBytes(scoped ReadOnlySpan<byte> data, int maxLen, int lenBits, int lenOffset)
@@ -153,15 +149,38 @@ public ref struct BitWriter
             return BistroError.OutOfRange;
         if (lenBits > 0)
         {
-            var err = WriteBits((ulong)(n - lenOffset), lenBits);
+            var err = WriteBits56((ulong)(n - lenOffset), lenBits);
             if (err != BistroError.Ok)
                 return err;
         }
+        if (_overflow)
+            return BistroError.BufferTooSmall;
+        if (n == 0)
+            return BistroError.Ok;
+
+        int avail = _dest.Length - _pos;
+        if (_accBits == 0)
+        {
+            if (avail < n)
+            {
+                _overflow = true;
+                return BistroError.BufferTooSmall;
+            }
+            data.CopyTo(_dest.Slice(_pos, n));
+            _pos += n;
+            return BistroError.Ok;
+        }
+
+        if (avail <= n)
+        {
+            _overflow = true;
+            return BistroError.BufferTooSmall;
+        }
         for (int i = 0; i < n; i++)
         {
-            var err = WriteBits(data[i], 8);
-            if (err != BistroError.Ok)
-                return err;
+            _acc |= (ulong)data[i] << _accBits;
+            _dest[_pos++] = (byte)(_acc & 0xFFUL);
+            _acc >>= 8;
         }
         return BistroError.Ok;
     }

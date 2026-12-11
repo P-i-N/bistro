@@ -3,6 +3,9 @@ package bist.commands;
 
 import "common.bistro";
 
+const MAX_VALUES = 16;
+const MAX_RAW_BYTES = 8;
+
 enum Command : ubits3 {
   NOP = 0;
   HALT = 1;
@@ -24,11 +27,10 @@ message WeaponStatus {
   uint8 shot_counter;
   optional bist.common.AccelVec accel;
   unorm4 battery;
-  bool charging;
   uint8 ammo;
-  ubits16 flags;
+  ubits16 flags; // bit 0: charging, ...
   uint16 last_shot_delta;
-  ubits4[..16] values;
+  ubits4[..MAX_VALUES] values;
 }
 
 union Packet {
@@ -56,7 +58,8 @@ message KitchenSink {
   snorm5 s5;
   unorm24 u24;
   snorm24 s24;
-  bytes[..8] raw;
+  bytes[..MAX_RAW_BYTES] raw;
+  bytes[bist.common.MAC_LEN] mac;
   ubits3[4] fixed_arr;
   optional ubits4[..4] opt_arr;
   optional Packet opt_pkt;
@@ -71,6 +74,14 @@ message KitchenSink {
 message NonZeroMessage {
   Packet required_pkt;
   uint8 tag_id;
+}
+
+message UnmaskedMessage {
+  bist.common.EmptyStruct empty_s;
+  bist.common.OneBitStruct one_b;
+  optional uint32 opt_u32;
+  ubits4[..1] opt_like;
+  bool flag;
 }
 
 message CompoundArrays {
