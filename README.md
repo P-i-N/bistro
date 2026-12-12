@@ -10,7 +10,7 @@ Write one `.bistro` schema. Compile it with a single zero-dependency Python scri
 * **Strict canonical wire format** — rejects out-of-range values on encode and non-zero end padding, invalid enums, invalid tags, invalid lengths, and non-canonical varints on decode.
 * **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.1 KB Flash for a single command on Arm Cortex-M4F.
 
-See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification.
+See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** directly in your browser.
 
 ---
 
@@ -32,9 +32,9 @@ On the `sensor.node.Packet` schema below, BISTRO keeps a full command inside a s
 
 ## Interactive Playground
 
-Open [`tools/playground.html`](tools/playground.html) directly in any browser (single self-contained HTML file, works offline, zero build step) to edit `.bistro` schemas live, encode JavaScript instances, decode raw hex captures, compare `Auto` vs. `Force Mode 0`, and inspect every bit and zero-suppression mask interactively:
+Try it live at **[p-i-n.github.io/bistro](https://p-i-n.github.io/bistro/)**, or open [`tools/playground.html`](tools/playground.html) directly in any browser (single self-contained HTML file, works offline, zero build step) to edit `.bistro` schemas live, encode JavaScript instances, decode raw hex captures, compare `Auto` vs. `Force Mode 0`, and inspect every bit and zero-suppression mask interactively:
 
-![BISTRO interactive bit-stream playground](docs/playground.png)
+[![BISTRO interactive bit-stream playground](docs/playground.png)](https://p-i-n.github.io/bistro/)
 
 ---
 
