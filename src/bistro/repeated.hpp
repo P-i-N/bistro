@@ -17,7 +17,7 @@ namespace bistro {
 template <typename T, size_t N>
 struct repeated
 {
-	static_assert( N >= 1, "bistro::repeated capacity must be >= 1" );
+	static_assert( N >= 1 && N <= detail::kMaxArrayBound, "bistro::repeated capacity must be in 1..254" );
 	static constexpr size_t max_size = N;
 
 	constexpr repeated() noexcept( std::is_nothrow_default_constructible_v<T> ) = default;
@@ -129,7 +129,7 @@ struct repeated
 	}
 
 protected:
-	using count_type = detail::count_type_t<N>;
+	using count_type = uint8_t;
 
 	std::array<T, N> _items{};
 	count_type _count = 0;

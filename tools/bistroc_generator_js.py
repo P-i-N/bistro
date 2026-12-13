@@ -1085,7 +1085,6 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
             lines += ["});", ""]
         elif isinstance(d, (StructDecl, MessageDecl)):
             is_msg = isinstance(d, MessageDecl) and d.mask_bits > 0
-            big_mask = is_msg and isinstance(d, MessageDecl) and d.mask_bits > 30
             lines += [
                 f"export class {d.name} {{",
                 f"  static SCHEMA_HASH = 0x{d.schema_hash:08X};",
@@ -1109,14 +1108,11 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                 lines.append(f"  _isZero() {{ return {cond}; }}")
             lines.append("")
 
-            # _selectMode for maskable messages
+            # _selectMode for maskable messages (M <= 32 -> 32-bit unsigned bitwise ops)
             if is_msg:
                 assert isinstance(d, MessageDecl)
                 lines.append("  _selectMode() {")
-                if big_mask:
-                    lines.append("    let mask = 0n;")
-                else:
-                    lines.append("    let mask = 0;")
+                lines.append("    let mask = 0;")
                 if d.mask_bits > 1:
                     lines.append("    let saved = 0;")
                 for f in d.fields:
@@ -1130,10 +1126,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                         lines.append(f"    if ({zcond}) {{")
                         lines.append(f"      saved += {f.zero_bits};")
                         lines.append("    } else {")
-                        if big_mask:
-                            lines.append(f"      mask |= 1n << {f.mask_index}n;")
-                        else:
-                            lines.append(f"      mask |= 1 << {f.mask_index};")
+                        lines.append(f"      mask = (mask | (1 << {f.mask_index})) >>> 0;")
                         if f.masked_nonzero_savings:
                             lines.append(f"      saved += {f.masked_nonzero_savings};")
                         lines.append("    }")
@@ -1153,24 +1146,14 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                 lines.append("    const [_masked, _mask] = this._selectMode();")
                 lines.append("    w.writeBits(_masked ? 1 : 0, 1);")
                 if d.mask_bits > 1:
-                    if big_mask:
-                        lines.append(f"    if (_masked) w.writeBitsBig(_mask, {d.mask_bits});")
-                    else:
-                        lines.append(f"    if (_masked) w.writeBits(_mask, {d.mask_bits});")
-                if big_mask:
-                    full_mask = (1 << d.mask_bits) - 1
-                    lines.append(f"    const _eff = _masked ? _mask : {full_mask}n;")
-                else:
-                    lines.append("    const _eff = _masked ? _mask : -1;")
+                    lines.append(f"    if (_masked) w.writeBits(_mask, {d.mask_bits});")
+                lines.append("    const _eff = _masked ? _mask : 0xFFFFFFFF;")
                 for f in d.fields:
                     if not f.maskable:
                         _emit_write_field_js(f.type, f"this.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
                     else:
                         assert f.mask_index is not None
-                        if big_mask:
-                            lines.append(f"    if (((_eff >> {f.mask_index}n) & 1n) !== 0n) {{")
-                        else:
-                            lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
+                        lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
                         _emit_write_field_js(f.type, f"this.{f.name}", "_masked", sf, fbd, imp_alias, lines, "      ")
                         lines.append("    }")
             lines += ["  }", ""]
@@ -1187,21 +1170,15 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                 assert isinstance(d, MessageDecl)
                 lines.append("    const _masked = r.readBits(1) !== 0;")
                 if d.mask_bits == 1:
-                    lines.append("    const _eff = _masked ? 0 : -1;")
-                elif big_mask:
-                    full_mask = (1 << d.mask_bits) - 1
-                    lines.append(f"    const _eff = _masked ? r.readBitsBig({d.mask_bits}) : {full_mask}n;")
+                    lines.append("    const _eff = _masked ? 0 : 0xFFFFFFFF;")
                 else:
-                    lines.append(f"    const _eff = _masked ? r.readBits({d.mask_bits}) : -1;")
+                    lines.append(f"    const _eff = _masked ? r.readBits({d.mask_bits}) : 0xFFFFFFFF;")
                 for f in d.fields:
                     if not f.maskable:
                         _emit_read_field_js(f.type, f"obj.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
                     else:
                         assert f.mask_index is not None
-                        if big_mask:
-                            lines.append(f"    if (((_eff >> {f.mask_index}n) & 1n) !== 0n) {{")
-                        else:
-                            lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
+                        lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
                         _emit_read_field_js(f.type, f"obj.{f.name}", "_masked", sf, fbd, imp_alias, lines, "      ")
                         lines.append("    }")
             lines += [

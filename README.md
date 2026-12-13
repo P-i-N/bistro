@@ -5,10 +5,10 @@
 Write one `.bistro` schema. Compile it with a single zero-dependency Python script into bit-identical, strict codecs for **C++23**, **C# (.NET 8+)**, **JavaScript (ESM)**, and **Python 3.11+**.
 
 * **2.6x–3.7x smaller than Protobuf** (and 9x–31x smaller than minified JSON) on real command and telemetry packets.
-* **Compile-time bit & byte bounds (`MaxBits` / `MaxBytes`)** for every type — stack-allocate exact buffers with zero heap activity.
-* **Adaptive zero-suppression** — `message` automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter.
+* **Compile-time bit & byte bounds (`MaxBits <= 2032` / `MaxBytes <= 254`)** for every type — fits a 1-byte length prefix or a single 254-byte COBS block (`<= 256` B framed), with exact stack buffers and zero heap activity.
+* **Adaptive zero-suppression** — `message` (`<= 32` fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter.
 * **Strict canonical wire format** — rejects out-of-range values on encode and non-zero end padding, invalid enums, invalid tags, invalid lengths, and non-canonical varints on decode.
-* **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.1 KB Flash for a single command on Arm Cortex-M4F.
+* **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.5 KB Flash for a single command (`encode` + `decode`, ~0.8 KB single-direction) on Arm Cortex-M4F / Cortex-M0+.
 
 See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** directly in your browser.
 
@@ -45,11 +45,11 @@ BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evol
 | Aspect | Protobuf (proto3) | BISTRO (v1) |
 | :--- | :--- | :--- |
 | **Schema matching** | Per-field tags, wire types, and unknown-field skipping on every message. | **Matching schemas on both ends** (no field numbers or wire tags). Verified out-of-band via a deterministic 32-bit `SchemaHash` over the canonical AST. |
-| **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** with zero alignment padding between fields or nested types. |
-| **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, always inline) vs. **`message`** (1-bit header choosing full Mode `0` or masked Mode `1` only when strictly shorter). |
+| **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
+| **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter). |
 | **Numeric types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Arbitrary fixed bit-widths (`ubits1..64`, `sbits2..64`), normalized floats (`unorm2..24`, `snorm2..24`), `float16`, and **prefix varints** (`uint16`: 9/17b, `uint32`: 9..35b, `uint64`: 9..71b). |
-| **Bounds & buffers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, fixed (`T[N]`, `bytes[N]`), and bounded (`T[..Max]`, `bytes[..Max]`) lengths live in `.bistro`, giving exact `MaxBits` / `MaxBytes` for every type. |
-| **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
+| **Bounds & buffers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, fixed (`T[N]`, `bytes[N]`), and bounded (`T[..Max]`, `bytes[..Max]`) lengths (`1..254`) live in `.bistro`, giving exact `MaxBits` / `MaxBytes <= 254` for every type. |
+| **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
 | **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict canonical wire format:** rejects out-of-range values on encode and rejects non-zero padding, invalid enums, tags, lengths, and non-canonical varints on decode. |
 
 ---
@@ -151,7 +151,7 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
 
 ### C++23 (`src/bistro/`)
 
-Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.1 KB Flash for a single command on Arm Cortex-M4F; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` reorders struct fields by descending alignment to eliminate RAM padding without affecting wire order; pass `--strict-order` to keep `.bistro` field order.
+Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact 6-byte `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.5 KB Flash for a single command `encode` + `decode`, or ~0.8 KB single-direction on Arm Cortex-M4F / Cortex-M0+; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` reorders struct fields by descending alignment to eliminate RAM padding without affecting wire order; pass `--strict-order` to keep `.bistro` field order.
 
 ```cpp
 #include "sensor_node.bistro.hpp"

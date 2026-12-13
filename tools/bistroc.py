@@ -702,7 +702,11 @@ def _compute_rel_path(path: Path, root_dir: Path, include_dirs: list[Path]) -> P
     return Path(path.name)
 
 
-MAX_ARRAY_BOUND = 65535
+MAX_PACKET_BYTES = 254
+MAX_PACKET_BITS = MAX_PACKET_BYTES * 8  # 2032
+MAX_FIELDS = 32
+MAX_UNION_VARIANTS = 255
+MAX_ARRAY_BOUND = 254
 
 
 def _resolve_symbol(
@@ -978,10 +982,10 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 if not d.has_zero:
                     raise BistroError(f"Enum {d.fqn} must define an enumerator with value 0", d.loc)
             elif isinstance(d, (StructDecl, MessageDecl)):
-                if isinstance(d, MessageDecl) and len(d.fields) > 64:
-                    raise BistroError(f"Message {d.fqn} has {len(d.fields)} fields (max 64)", d.loc)
-                if isinstance(d, StructDecl) and len(d.fields) > 255:
-                    raise BistroError(f"Struct {d.fqn} has {len(d.fields)} fields (max 255)", d.loc)
+                if isinstance(d, MessageDecl) and len(d.fields) > MAX_FIELDS:
+                    raise BistroError(f"Message {d.fqn} has {len(d.fields)} fields (max {MAX_FIELDS})", d.loc)
+                if isinstance(d, StructDecl) and len(d.fields) > MAX_FIELDS:
+                    raise BistroError(f"Struct {d.fqn} has {len(d.fields)} fields (max {MAX_FIELDS})", d.loc)
                 seen_fields: set[str] = set()
                 for f in d.fields:
                     if f.name in seen_fields:
@@ -993,8 +997,8 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             elif isinstance(d, UnionDecl):
                 if not d.variants:
                     raise BistroError(f"Union {d.fqn} must have at least 1 variant", d.loc)
-                if len(d.variants) > 255:
-                    raise BistroError(f"Union {d.fqn} has {len(d.variants)} variants (max 255)", d.loc)
+                if len(d.variants) > MAX_UNION_VARIANTS:
+                    raise BistroError(f"Union {d.fqn} has {len(d.variants)} variants (max {MAX_UNION_VARIANTS})", d.loc)
                 seen_vars: set[str] = set()
                 for v in d.variants:
                     if v.name in seen_vars:
@@ -1079,6 +1083,14 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
         elif isinstance(d, UnionDecl):
             d.tag_bits = ceil_log2(len(d.variants))
             d.max_bits = d.tag_bits + max((type_max_bits(v.type) if v.type else 0) for v in d.variants)
+
+        if isinstance(d, (StructDecl, MessageDecl, UnionDecl)) and d.max_bits > MAX_PACKET_BITS:
+            kind_name = type(d).__name__.removesuffix("Decl")
+            raise BistroError(
+                f"{kind_name} {d.fqn} max wire size is {max_bytes(d.max_bits)} bytes ({d.max_bits} bits), "
+                f"exceeding the {MAX_PACKET_BYTES}-byte ({MAX_PACKET_BITS}-bit) packet limit",
+                d.loc,
+            )
 
         closure: dict[str, Decl] = {d.fqn: d}
         for dep in deps_of(d):

@@ -241,7 +241,12 @@ template <typename T>
 	       !is_one_of<std::remove_cv_t<T>, bool, char, wchar_t, char8_t, char16_t, char32_t>;
 }
 
-/// Smallest unsigned integer type that holds counts `0..N`.
+inline constexpr size_t kMaxPacketBytes = 254u;
+inline constexpr size_t kMaxPacketBits  = kMaxPacketBytes * 8u;
+inline constexpr size_t kMaxFields      = 32u;
+inline constexpr size_t kMaxArrayBound  = 254u;
+
+/// Smallest unsigned integer type that holds counts `0..N` (`uint8_t` for BISTRO v1 bounds `1..254`).
 template <size_t N>
 using count_type_t = std::conditional_t<N <= 255, uint8_t, std::conditional_t<N <= 65535, uint16_t, size_t>>;
 

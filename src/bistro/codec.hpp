@@ -102,34 +102,48 @@ union sub_ref
 	enum_valid_fn fn;
 };
 
-/// 8-byte ROM descriptor for one struct/message field or union variant.
-/// Note: `bytes[N]` / `bytes[..Max]` use `OP_UBITS | FL_FIXED` / `FL_BOUNDED` (`param = 8`, `esz_hint = 1`).
+/// 6-byte ROM descriptor for one struct/message field or union variant.
+/// Note: `bytes[N]` / `bytes[..Max]` use `OP_UBITS | FL_FIXED` / `FL_BOUNDED` (`param = 8`, `esz = 1`).
 struct field_desc
 {
-	uint8_t op;       // op_kind | FL_*
-	uint8_t param;    // bit width W (1..64) or varint max_bytes (2, 4, 8)
-	uint8_t sub_idx;  // index into type_desc::subs
-	uint8_t esz_hint; // scalar element byte size (1, 2, 4, 8), or 0 for OP_UNIT / OP_NESTED
-	uint16_t offset;  // byte offset in parent struct (0 for union variants)
-	uint16_t bound;   // N for fixed_array / bytes[N], Max for bounded_array / bytes[..Max]
+	uint8_t op;          // op_kind | FL_*
+	uint8_t param;       // bit width W (1..64) or varint max_bytes (2, 4, 8)
+	uint8_t sub_idx;     // index into type_desc::subs
+	uint8_t bound;       // N for fixed_array / bytes[N], Max for bounded_array / bytes[..Max] (1..254)
+	uint16_t offset_esz; // bits 0..11: byte offset (0..4095); bits 12..15: scalar element byte size (0,1,2,4,8)
+
+	[[nodiscard]] constexpr uint16_t offset() const noexcept { return static_cast<uint16_t>( offset_esz & 0x0FFFu ); }
+	[[nodiscard]] constexpr uint8_t esz_hint() const noexcept { return static_cast<uint8_t>( offset_esz >> 12u ); }
 };
+
+static_assert( sizeof( field_desc ) == 6, "bistro: field_desc must pack into 6 bytes" );
+
+[[nodiscard]] constexpr uint16_t pack_offset_esz( size_t offset, uint8_t esz ) noexcept
+{
+	return static_cast<uint16_t>( ( offset & 0x0FFFu ) | ( static_cast<size_t>( esz ) << 12u ) );
+}
 
 /// Compact ROM descriptor for a `struct`, `message`, or `union`.
 struct type_desc
 {
 	uint8_t kind;         // TK_STRUCT / TK_MESSAGE / TK_UNION
-	uint8_t meta_bits;    // mask_bits (message) or tag_bits (union)
-	uint8_t count;        // field or variant count
-	uint8_t align_flags;  // bit 0: can_be_zero; bits 1..7: alignof(T)
-	uint16_t sizeof_t;    // sizeof(T)
-	uint16_t tag_or_zero; // union: Tag byte offset; struct/message: saturated zero_bits
+	uint8_t meta_bits;    // mask_bits (0..32) or tag_bits (0..8)
+	uint8_t count;        // field count (0..32) or variant count (1..255)
+	uint8_t max_bytes;    // max wire bytes (0..254)
+	uint16_t size_flags;  // bits 0..11: sizeof(T) (0..4095); bit 12: can_be_zero; bits 13..15: log2(alignof(T))
+	uint16_t tag_or_zero; // union: Tag byte offset; struct/message: exact zero_bits (0..2032)
 	const field_desc* fields;
 	const sub_ref* subs;
+
+	[[nodiscard]] constexpr uint16_t sizeof_t() const noexcept { return static_cast<uint16_t>( size_flags & 0x0FFFu ); }
+	[[nodiscard]] constexpr bool can_be_zero() const noexcept { return ( size_flags & 0x1000u ) != 0; }
+	[[nodiscard]] constexpr size_t align_t() const noexcept { return size_t{ 1 } << ( size_flags >> 13u ); }
 };
 
-[[nodiscard]] constexpr uint8_t pack_align_flags( size_t align_t, bool can_be_zero ) noexcept
+[[nodiscard]] constexpr uint16_t pack_size_flags( size_t sz, size_t align_t, bool can_be_zero ) noexcept
 {
-	return static_cast<uint8_t>( ( align_t << 1u ) | ( can_be_zero ? 1u : 0u ) );
+	const auto log2_a = static_cast<unsigned>( std::bit_width( align_t ) - 1 );
+	return static_cast<uint16_t>( ( sz & 0x0FFFu ) | ( can_be_zero ? 0x1000u : 0u ) | ( log2_a << 13u ) );
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -181,29 +195,23 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 
 [[nodiscard]] inline size_t elem_size( const type_desc& td, const field_desc& fd ) noexcept
 {
-	return ( ( fd.op & 0x0Fu ) == OP_NESTED ) ? td.subs[fd.sub_idx].td->sizeof_t : fd.esz_hint;
+	return ( ( fd.op & 0x0Fu ) == OP_NESTED ) ? td.subs[fd.sub_idx].td->sizeof_t() : fd.esz_hint();
 }
 
 [[nodiscard]] inline size_t elem_align( const type_desc& td, const field_desc& fd ) noexcept
 {
 	const uint8_t kind = fd.op & 0x0Fu;
 	if ( kind == OP_NESTED )
-		return static_cast<size_t>( td.subs[fd.sub_idx].td->align_flags >> 1u );
+		return td.subs[fd.sub_idx].td->align_t();
 	if ( kind == OP_F64 )
 		return alignof( double );
-	switch ( fd.esz_hint )
+	switch ( fd.esz_hint() )
 	{
 		case 2: return alignof( uint16_t );
 		case 4: return alignof( uint32_t );
 		case 8: return alignof( uint64_t );
 		default: return 1;
 	}
-}
-
-[[nodiscard]] inline size_t seq_count_offset( size_t esz, uint16_t max_n ) noexcept
-{
-	const size_t raw = esz * max_n;
-	return max_n <= 255u ? raw : ( ( raw + 1u ) & ~size_t{ 1 } );
 }
 
 [[nodiscard]] inline size_t optional_flag_offset( const type_desc& td, const field_desc& fd ) noexcept
@@ -215,27 +223,227 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 	if ( ( flags & FL_BOUNDED ) != 0 )
 	{
 		const size_t ealign = elem_align( td, fd );
-		const size_t c_off = seq_count_offset( esz, fd.bound );
-		const size_t c_sz = fd.bound <= 255u ? 1u : 2u;
-		const size_t c_align = fd.bound <= 255u ? 1u : alignof( uint16_t );
-		const size_t align = ealign > c_align ? ealign : c_align;
-		return ( c_off + c_sz + align - 1u ) & ~( align - 1u );
+		return ( esz * fd.bound + 1u + ealign - 1u ) & ~( ealign - 1u );
 	}
 	return esz;
 }
 
-[[nodiscard]] inline size_t get_seq_count( const uint8_t* ptr, size_t c_off, uint16_t max_n ) noexcept
-{
-	return max_n <= 255u ? ptr[c_off] : static_cast<size_t>( load_le( ptr + c_off, 2 ) );
-}
+////////////////////////////////////////////////////////////////////////////////
 
-inline void set_seq_count( uint8_t* ptr, size_t c_off, uint16_t max_n, size_t cnt ) noexcept
+/// Compact sticky-overflow LSB-first bit writer (`cap <= 255` since valid packets are `<= 254` bytes).
+/// Eliminates per-field `BUFFER_TOO_SMALL` branches and requires zero stack scratch buffer.
+struct fast_writer
 {
-	if ( max_n <= 255u )
-		ptr[c_off] = static_cast<uint8_t>( cnt );
-	else
-		store_le( ptr + c_off, 2, cnt );
-}
+	uint8_t* out;
+	uint32_t acc = 0;
+	uint8_t cap;
+	uint8_t pos = 0;
+	uint8_t acc_bits = 0;
+	bool overflow = false;
+
+	constexpr fast_writer( uint8_t* o, uint8_t c ) noexcept : out( o ), cap( c ) {}
+
+	void write_bits24( uint32_t value, uint8_t count ) noexcept
+	{
+		const uint32_t mask = ( uint32_t{ 1 } << count ) - 1u;
+		acc |= ( value & mask ) << acc_bits;
+		acc_bits = static_cast<uint8_t>( acc_bits + count );
+		while ( acc_bits >= 8u )
+		{
+			if ( pos < cap )
+				out[pos++] = static_cast<uint8_t>( acc & 0xFFu );
+			else
+				overflow = true;
+			acc >>= 8u;
+			acc_bits = static_cast<uint8_t>( acc_bits - 8u );
+		}
+	}
+
+	BISTRO_SIZE_NOINLINE void write_bits32( uint32_t value, uint8_t count ) noexcept
+	{
+		if ( count == 0u )
+			return;
+		if ( count > 24u )
+		{
+			write_bits24( value & 0xFFFFFFu, 24u );
+			write_bits24( value >> 24u, static_cast<uint8_t>( count - 24u ) );
+			return;
+		}
+		write_bits24( value, count );
+	}
+
+	void write_bits64( uint64_t value, uint8_t count ) noexcept
+	{
+		if ( count <= 32u )
+		{
+			write_bits32( static_cast<uint32_t>( value ), count );
+			return;
+		}
+		write_bits32( static_cast<uint32_t>( value ), 32u );
+		write_bits32( static_cast<uint32_t>( value >> 32u ), static_cast<uint8_t>( count - 32u ) );
+	}
+
+	void write_bytes( const uint8_t* data, size_t n ) noexcept
+	{
+		if ( n == 0u )
+			return;
+		if ( overflow || static_cast<size_t>( cap - pos ) < n )
+		{
+			overflow = true;
+			return;
+		}
+		if ( acc_bits == 0u )
+		{
+			std::memcpy( out + pos, data, n );
+			pos = static_cast<uint8_t>( pos + n );
+			return;
+		}
+		for ( size_t i = 0; i < n; ++i )
+		{
+			acc |= static_cast<uint32_t>( data[i] ) << acc_bits;
+			out[pos++] = static_cast<uint8_t>( acc & 0xFFu );
+			acc >>= 8u;
+		}
+	}
+
+	[[nodiscard]] std::expected<size_t, error> finish() noexcept
+	{
+		if ( acc_bits > 0u )
+		{
+			if ( pos < cap )
+				out[pos++] = static_cast<uint8_t>( acc & 0xFFu );
+			else
+				overflow = true;
+		}
+		if ( overflow )
+			return std::unexpected( error::BUFFER_TOO_SMALL );
+		return static_cast<size_t>( pos );
+	}
+};
+
+/// Compact sticky-EOF LSB-first bit reader eliminating per-field `std::expected` unpacking.
+struct fast_reader
+{
+	const uint8_t* in;
+	uint32_t acc = 0;
+	uint16_t cap;
+	uint16_t pos = 0;
+	uint8_t acc_bits = 0;
+	bool eof = false;
+
+	constexpr fast_reader( const uint8_t* p, uint16_t c ) noexcept : in( p ), cap( c ) {}
+
+	[[nodiscard]] uint32_t read_bits24( uint8_t count ) noexcept
+	{
+		while ( acc_bits < count && pos < cap )
+		{
+			acc |= static_cast<uint32_t>( in[pos++] ) << acc_bits;
+			acc_bits = static_cast<uint8_t>( acc_bits + 8u );
+		}
+		if ( acc_bits < count )
+		{
+			eof = true;
+			acc = 0;
+			acc_bits = 0;
+			return 0u;
+		}
+		const uint32_t out = acc & ( ( uint32_t{ 1 } << count ) - 1u );
+		acc >>= count;
+		acc_bits = static_cast<uint8_t>( acc_bits - count );
+		return out;
+	}
+
+	BISTRO_SIZE_NOINLINE [[nodiscard]] uint32_t read_bits32( uint8_t count ) noexcept
+	{
+		if ( count == 0u )
+			return 0u;
+		if ( count <= 24u )
+			return read_bits24( count );
+		const uint32_t lo = read_bits24( 24u );
+		const uint32_t hi = read_bits24( static_cast<uint8_t>( count - 24u ) );
+		return lo | ( hi << 24u );
+	}
+
+	[[nodiscard]] uint64_t read_bits64( uint8_t count ) noexcept
+	{
+		if ( count <= 32u )
+			return read_bits32( count );
+		const uint32_t lo = read_bits32( 32u );
+		const uint32_t hi = read_bits32( static_cast<uint8_t>( count - 32u ) );
+		return static_cast<uint64_t>( lo ) | ( static_cast<uint64_t>( hi ) << 32u );
+	}
+
+	[[nodiscard]] uint8_t read_varuint_k( uint8_t max_bytes ) noexcept
+	{
+		const auto max_p = static_cast<uint8_t>( max_bytes - 1u );
+		if ( acc_bits < max_p && pos < cap )
+		{
+			acc |= static_cast<uint32_t>( in[pos++] ) << acc_bits;
+			acc_bits = static_cast<uint8_t>( acc_bits + 8u );
+		}
+		const uint32_t low = acc & ( ( uint32_t{ 1 } << max_p ) - 1u );
+		const auto k = static_cast<uint8_t>( std::countr_one( low ) );
+		const auto consume = static_cast<uint8_t>( ( k < max_p ) ? ( k + 1u ) : max_p );
+		if ( acc_bits < consume )
+		{
+			eof = true;
+			acc = 0;
+			acc_bits = 0;
+			return 0u;
+		}
+		acc >>= consume;
+		acc_bits = static_cast<uint8_t>( acc_bits - consume );
+		return k;
+	}
+
+	void read_bytes( uint8_t* dest, size_t n ) noexcept
+	{
+		if ( n == 0u )
+			return;
+		const size_t avail = static_cast<size_t>( cap - pos ) + ( acc_bits >> 3u );
+		if ( eof || avail < n )
+		{
+			eof = true;
+			return;
+		}
+		if ( ( acc_bits & 7u ) == 0u )
+		{
+			size_t i = 0;
+			while ( acc_bits > 0u && i < n )
+			{
+				dest[i++] = static_cast<uint8_t>( acc & 0xFFu );
+				acc >>= 8u;
+				acc_bits = static_cast<uint8_t>( acc_bits - 8u );
+			}
+			const size_t tail = n - i;
+			if ( tail > 0u )
+			{
+				std::memcpy( dest + i, in + pos, tail );
+				pos = static_cast<uint16_t>( pos + tail );
+			}
+			return;
+		}
+		for ( size_t i = 0; i < n; ++i )
+		{
+			if ( acc_bits < 8u )
+			{
+				acc |= static_cast<uint32_t>( in[pos++] ) << acc_bits;
+				acc_bits = static_cast<uint8_t>( acc_bits + 8u );
+			}
+			dest[i] = static_cast<uint8_t>( acc & 0xFFu );
+			acc >>= 8u;
+			acc_bits = static_cast<uint8_t>( acc_bits - 8u );
+		}
+	}
+
+	[[nodiscard]] std::expected<size_t, error> finish() const noexcept
+	{
+		const auto rem = static_cast<uint8_t>( acc_bits & 7u );
+		if ( rem != 0u && ( acc & ( ( uint32_t{ 1 } << rem ) - 1u ) ) != 0u )
+			return std::unexpected( error::INVALID_PADDING );
+		return static_cast<size_t>( pos - ( ( acc_bits - rem ) >> 3u ) );
+	}
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -257,30 +465,25 @@ struct engine
 	{
 		if constexpr ( ( F & FEAT_NESTED ) != 0 )
 			if ( ( fd.op & 0x0Fu ) == OP_NESTED )
-				return td.subs[fd.sub_idx].td->sizeof_t;
+				return td.subs[fd.sub_idx].td->sizeof_t();
 		static_cast<void>( td );
-		return fd.esz_hint;
+		return fd.esz_hint();
 	}
 
-	static bool write_u( bit_writer& w, uint64_t v, uint8_t count ) noexcept
+	static void write_u( fast_writer& w, uint64_t v, uint8_t count ) noexcept
 	{
 		if constexpr ( !Has64 )
-			return w.write_bits32( static_cast<uint32_t>( v ), count );
+			w.write_bits32( static_cast<uint32_t>( v ), count );
 		else
-			return w.write_bits( v, count );
+			w.write_bits64( v, count );
 	}
 
-	static std::expected<uint64_t, error> read_u( bit_reader& r, uint8_t count ) noexcept
+	[[nodiscard]] static uint64_t read_u( fast_reader& r, uint8_t count ) noexcept
 	{
 		if constexpr ( !Has64 )
-		{
-			const auto res = r.read_bits32( count );
-			return res ? std::expected<uint64_t, error>( *res ) : std::unexpected( res.error() );
-		}
+			return r.read_bits32( count );
 		else
-		{
-			return r.read_bits( count );
-		}
+			return r.read_bits64( count );
 	}
 
 	[[nodiscard]] static bool is_zero_base( const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p ) noexcept
@@ -320,11 +523,11 @@ struct engine
 		const size_t esz = elem_sz( td, fd );
 		if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 			if ( ( flags & FL_BOUNDED ) != 0 )
-				return get_seq_count( p, seq_count_offset( esz, fd.bound ), fd.bound ) == 0;
+				return p[esz * fd.bound] == 0;
 		if constexpr ( ( F & FEAT_FIXED ) != 0 )
 			if ( ( flags & FL_FIXED ) != 0 )
 			{
-				for ( uint16_t i = 0; i < fd.bound; ++i )
+				for ( uint8_t i = 0; i < fd.bound; ++i )
 					if ( !is_zero_base( td, fd, esz, p + i * esz ) )
 						return false;
 				return true;
@@ -334,13 +537,13 @@ struct engine
 
 	BISTRO_SIZE_NOINLINE [[nodiscard]] static bool is_zero_type( const type_desc& td, const uint8_t* obj ) noexcept
 	{
-		if ( ( td.align_flags & 1u ) == 0 )
+		if ( !td.can_be_zero() )
 			return false;
 		if constexpr ( ( F & FEAT_UNION ) != 0 )
 			if ( td.kind == TK_UNION )
 				return false;
 		for ( uint8_t i = 0; i < td.count; ++i )
-			if ( !is_zero_field( td, td.fields[i], obj + td.fields[i].offset ) )
+			if ( !is_zero_field( td, td.fields[i], obj + td.fields[i].offset() ) )
 				return false;
 		return true;
 	}
@@ -369,8 +572,8 @@ struct engine
 		return base_z;
 	}
 
-	/// Selects Mode `0` vs Mode `1` in `O(count)` without measuring non-zero or non-maskable fields.
-	static void select_msg_mode( const type_desc& td, const uint8_t* obj, bool& use_masked, uint64_t& mask ) noexcept
+	/// Selects Mode `0` vs Mode `1` in `O(count)` using a native 32-bit presence mask (`M <= 32`).
+	static void select_msg_mode( const type_desc& td, const uint8_t* obj, bool& use_masked, uint32_t& mask ) noexcept
 	{
 		mask = 0;
 		size_t saved = 0;
@@ -380,13 +583,13 @@ struct engine
 			const field_desc& fd = td.fields[i];
 			if ( ( fd.op & FL_MASKABLE ) == 0 )
 				continue;
-			if ( is_zero_field( td, fd, obj + fd.offset ) )
+			if ( is_zero_field( td, fd, obj + fd.offset() ) )
 			{
 				saved += field_zero_bits( td, fd );
 			}
 			else
 			{
-				mask |= uint64_t{ 1 } << midx;
+				mask |= uint32_t{ 1 } << midx;
 				if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 					if ( ( fd.op & FL_BOUNDED ) != 0 && std::has_single_bit( fd.bound ) )
 						++saved;
@@ -433,7 +636,7 @@ struct engine
 			if ( ( flags & ( FL_FIXED | FL_BOUNDED ) ) != 0 )
 			{
 				const bool bounded = ( flags & FL_BOUNDED ) != 0;
-				const size_t n = bounded ? get_seq_count( p, seq_count_offset( esz, fd.bound ), fd.bound ) : fd.bound;
+				const size_t n = bounded ? p[esz * fd.bound] : fd.bound;
 				size_t b = bounded ? ( masked ? ceil_log2_u32( fd.bound )
 				                              : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u ) )
 				                   : 0u;
@@ -456,7 +659,7 @@ struct engine
 			if ( td.kind == TK_MESSAGE && td.meta_bits > 0 )
 			{
 				bool use_masked = false;
-				uint64_t mask = 0;
+				uint32_t mask = 0;
 				select_msg_mode( td, obj, use_masked, mask );
 				size_t b = 1u + ( ( use_masked && td.meta_bits > 1u ) ? td.meta_bits : 0u );
 				uint8_t midx = 0;
@@ -471,28 +674,31 @@ struct engine
 						++midx;
 					}
 					if ( present )
-						b += measure_field( td, fd, obj + fd.offset, use_masked && maskable );
+						b += measure_field( td, fd, obj + fd.offset(), use_masked && maskable );
 				}
 				return b;
 			}
 		size_t b = 0;
 		for ( uint8_t i = 0; i < td.count; ++i )
-			b += measure_field( td, td.fields[i], obj + td.fields[i].offset, false );
+			b += measure_field( td, td.fields[i], obj + td.fields[i].offset(), false );
 		return b;
 	}
 
-	[[nodiscard]] static error write_base( bit_writer& w, const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p ) noexcept
+	[[nodiscard]] static error write_base( fast_writer& w, const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p ) noexcept
 	{
 		const uint8_t kind = fd.op & 0x0Fu;
 		switch ( kind )
 		{
 			case OP_UNIT: return ok_sentinel();
-			case OP_BOOL: return unwrap_err( w.write_bool( p[0] != 0 ) );
+			case OP_BOOL:
+				w.write_bits32( p[0] != 0 ? 1u : 0u, 1u );
+				return ok_sentinel();
 			case OP_UBITS: {
 				const uint64_t v = load_le( p, esz );
 				if ( fd.param < 64 && ( v >> fd.param ) != 0 )
 					return error::OUT_OF_RANGE;
-				return write_u( w, v, fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
+				write_u( w, v, fd.param );
+				return ok_sentinel();
 			}
 			case OP_SBITS:
 				if constexpr ( ( F & FEAT_SBITS ) != 0 )
@@ -504,7 +710,8 @@ struct engine
 						if ( v < -half || v >= half )
 							return error::OUT_OF_RANGE;
 					}
-					return write_u( w, static_cast<uint64_t>( v ), fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
+					write_u( w, static_cast<uint64_t>( v ), fd.param );
+					return ok_sentinel();
 				}
 				break;
 			case OP_VARUINT:
@@ -528,22 +735,49 @@ struct engine
 					if constexpr ( ( F & FEAT_ENUM ) != 0 )
 						if ( is_enum && !is_signed && !td.subs[fd.sub_idx].fn( v ) )
 							return error::OUT_OF_RANGE;
-					return unwrap_err( w.write_varuint( v, fd.param ) );
+					if ( fd.param < 8u && ( v >> ( 8u * fd.param ) ) != 0 )
+						return error::OUT_OF_RANGE;
+					const uint8_t k = varuint_k( v );
+					const auto pbits = static_cast<uint8_t>( ( k + 1u < fd.param ) ? ( k + 1u ) : ( fd.param - 1u ) );
+					w.write_bits32( ( 1u << k ) - 1u, pbits );
+					write_u( w, v, static_cast<uint8_t>( 8u * ( k + 1u ) ) );
+					return ok_sentinel();
 				}
 				break;
 			case OP_UNORM:
 				if constexpr ( ( F & FEAT_UNORM ) != 0 )
-					return unwrap_err( w.write_unorm( std::bit_cast<float>( static_cast<uint32_t>( load_le( p, 4 ) ) ), fd.param ) );
+				{
+					auto bits = static_cast<uint32_t>( load_le( p, 4 ) );
+					if ( bits == 0x80000000u )
+						bits = 0;
+					const int32_t q = quantize_unorm_u( bits, fd.param );
+					if ( q < 0 )
+						return error::OUT_OF_RANGE;
+					w.write_bits32( static_cast<uint32_t>( q ), fd.param );
+					return ok_sentinel();
+				}
 				break;
 			case OP_SNORM:
 				if constexpr ( ( F & FEAT_SNORM ) != 0 )
-					return unwrap_err( w.write_snorm( std::bit_cast<float>( static_cast<uint32_t>( load_le( p, 4 ) ) ), fd.param ) );
+				{
+					const auto bits = static_cast<uint32_t>( load_le( p, 4 ) );
+					int32_t q = quantize_unorm_u( bits & 0x7FFFFFFFu, static_cast<uint8_t>( fd.param - 1u ) );
+					if ( q < 0 )
+						return error::OUT_OF_RANGE;
+					if ( ( bits >> 31u ) != 0 )
+						q = -q;
+					w.write_bits32( static_cast<uint32_t>( q ), fd.param );
+					return ok_sentinel();
+				}
 				break;
 			case OP_F16:
 			case OP_F32:
 			case OP_F64:
 				if constexpr ( ( F & ( FEAT_F16 | FEAT_F32 | FEAT_F64 ) ) != 0 )
-					return write_u( w, load_le( p, esz ), fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
+				{
+					write_u( w, load_le( p, esz ), fd.param );
+					return ok_sentinel();
+				}
 				break;
 			case OP_ENUM:
 			case OP_ENUM_S:
@@ -554,7 +788,8 @@ struct engine
 					                       : load_le( p, esz );
 					if ( !td.subs[fd.sub_idx].fn( raw ) )
 						return error::OUT_OF_RANGE;
-					return write_u( w, raw, fd.param ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
+					write_u( w, raw, fd.param );
+					return ok_sentinel();
 				}
 				break;
 			case OP_NESTED:
@@ -565,15 +800,14 @@ struct engine
 		return ok_sentinel();
 	}
 
-	[[nodiscard]] static error write_field( bit_writer& w, const type_desc& td, const field_desc& fd, const uint8_t* p, bool masked ) noexcept
+	[[nodiscard]] static error write_field( fast_writer& w, const type_desc& td, const field_desc& fd, const uint8_t* p, bool masked ) noexcept
 	{
 		const uint8_t flags = fd.op & 0xF0u;
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( flags & FL_OPTIONAL ) != 0 )
 			{
 				const bool present = p[optional_flag_offset( td, fd )] != 0;
-				if ( !w.write_bits32( present ? 1u : 0u, 1 ) )
-					return error::BUFFER_TOO_SMALL;
+				w.write_bits32( present ? 1u : 0u, 1u );
 				if ( !present )
 					return ok_sentinel();
 				field_desc inner = fd;
@@ -588,16 +822,19 @@ struct engine
 				if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 					if ( ( flags & FL_BOUNDED ) != 0 )
 					{
-						n = get_seq_count( p, seq_count_offset( esz, fd.bound ), fd.bound );
+						n = p[esz * fd.bound];
 						if ( ( masked && n == 0 ) || n > fd.bound )
 							return error::OUT_OF_RANGE;
 						const uint8_t lb =
 						  masked ? ceil_log2_u32( fd.bound ) : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
-						if ( lb > 0 && !w.write_bits32( static_cast<uint32_t>( masked ? n - 1u : n ), lb ) )
-							return error::BUFFER_TOO_SMALL;
+						if ( lb > 0 )
+							w.write_bits32( static_cast<uint32_t>( masked ? n - 1u : n ), lb );
 					}
 				if ( ( fd.op & 0x0Fu ) == OP_UBITS && fd.param == 8u )
-					return w.write_bytes( { p, n } ) ? ok_sentinel() : error::BUFFER_TOO_SMALL;
+				{
+					w.write_bytes( p, n );
+					return ok_sentinel();
+				}
 				for ( size_t i = 0; i < n; ++i )
 				{
 					const error err = write_base( w, td, fd, esz, p + i * esz );
@@ -609,7 +846,7 @@ struct engine
 		return write_base( w, td, fd, esz, p );
 	}
 
-	BISTRO_SIZE_NOINLINE [[nodiscard]] static error write_type( bit_writer& w, const type_desc& td, const uint8_t* obj ) noexcept
+	BISTRO_SIZE_NOINLINE [[nodiscard]] static error write_type( fast_writer& w, const type_desc& td, const uint8_t* obj ) noexcept
 	{
 		if constexpr ( ( F & FEAT_UNION ) != 0 )
 			if ( td.kind == TK_UNION )
@@ -617,20 +854,19 @@ struct engine
 				const uint8_t act = obj[td.tag_or_zero];
 				if ( act >= td.count )
 					return error::OUT_OF_RANGE;
-				if ( td.meta_bits > 0 && !w.write_bits32( act, td.meta_bits ) )
-					return error::BUFFER_TOO_SMALL;
+				if ( td.meta_bits > 0 )
+					w.write_bits32( act, td.meta_bits );
 				return write_field( w, td, td.fields[act], obj, false );
 			}
 		bool use_masked = false;
-		uint64_t mask = ~uint64_t{ 0 };
+		uint32_t mask = ~uint32_t{ 0 };
 		if constexpr ( ( F & FEAT_MSG_MASK ) != 0 )
 			if ( td.kind == TK_MESSAGE && td.meta_bits > 0 )
 			{
 				select_msg_mode( td, obj, use_masked, mask );
-				if ( !w.write_bits32( use_masked ? 1u : 0u, 1 ) )
-					return error::BUFFER_TOO_SMALL;
-				if ( use_masked && td.meta_bits > 1u && !write_u( w, mask, td.meta_bits ) )
-					return error::BUFFER_TOO_SMALL;
+				w.write_bits32( use_masked ? 1u : 0u, 1u );
+				if ( use_masked && td.meta_bits > 1u )
+					w.write_bits32( mask, td.meta_bits );
 			}
 		uint8_t midx = 0;
 		for ( uint8_t i = 0; i < td.count; ++i )
@@ -646,7 +882,7 @@ struct engine
 				}
 			if ( !present )
 				continue;
-			const error err = write_field( w, td, fd, obj + fd.offset, use_masked && maskable );
+			const error err = write_field( w, td, fd, obj + fd.offset(), use_masked && maskable );
 			if ( !is_ok( err ) )
 				return err;
 		}
@@ -666,7 +902,7 @@ struct engine
 		if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 			if ( ( flags & FL_BOUNDED ) != 0 )
 			{
-				set_seq_count( p, seq_count_offset( esz, fd.bound ), fd.bound, 0 );
+				p[esz * fd.bound] = 0;
 				return;
 			}
 		size_t n = 1u;
@@ -688,39 +924,28 @@ struct engine
 	static void zero_type( const type_desc& td, uint8_t* obj ) noexcept
 	{
 		for ( uint8_t i = 0; i < td.count; ++i )
-			zero_field( td, td.fields[i], obj + td.fields[i].offset );
+			zero_field( td, td.fields[i], obj + td.fields[i].offset() );
 	}
 
-	[[nodiscard]] static error read_base( bit_reader& r, const type_desc& td, const field_desc& fd, size_t esz, uint8_t* p ) noexcept
+	[[nodiscard]] static error read_base( fast_reader& r, const type_desc& td, const field_desc& fd, size_t esz, uint8_t* p ) noexcept
 	{
 		const uint8_t kind = fd.op & 0x0Fu;
 		switch ( kind )
 		{
 			case OP_UNIT: return ok_sentinel();
-			case OP_BOOL: {
-				const auto v = r.read_bits32( 1 );
-				if ( !v )
-					return v.error();
-				p[0] = static_cast<uint8_t>( *v );
+			case OP_BOOL:
+				p[0] = static_cast<uint8_t>( r.read_bits32( 1u ) );
 				return ok_sentinel();
-			}
 			case OP_UBITS:
 			case OP_F16:
 			case OP_F32:
-			case OP_F64: {
-				const auto v = read_u( r, fd.param );
-				if ( !v )
-					return v.error();
-				store_le( p, esz, *v );
+			case OP_F64:
+				store_le( p, esz, read_u( r, fd.param ) );
 				return ok_sentinel();
-			}
 			case OP_SBITS:
 				if constexpr ( ( F & FEAT_SBITS ) != 0 )
 				{
-					const auto v = read_u( r, fd.param );
-					if ( !v )
-						return v.error();
-					uint64_t raw = *v;
+					uint64_t raw = read_u( r, fd.param );
 					if ( fd.param < 64 && ( raw & ( uint64_t{ 1 } << ( fd.param - 1u ) ) ) != 0 )
 						raw |= ~( ( uint64_t{ 1 } << fd.param ) - 1u );
 					store_le( p, esz, raw );
@@ -733,10 +958,18 @@ struct engine
 			case OP_ENUM_VS:
 				if constexpr ( ( F & ( FEAT_VARUINT | FEAT_VARSINT ) ) != 0 )
 				{
-					const auto val = r.read_varuint( fd.param );
-					if ( !val )
-						return val.error();
-					uint64_t u = *val;
+					const uint8_t k = r.read_varuint_k( fd.param );
+					uint64_t u = read_u( r, static_cast<uint8_t>( 8u * ( k + 1u ) ) );
+					if constexpr ( !Has64 )
+					{
+						if ( k > 0u && static_cast<uint32_t>( u ) < ( uint32_t{ 1 } << ( 8u * k ) ) )
+							return error::INVALID_VARINT;
+					}
+					else
+					{
+						if ( k > 0u && u < ( uint64_t{ 1 } << ( 8u * k ) ) )
+							return error::INVALID_VARINT;
+					}
 					if constexpr ( ( F & FEAT_VARSINT ) != 0 )
 						if ( kind == OP_VARSINT || kind == OP_ENUM_VS )
 							u = zigzag_dec_raw( u );
@@ -750,20 +983,25 @@ struct engine
 			case OP_UNORM:
 				if constexpr ( ( F & FEAT_UNORM ) != 0 )
 				{
-					const auto f = r.read_unorm( fd.param );
-					if ( !f )
-						return f.error();
-					store_le( p, 4, std::bit_cast<uint32_t>( *f ) );
+					const uint32_t raw = r.read_bits32( fd.param );
+					const uint32_t m = ( uint32_t{ 1 } << fd.param ) - 1u;
+					const float f = static_cast<float>( raw ) / static_cast<float>( m );
+					store_le( p, 4, std::bit_cast<uint32_t>( f ) );
 					return ok_sentinel();
 				}
 				break;
 			case OP_SNORM:
 				if constexpr ( ( F & FEAT_SNORM ) != 0 )
 				{
-					const auto f = r.read_snorm( fd.param );
-					if ( !f )
-						return f.error();
-					store_le( p, 4, std::bit_cast<uint32_t>( *f ) );
+					uint32_t raw = r.read_bits32( fd.param );
+					if ( ( raw & ( uint32_t{ 1 } << ( fd.param - 1u ) ) ) != 0 )
+						raw |= ~( ( uint32_t{ 1 } << fd.param ) - 1u );
+					const auto q = static_cast<int32_t>( raw );
+					if ( q == -( int32_t{ 1 } << ( fd.param - 1u ) ) )
+						return error::OUT_OF_RANGE;
+					const uint32_t m = ( uint32_t{ 1 } << ( fd.param - 1u ) ) - 1u;
+					const float f = static_cast<float>( q ) / static_cast<float>( m );
+					store_le( p, 4, std::bit_cast<uint32_t>( f ) );
 					return ok_sentinel();
 				}
 				break;
@@ -771,10 +1009,7 @@ struct engine
 			case OP_ENUM_S:
 				if constexpr ( ( F & FEAT_ENUM ) != 0 )
 				{
-					const auto v = read_u( r, fd.param );
-					if ( !v )
-						return v.error();
-					uint64_t raw = *v;
+					uint64_t raw = read_u( r, fd.param );
 					if constexpr ( ( F & FEAT_SBITS ) != 0 )
 						if ( kind == OP_ENUM_S && fd.param < 64 &&
 						     ( raw & ( uint64_t{ 1 } << ( fd.param - 1u ) ) ) != 0 )
@@ -793,17 +1028,16 @@ struct engine
 		return ok_sentinel();
 	}
 
-	[[nodiscard]] static error read_field( bit_reader& r, const type_desc& td, const field_desc& fd, uint8_t* p, bool masked ) noexcept
+	[[nodiscard]] static error read_field( fast_reader& r, const type_desc& td, const field_desc& fd, uint8_t* p, bool masked ) noexcept
 	{
 		const uint8_t flags = fd.op & 0xF0u;
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( flags & FL_OPTIONAL ) != 0 )
 			{
 				const size_t flag_off = optional_flag_offset( td, fd );
-				const auto b = r.read_bits32( 1 );
-				if ( !b )
-					return b.error();
-				const bool present = ( *b != 0 );
+				const bool present = ( r.read_bits32( 1u ) != 0u );
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
 				p[flag_off] = present ? 1u : 0u;
 				if ( !present )
 					return ok_sentinel();
@@ -821,25 +1055,25 @@ struct engine
 					{
 						const uint8_t lb =
 						  masked ? ceil_log2_u32( fd.bound ) : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
-						n = 0;
-						if ( lb > 0 )
-						{
-							const auto raw = r.read_bits32( lb );
-							if ( !raw )
-								return raw.error();
-							n = *raw;
-						}
+						n = ( lb > 0u ) ? r.read_bits32( lb ) : 0u;
+						if ( r.eof )
+							return error::UNEXPECTED_EOF;
 						if ( masked )
 							++n;
 						if ( n > fd.bound )
 							return error::INVALID_LENGTH;
-						set_seq_count( p, seq_count_offset( esz, fd.bound ), fd.bound, n );
+						p[esz * fd.bound] = static_cast<uint8_t>( n );
 					}
 				if ( ( fd.op & 0x0Fu ) == OP_UBITS && fd.param == 8u )
-					return unwrap_err( r.read_bytes( { p, n } ) );
+				{
+					r.read_bytes( p, n );
+					return r.eof ? error::UNEXPECTED_EOF : ok_sentinel();
+				}
 				for ( uint32_t i = 0; i < n; ++i )
 				{
 					const error err = read_base( r, td, fd, esz, p + i * esz );
+					if ( r.eof )
+						return error::UNEXPECTED_EOF;
 					if ( !is_ok( err ) )
 						return err;
 				}
@@ -848,47 +1082,29 @@ struct engine
 		return read_base( r, td, fd, esz, p );
 	}
 
-	BISTRO_SIZE_NOINLINE [[nodiscard]] static error read_type( bit_reader& r, const type_desc& td, uint8_t* obj ) noexcept
+	BISTRO_SIZE_NOINLINE [[nodiscard]] static error read_type( fast_reader& r, const type_desc& td, uint8_t* obj ) noexcept
 	{
 		if constexpr ( ( F & FEAT_UNION ) != 0 )
 			if ( td.kind == TK_UNION )
 			{
-				uint32_t idx = 0;
-				if ( td.meta_bits > 0 )
-				{
-					const auto raw = r.read_bits32( td.meta_bits );
-					if ( !raw )
-						return raw.error();
-					idx = *raw;
-				}
+				const uint32_t idx = ( td.meta_bits > 0u ) ? r.read_bits32( td.meta_bits ) : 0u;
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
 				if ( idx >= td.count )
 					return error::INVALID_TAG;
 				obj[td.tag_or_zero] = static_cast<uint8_t>( idx );
 				return read_field( r, td, td.fields[idx], obj, false );
 			}
 		bool masked_mode = false;
-		uint64_t mask = ~uint64_t{ 0 };
+		uint32_t mask = ~uint32_t{ 0 };
 		if constexpr ( ( F & FEAT_MSG_MASK ) != 0 )
 			if ( td.kind == TK_MESSAGE && td.meta_bits > 0 )
 			{
-				const auto m = r.read_bits32( 1 );
-				if ( !m )
-					return m.error();
-				masked_mode = ( *m != 0 );
+				masked_mode = ( r.read_bits32( 1u ) != 0u );
 				if ( masked_mode )
-				{
-					if ( td.meta_bits == 1u )
-					{
-						mask = 0;
-					}
-					else
-					{
-						const auto mk = read_u( r, td.meta_bits );
-						if ( !mk )
-							return mk.error();
-						mask = *mk;
-					}
-				}
+					mask = ( td.meta_bits == 1u ) ? 0u : r.read_bits32( td.meta_bits );
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
 			}
 		uint8_t midx = 0;
 		for ( uint8_t i = 0; i < td.count; ++i )
@@ -904,10 +1120,12 @@ struct engine
 				}
 			if ( !present )
 			{
-				zero_field( td, fd, obj + fd.offset );
+				zero_field( td, fd, obj + fd.offset() );
 				continue;
 			}
-			const error err = read_field( r, td, fd, obj + fd.offset, masked_mode && maskable );
+			const error err = read_field( r, td, fd, obj + fd.offset(), masked_mode && maskable );
+			if ( r.eof )
+				return error::UNEXPECTED_EOF;
 			if ( !is_ok( err ) )
 				return err;
 		}
@@ -917,7 +1135,8 @@ struct engine
 	BISTRO_SIZE_NOINLINE [[nodiscard]] static std::expected<size_t, error> encode_raw(
 	  const type_desc& td, const uint8_t* obj, std::span<uint8_t> out ) noexcept
 	{
-		bit_writer w( out );
+		const auto cap = static_cast<uint8_t>( out.size() > 255u ? 255u : out.size() );
+		fast_writer w( out.data(), cap );
 		const error err = write_type( w, td, obj );
 		if ( !is_ok( err ) )
 			return std::unexpected( err );
@@ -927,8 +1146,11 @@ struct engine
 	BISTRO_SIZE_NOINLINE [[nodiscard]] static std::expected<size_t, error> decode_raw(
 	  std::span<const uint8_t> in, const type_desc& td, uint8_t* obj ) noexcept
 	{
-		bit_reader r( in );
+		const auto cap = static_cast<uint16_t>( in.size() > 0xFFFFu ? 0xFFFFu : in.size() );
+		fast_reader r( in.data(), cap );
 		const error err = read_type( r, td, obj );
+		if ( r.eof )
+			return std::unexpected( error::UNEXPECTED_EOF );
 		if ( !is_ok( err ) )
 			return std::unexpected( err );
 		return r.finish();

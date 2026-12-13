@@ -196,11 +196,8 @@ def _base_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 
 def _field_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.base == "bytes":
-        return 1 if t.array_kind == "fixed" else 4
-    elem_a = _base_cs_align(t, decl_align)
-    if t.array_kind == "bounded":
-        return max(elem_a, 4)  # BistroRepeated contains int _count
-    return elem_a
+        return 1
+    return _base_cs_align(t, decl_align)
 
 
 def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
@@ -699,7 +696,7 @@ def _emit_struct_or_message(
         assert isinstance(d, MessageDecl)
         mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
         lines += [
-            "    private readonly void SelectMode(out bool useMasked, out ulong mask)",
+            "    private readonly void SelectMode(out bool useMasked, out uint mask)",
             "    {",
             "        mask = 0;",
         ]
@@ -713,12 +710,12 @@ def _emit_struct_or_message(
             zv = f"_zf{idx}"
             _emit_is_zero_var(f.type, pf, zv, lines, "        ")
             if d.mask_bits == 1:
-                lines.append(f"        if (!{zv}) mask = 1UL;")
+                lines.append(f"        if (!{zv}) mask = 1u;")
             else:
                 lines.append(f"        if ({zv}) {{")
                 lines.append(f"            _saved += {f.zero_bits};")
                 lines.append("        } else {")
-                lines.append(f"            mask |= 1UL << {f.mask_index};")
+                lines.append(f"            mask |= 1u << {f.mask_index};")
                 if f.masked_nonzero_savings:
                     lines.append(f"            _saved += {f.masked_nonzero_savings};")
                 lines.append("        }")
@@ -731,9 +728,9 @@ def _emit_struct_or_message(
             "",
             "    internal readonly int MeasureBits()",
             "    {",
-            "        SelectMode(out bool _masked, out ulong _mask);",
+            "        SelectMode(out bool _masked, out uint _mask);",
             f"        int _bits = 1 + (_masked ? {mask_wire} : 0);",
-            "        if (!_masked) _mask = ulong.MaxValue;",
+            "        if (!_masked) _mask = uint.MaxValue;",
         ]
         for f in d.fields:
             pf = _pascal(f.name)
@@ -741,7 +738,7 @@ def _emit_struct_or_message(
                 _emit_measure_field(f.type, pf, None, lines, "        ", "_bits")
             else:
                 assert f.mask_index is not None
-                lines.append(f"        if ((_mask & (1UL << {f.mask_index})) != 0) {{")
+                lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
                 _emit_measure_field(f.type, pf, "_masked", lines, "            ", "_bits")
                 lines.append("        }")
         lines += ["        return _bits;", "    }", ""]
@@ -754,19 +751,19 @@ def _emit_struct_or_message(
     else:
         assert isinstance(d, MessageDecl)
         lines += [
-            "        SelectMode(out bool _masked, out ulong _mask);",
+            "        SelectMode(out bool _masked, out uint _mask);",
             "        if ((_err = w.WriteBool(_masked)) != BistroError.Ok) return _err;",
         ]
         if d.mask_bits > 1:
             lines.append(f"        if (_masked && (_err = w.WriteUBits(_mask, {d.mask_bits})) != BistroError.Ok) return _err;")
-        lines.append("        if (!_masked) _mask = ulong.MaxValue;")
+        lines.append("        if (!_masked) _mask = uint.MaxValue;")
         for f in d.fields:
             pf = _pascal(f.name)
             if not f.maskable:
                 _emit_write_field(f.type, pf, None, cur_pkg, lines, "        ")
             else:
                 assert f.mask_index is not None
-                lines.append(f"        if ((_mask & (1UL << {f.mask_index})) != 0) {{")
+                lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
                 _emit_write_field(f.type, pf, "_masked", cur_pkg, lines, "            ")
                 lines.append("        }")
     lines += ["        return _err;", "    }", ""]
@@ -785,19 +782,21 @@ def _emit_struct_or_message(
         assert isinstance(d, MessageDecl)
         lines += [
             "        if ((_err = r.ReadBool(out bool _masked)) != BistroError.Ok) return _err;",
-            "        ulong _mask = ulong.MaxValue;",
+            "        uint _mask = uint.MaxValue;",
         ]
         if d.mask_bits == 1:
             lines.append("        if (_masked) _mask = 0;")
         else:
-            lines.append(f"        if (_masked && (_err = r.ReadUBits({d.mask_bits}, out _mask)) != BistroError.Ok) return _err;")
+            lines.append(
+                f"        if (_masked) {{ if ((_err = r.ReadUBits({d.mask_bits}, out ulong _rm)) != BistroError.Ok) return _err; _mask = (uint)_rm; }}"
+            )
         for f in d.fields:
             pf = _pascal(f.name)
             if not f.maskable:
                 _emit_read_field(f.type, f.name, f"value.{pf}", None, cur_pkg, lines, "        ")
             else:
                 assert f.mask_index is not None
-                lines.append(f"        if ((_mask & (1UL << {f.mask_index})) != 0) {{")
+                lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
                 _emit_read_field(f.type, f.name, f"value.{pf}", "_masked", cur_pkg, lines, "            ")
                 lines.append("        }")
     lines += ["        return _err;", "    }", ""]

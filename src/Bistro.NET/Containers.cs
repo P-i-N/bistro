@@ -11,7 +11,7 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
     where TBuf : struct
 {
     private TBuf _buffer;
-    private int _count;
+    private byte _count;
 
     public static int Capacity => Unsafe.SizeOf<TBuf>() / Unsafe.SizeOf<T>();
 
@@ -21,7 +21,7 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
         set
         {
             ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)value, (uint)Capacity);
-            _count = value;
+            _count = (byte)value;
         }
     }
 
@@ -78,7 +78,7 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
         if (items.Length > Capacity)
             return false;
         items.CopyTo(AsWritableSpan());
-        _count = items.Length;
+        _count = (byte)items.Length;
         return true;
     }
 

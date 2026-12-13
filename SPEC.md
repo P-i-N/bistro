@@ -39,12 +39,13 @@ snorm_type   = "snorm2" .. "snorm24" ;
 **Static Rules:**
 * Declaration order is wire order (no field numbers). Comments: `//` and `/* ... */`.
 * No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types and `const` bounds must be declared in the current file or a direct `import`).
-* `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..65535`.
+* `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..254`.
 * `uint8` / `int8` are exact aliases for fixed 8-bit `ubits8` / `sbits8`.
 * `bytes[N]` and `bytes[..Max]` require a fixed or bounded length and are wire-identical to `ubits8[N]` and `ubits8[..Max]`.
 * `enum`: explicit integer underlying type (`ubits1..ubits64`, `sbits2..sbits64`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`); `>= 1` enumerators; unique values within the underlying type's range (negative values allowed for signed types); MUST define an enumerator with value `0`.
-* `struct`: max **255 fields**. `message`: max **64 fields**. `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
-* `optional T` is allowed on any type except nested `optional`. Array bounds `1 <= N, Max <= 65535`; array element types MUST have `MaxBits >= 1`.
+* `struct`: max **32 fields**. `message`: max **32 fields**. `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
+* `optional T` is allowed on any type except nested `optional`. Array bounds `1 <= N, Max <= 254`; array element types MUST have `MaxBits >= 1`.
+* **Packet size cap:** Every `struct`, `message`, and `union` MUST satisfy `MaxBytes <= 254` (`MaxBits <= 2032`), ensuring every encoded payload fits in a 1-byte `uint8_t` length prefix and a single 254-byte COBS block (`<= 256` framed wire bytes including code byte and `0x00` delimiter).
 
 ---
 
@@ -102,7 +103,7 @@ Rounding uses **round half away from zero** for exact cross-language determinism
 
 ## 4. `message` Zero-Suppression
 
-A field (`M <= 64` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other fields are **non-maskable** — specifically:
+A field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other fields are **non-maskable** — specifically:
 1. Any field whose Mode `0` zero encoding is `0` or `1` bit (`bool`, `ubits1`, `enum : ubits1`, `optional T`, `T[..1]`, `bytes[..1]`, 0/1-bit `struct` / `message` / `T[N]`), or
 2. Any field that cannot be zero (a non-optional `union`, or an `enum` / `struct` / `message` / `T[N]` that cannot be zero).
 

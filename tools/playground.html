@@ -1270,6 +1270,12 @@
  * 1. BISTRO v1 Compiler, Serializer & Strict Decoder (SPEC.md Exact)
  * ========================================================================== */
 
+const MAX_PACKET_BYTES = 254;
+const MAX_PACKET_BITS = MAX_PACKET_BYTES * 8; // 2032
+const MAX_FIELDS = 32;
+const MAX_UNION_VARIANTS = 255;
+const MAX_ARRAY_BOUND = 254;
+
 const VARINT_BYTES = { uint16: 2, int16: 2, uint32: 4, int32: 4, uint64: 8, int64: 8 };
 const FLOAT_BITS = { float16: 16, float: 32, double: 64 };
 const RESERVED_BASES = new Set(["bool", "uint8", "int8", "bytes", ...Object.keys(VARINT_BYTES), ...Object.keys(FLOAT_BITS)]);
@@ -1674,8 +1680,8 @@ function compileBistroSchema(text) {
         const c = resolveSym(t.boundRef, "const", pkg, allConsts, t.boundLoc || t.loc);
         t.arraySize = Number(c.value);
       }
-      if (!Number.isInteger(t.arraySize) || t.arraySize < 1 || t.arraySize > 65535) {
-        throw new BistroCompileError("Array bound must be in 1..65535", t.boundLoc || t.loc);
+      if (!Number.isInteger(t.arraySize) || t.arraySize < 1 || t.arraySize > MAX_ARRAY_BOUND) {
+        throw new BistroCompileError(`Array bound must be in 1..${MAX_ARRAY_BOUND}`, t.boundLoc || t.loc);
       }
     }
     const fp = parseFixedPrim(t.base);
@@ -1719,8 +1725,9 @@ function compileBistroSchema(text) {
       if (!hasZero) throw new BistroCompileError(`Enum ${d.fqn} must define an enumerator with value 0`, d.loc);
       d.hasZero = true;
     } else if (d.kind === "struct" || d.kind === "message") {
-      const maxF = d.kind === "message" ? 64 : 255;
-      if (d.fields.length > maxF) throw new BistroCompileError(`${d.kind} ${d.fqn} exceeds max ${maxF} fields`, d.loc);
+      if (d.fields.length > MAX_FIELDS) {
+        throw new BistroCompileError(`${d.kind} ${d.fqn} has ${d.fields.length} fields (max ${MAX_FIELDS})`, d.loc);
+      }
       const seen = new Set();
       for (const f of d.fields) {
         if (seen.has(f.name)) throw new BistroCompileError(`Duplicate field '${f.name}' in ${d.fqn}`, f.loc);
@@ -1728,8 +1735,8 @@ function compileBistroSchema(text) {
         validateType(f.type, d.package);
       }
     } else if (d.kind === "union") {
-      if (d.variants.length === 0 || d.variants.length > 255) {
-        throw new BistroCompileError(`Union ${d.fqn} must have 1..255 variants`, d.loc);
+      if (d.variants.length === 0 || d.variants.length > MAX_UNION_VARIANTS) {
+        throw new BistroCompileError(`Union ${d.fqn} must have 1..${MAX_UNION_VARIANTS} variants`, d.loc);
       }
       const seen = new Set();
       for (const v of d.variants) {
@@ -1887,6 +1894,12 @@ function compileBistroSchema(text) {
       d.maxBits = d.tagBits + Math.max(...d.variants.map((v) => (v.type ? typeMaxBits(v.type) : 0)));
     }
     d.maxBytes = Math.ceil(d.maxBits / 8);
+    if (d.kind !== "enum" && d.maxBits > MAX_PACKET_BITS) {
+      throw new BistroCompileError(
+        `${d.kind} ${d.fqn} max wire size is ${d.maxBytes} bytes (${d.maxBits} bits), exceeding the ${MAX_PACKET_BYTES}-byte (${MAX_PACKET_BITS}-bit) packet limit`,
+        d.loc,
+      );
+    }
 
     const closure = new Map([[d.fqn, d]]);
     for (const dep of depsOf(d)) {
@@ -3624,7 +3637,8 @@ function renderSchemaTypesBar() {
     chip.className = "type-chip" + (d.name === state.rootTypeName ? " selected" : "") + (isEnum ? " is-enum" : "");
     chip.innerHTML = `<span>${escapeHtml(d.name)}</span><span class="chip-meta">${d.maxBits}b</span>`;
     const extra = d.kind === "message" ? ` · M=${d.maskBits}` : d.kind === "union" ? ` · ${d.tagBits}b tag` : "";
-    chip.title = `${d.kind} ${d.fqn} (${d.maxBits}b${extra}) · ${hex32(d.schemaHash)}`;
+    const byteNote = d.kind !== "enum" ? ` ≤${d.maxBytes}/${MAX_PACKET_BYTES}B` : "";
+    chip.title = `${d.kind} ${d.fqn} (${d.maxBits}b${byteNote}${extra}) · ${hex32(d.schemaHash)}`;
     if (!isEnum) chip.addEventListener("click", () => switchRootType(d.name));
     else chip.disabled = true;
     els.schemaTypesBar.appendChild(chip);

@@ -142,14 +142,6 @@ def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
     return f"bistro::optional<{inner}>" if t.optional else inner
 
 
-def _count_align(cap: int) -> int:
-    if cap <= 255:
-        return 1
-    if cap <= 65535:
-        return 2
-    return 8
-
-
 def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.resolved is not None:
         return decl_align[t.resolved.fqn]
@@ -176,13 +168,8 @@ def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 
 def _field_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.base == "bytes":
-        assert t.array_size is not None
-        return 1 if t.array_kind == "fixed" else _count_align(t.array_size)
-    elem_a = _base_cpp_align(t, decl_align)
-    if t.array_kind == "bounded":
-        assert t.array_size is not None
-        return max(elem_a, _count_align(t.array_size))
-    return elem_a
+        return 1
+    return _base_cpp_align(t, decl_align)
 
 
 def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
@@ -268,8 +255,6 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
         if isinstance(d, MessageDecl):
             if d.mask_bits > 0:
                 feats.add(f"{prefix}FEAT_MSG_MASK")
-                if d.mask_bits > 32:
-                    feats.add(f"{prefix}FEAT_BITS64")
             for f in d.fields:
                 add_typeref(f.type)
         elif isinstance(d, StructDecl):
@@ -526,7 +511,7 @@ def _emit_file(
             tk = "detail::TK_MESSAGE" if is_msg else "detail::TK_STRUCT"
             mask_bits = d.mask_bits if is_msg else 0
             cbz = "true" if d.can_be_zero else "false"
-            zbits_sat = min(d.zero_bits, 65535)
+            mbytes = max_bytes(d.max_bits)
             own_feats = _compute_features_for_decls(unit.reachable[d.fqn].values())
 
             sub_map: dict[str, int] = {}
@@ -537,21 +522,21 @@ def _emit_file(
                     f.type, f.maskable if is_msg else False, sub_map, sub_list
                 )
                 flines.append(
-                    f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {esz_h}, "
-                    f"static_cast<uint16_t>(offsetof({fqn}, {f.name})), {bnd} }},"
+                    f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {bnd}, "
+                    f"detail::pack_offset_esz(offsetof({fqn}, {f.name}), {esz_h}) }},"
                 )
 
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
-                f"  static_assert(sizeof({fqn}) <= UINT16_MAX, "
-                '"bistro: type exceeds 65535-byte compact descriptor limit");',
+                f"  static_assert(sizeof({fqn}) <= 4095, "
+                '"bistro: type exceeds 4095-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 f"  static constexpr bool is_message = {'true' if is_msg else 'false'};",
                 f"  static constexpr bool can_be_zero = {cbz};",
                 f"  static constexpr size_t mask_bits = {mask_bits};",
                 f"  static constexpr size_t max_bits = {d.max_bits};",
-                f"  static constexpr size_t max_bytes = {max_bytes(d.max_bits)};",
+                f"  static constexpr size_t max_bytes = {mbytes};",
                 f"  static constexpr uint32_t own_features = {own_feats};",
                 "#ifdef BISTRO_FEATURES",
                 "  static constexpr uint32_t features = BISTRO_FEATURES;",
@@ -578,33 +563,38 @@ def _emit_file(
 
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
-                f"{tk}, {mask_bits}, {len(d.fields)}, detail::pack_align_flags(alignof({fqn}), {cbz}), "
-                f"static_cast<uint16_t>(sizeof({fqn})), {zbits_sat}, {fptr}, {sptr} }};",
+                f"{tk}, {mask_bits}, {len(d.fields)}, {mbytes}, "
+                f"detail::pack_size_flags(sizeof({fqn}), alignof({fqn}), {cbz}), "
+                f"{d.zero_bits}, {fptr}, {sptr} }};",
                 "};",
                 "",
             ]
         elif isinstance(d, UnionDecl):
+            mbytes = max_bytes(d.max_bits)
             own_feats = _compute_features_for_decls(unit.reachable[d.fqn].values())
             sub_map = {}
             sub_list = []
             flines = []
             for v in d.variants:
                 if v.type is None:
-                    flines.append("    { detail::OP_UNIT, 0, 0, 0, 0, 0 },")
+                    flines.append("    { detail::OP_UNIT, 0, 0, 0, 0 },")
                 else:
                     op_e, param, sidx, esz_h, bnd = _field_op_info(v.type, False, sub_map, sub_list)
-                    flines.append(f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {esz_h}, 0, {bnd} }},")
+                    flines.append(
+                        f"    {{ static_cast<uint8_t>({op_e}), {param}, {sidx}, {bnd}, "
+                        f"detail::pack_offset_esz(0, {esz_h}) }},"
+                    )
 
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
-                f"  static_assert(sizeof({fqn}) <= UINT16_MAX, "
-                '"bistro: type exceeds 65535-byte compact descriptor limit");',
+                f"  static_assert(sizeof({fqn}) <= 4095, "
+                '"bistro: type exceeds 4095-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 "  static constexpr bool is_union = true;",
                 f"  static constexpr size_t tag_bits = {d.tag_bits};",
                 f"  static constexpr size_t max_bits = {d.max_bits};",
-                f"  static constexpr size_t max_bytes = {max_bytes(d.max_bits)};",
+                f"  static constexpr size_t max_bytes = {mbytes};",
                 f"  using tag_type = {fqn}::Tag;",
                 f"  static constexpr uint32_t own_features = {own_feats};",
                 "#ifdef BISTRO_FEATURES",
@@ -627,8 +617,9 @@ def _emit_file(
 
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
-                f"detail::TK_UNION, {d.tag_bits}, {len(d.variants)}, detail::pack_align_flags(alignof({fqn}), false), "
-                f"static_cast<uint16_t>(sizeof({fqn})), detail::union_access::tag_offset<{fqn}::base_type>(), fields, {sptr} }};",
+                f"detail::TK_UNION, {d.tag_bits}, {len(d.variants)}, {mbytes}, "
+                f"detail::pack_size_flags(sizeof({fqn}), alignof({fqn}), false), "
+                f"detail::union_access::tag_offset<{fqn}::base_type>(), fields, {sptr} }};",
                 "};",
                 "",
             ]

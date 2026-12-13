@@ -647,8 +647,7 @@ internal static class Program
 
             import os
             env = os.environ.copy()
-            if not Path(env.get("XDG_RUNTIME_DIR", "")).is_dir():
-                env["XDG_RUNTIME_DIR"] = str(tmp)
+            env["XDG_RUNTIME_DIR"] = str(tmp)
             env["DOTNET_CLI_HOME"] = str(tmp)
             env["DOTNET_NOLOGO"] = "1"
             env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1"
@@ -908,8 +907,44 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
         expect_compile_error(
             "bad_const_bound",
             'syntax = "bistro1"; package p; const BAD = 0; struct S { uint8[BAD] a; }',
-            "Array bound must be in 1..65535",
+            "Array bound must be in 1..254",
         )
+        expect_compile_error(
+            "bound_over_254",
+            'syntax = "bistro1"; package p; struct S { bool[255] a; }',
+            "Array bound must be in 1..254",
+        )
+        expect_compile_error(
+            "struct_over_32_fields",
+            'syntax = "bistro1"; package p; struct S { ' + " ".join(f"bool f{i};" for i in range(33)) + " }",
+            "has 33 fields (max 32)",
+        )
+        expect_compile_error(
+            "message_over_32_fields",
+            'syntax = "bistro1"; package p; message M { ' + " ".join(f"uint8 f{i};" for i in range(33)) + " }",
+            "has 33 fields (max 32)",
+        )
+        expect_compile_error(
+            "union_over_255_variants",
+            'syntax = "bistro1"; package p; union U { ' + " ".join(f"V{i};" for i in range(256)) + " }",
+            "has 256 variants (max 255)",
+        )
+        expect_compile_error(
+            "packet_over_254_bytes",
+            'syntax = "bistro1"; package p; struct S { bytes[200] a; bytes[55] b; }',
+            "exceeding the 254-byte (2032-bit) packet limit",
+        )
+        # Verify 255-variant union and exact 254-byte struct ARE accepted
+        ok_lim = tmp / "ok_limits.bistro"
+        ok_lim.write_text(
+            'syntax = "bistro1"; package p;\n'
+            'struct Exact254 { bytes[254] raw; }\n'
+            'union U255 { ' + " ".join(f"V{i};" for i in range(255)) + ' }\n',
+            encoding="utf-8",
+        )
+        ok_unit = bistroc.compile_schema(ok_lim)
+        assert bistroc.max_bytes(ok_unit.types["p.Exact254"].max_bits) == 254
+        assert ok_unit.types["p.U255"].tag_bits == 8
         expect_compile_error(
             "transitive_import",
             'syntax = "bistro1"; package a; import "b.bistro"; struct A { c.Leaf x; }',
@@ -1656,9 +1691,9 @@ assert.equal(rx.cmd.arg, 42);
 ''', encoding="utf-8")
             subprocess.run([args.node, str(sub_js_test)], check=True)
 
-            # Verify >32-field message (BigInt mask path, M = 40) matches Python bit-for-bit
+            # Verify 32-field message ceiling (bit 31 unsigned mask path, M = 32) matches Python bit-for-bit
             wide_schema = tmp / "wide_msg.bistro"
-            wide_fields = "\n".join(f"  uint8 f{i};" for i in range(40))
+            wide_fields = "\n".join(f"  uint8 f{i};" for i in range(32))
             wide_schema.write_text(
                 f'syntax = "bistro1";\npackage wide.test;\nmessage WideMsg {{\n{wide_fields}\n}}\n',
                 encoding="utf-8",
@@ -1672,31 +1707,31 @@ assert.equal(rx.cmd.arg, 42);
             )
             sys.path.insert(0, str(wide_py))
             import wide_msg_bistro as wm_mod
-            w_sparse = wm_mod.WideMsg(f0=11, f35=22, f39=33).encode()
-            w_full = wm_mod.WideMsg(**{f"f{i}": (i + 1) for i in range(40)}).encode()
+            w_sparse = wm_mod.WideMsg(f0=11, f15=22, f31=33).encode()
+            w_full = wm_mod.WideMsg(**{f"f{i}": (i + 1) for i in range(32)}).encode()
             (wide_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
             wide_test = wide_js / "check_wide.mjs"
             wide_test.write_text(f'''\
 import assert from "node:assert/strict";
 import {{ WideMsg }} from "./wide_msg.bistro.js";
 
-const s = new WideMsg({{ f0: 11, f35: 22, f39: 33 }});
+const s = new WideMsg({{ f0: 11, f15: 22, f31: 33 }});
 const sWire = s.encode();
 assert.deepEqual([...sWire], [{hex_array_js(w_sparse)}]);
 const {{ value: sDec, bytesRead: sN }} = WideMsg.decode(sWire);
 assert.equal(sN, sWire.length);
 assert.equal(sDec.f0, 11);
-assert.equal(sDec.f35, 22);
-assert.equal(sDec.f39, 33);
+assert.equal(sDec.f15, 22);
+assert.equal(sDec.f31, 33);
 assert.equal(sDec.f1, 0);
 
 const fullInit = {{}};
-for (let i = 0; i < 40; i++) fullInit[`f${{i}}`] = i + 1;
+for (let i = 0; i < 32; i++) fullInit[`f${{i}}`] = i + 1;
 const fWire = new WideMsg(fullInit).encode();
 assert.deepEqual([...fWire], [{hex_array_js(w_full)}]);
 const {{ value: fDec, bytesRead: fN }} = WideMsg.decode(fWire);
 assert.equal(fN, fWire.length);
-assert.equal(fDec.f39, 40);
+assert.equal(fDec.f31, 32);
 ''', encoding="utf-8")
             subprocess.run([args.node, str(wide_test)], check=True)
 
