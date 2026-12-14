@@ -40,9 +40,14 @@ _JS_KEYWORDS = {
     "true", "try", "typeof", "var", "void", "while", "with", "yield",
 }
 
+_JS_RESERVED_TOP = {
+    "Array", "BigInt", "BistroCodecError", "BistroErrorCode", "Math", "Number",
+    "Object", "SCHEMA_HASH", "Set", "String", "Uint8Array",
+}
 _JS_RESERVED_MEMBERS = {
     "constructor", "prototype", "__proto__", "encode", "encodeInto", "decode",
     "SCHEMA_HASH", "MAX_BITS", "MAX_BYTES", "Tag",
+    "_isZero", "_measureBits", "_measureEndBit", "_selectMode", "_writeTo", "_readFrom",
 }
 
 _JS_RUNTIME = '''\
@@ -277,8 +282,23 @@ export function _wBool(w, v) {
   w.writeBits(v ? 1 : 0, 1);
 }
 
+export function _isZeroUbits(v, clamped) {
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) return false;
+  return clamped ? v <= 0 : v === 0;
+}
+
+export function _isZeroUbitsBig(v, clamped) {
+  let bi;
+  try {
+    bi = _toBigIntExact(v, "ubits");
+  } catch {
+    return false;
+  }
+  return clamped ? bi <= 0n : bi === 0n;
+}
+
 export function _wUbits(w, v, bits, clamped = false) {
-  const max = bits === 32 ? 0xFFFFFFFF : ((1 << bits) - 1);
+  const max = bits === 32 ? 0xFFFFFFFF : (((1 << bits) >>> 0) - 1);
   if (typeof v !== "number" || !Number.isInteger(v)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
   }
@@ -603,32 +623,33 @@ function _bitsToF32(u) {
 }
 
 export function _floatToF16Bits(val) {
-  const x = _f32ToBits(val);
-  const sign = (x >>> 16) & 0x8000;
-  const exp = (x >>> 23) & 0xFF;
-  const frac = x & 0x7FFFFF;
-  if (exp === 0xFF) {
-    if (frac === 0) return sign | 0x7C00;
-    let nanFrac = frac >>> 13;
+  _fView.setFloat64(0, val, true);
+  const x = _fView.getBigUint64(0, true);
+  const sign = Number((x >> 63n) & 1n) << 15;
+  const exp = Number((x >> 52n) & 0x7FFn);
+  const frac = x & 0xFFFFFFFFFFFFFn;
+  if (exp === 0x7FF) {
+    if (frac === 0n) return sign | 0x7C00;
+    let nanFrac = Number(frac >> 42n);
     if (nanFrac === 0) nanFrac = 1;
     return sign | 0x7E00 | nanFrac;
   }
-  const newExp = exp - 112;
+  const newExp = exp - 1008;
   if (newExp >= 31) return sign | 0x7C00;
   if (newExp <= 0) {
     if (newExp < -10) return sign;
-    const sig = 0x800000 | frac;
-    const shift = 14 - newExp;
-    const halfBit = 1 << (shift - 1);
-    const remMask = (1 << shift) - 1;
-    let mant = sig >>> shift;
+    const sig = 0x10000000000000n | frac;
+    const shift = BigInt(43 - newExp);
+    const halfBit = 1n << (shift - 1n);
+    const remMask = (1n << shift) - 1n;
+    let mant = Number(sig >> shift);
     const rem = sig & remMask;
     if (rem > halfBit || (rem === halfBit && (mant & 1) !== 0)) mant++;
     return (sign | mant) & 0xFFFF;
   }
-  let mant = frac >>> 13;
-  const rem = frac & 0x1FFF;
-  if (rem > 0x1000 || (rem === 0x1000 && (mant & 1) !== 0)) {
+  let mant = Number(frac >> 42n);
+  const rem = frac & 0x3FFFFFFFFFFn;
+  if (rem > 0x20000000000n || (rem === 0x20000000000n && (mant & 1) !== 0)) {
     mant++;
     if (mant === 0x400) {
       if (newExp + 1 >= 31) return sign | 0x7C00;
@@ -658,7 +679,11 @@ export function _f16BitsToFloat(h) {
 }
 
 export function _isZeroF16(v) {
-  return typeof v === "number" && (_floatToF16Bits(v) & 0x7FFF) === 0;
+  return typeof v === "number" && !Number.isNaN(v) && (_floatToF16Bits(v) & 0x7FFF) === 0;
+}
+
+export function _isZeroF32(v) {
+  return typeof v === "number" && !Number.isNaN(v) && (_f32ToBits(v) & 0x7FFFFFFF) === 0;
 }
 
 export function _wF16(w, v) {
@@ -705,12 +730,11 @@ function _quantizeQNorm(v, minD, spanD, minF, maxF, maxQ, sym, clamped) {
   }
   if (sym) {
     if (x === 0) return 0;
-    let qa = Math.floor((Math.abs(x) / spanD) * maxQ + 0.5);
-    if (qa > maxQ) qa = maxQ;
+    const qa = Math.max(0, Math.min(maxQ, Math.floor((Math.abs(x) / spanD) * maxQ + 0.5)));
     return x < 0 ? -qa : qa;
   }
   const q = Math.floor(((x - minD) / spanD) * maxQ + 0.5);
-  return q > maxQ ? maxQ : q;
+  return Math.max(0, Math.min(maxQ, q));
 }
 
 export function _isZeroQNorm(v, minD, spanD, minF, maxF, maxQ, qZero, sym, cbz, clamped) {
@@ -753,7 +777,7 @@ function _quantizeFixed(v, minD, stepD, minF, maxF, steps, clamped) {
     x = x < minF ? minF : maxF;
   }
   const q = Math.floor((x - minD) / stepD + 0.5);
-  return q > steps ? steps : q;
+  return Math.max(0, Math.min(steps, q));
 }
 
 export function _isZeroFixed(v, minD, stepD, minF, maxF, steps, qZero, cbz, clamped) {
@@ -835,7 +859,10 @@ export function _rEnum(r, enumObj, kind, param) {
 }
 
 export function _wFlags(w, v, width, validMask, isBig) {
-  const bi = _toBigIntExact(v, "flags");
+  if (isBig ? typeof v !== "bigint" : (typeof v !== "number" || !Number.isSafeInteger(v))) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `flags: ${v}`);
+  }
+  const bi = BigInt(v);
   if (bi < 0n || (bi & ~validMask) !== 0n) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `flags: ${v}`);
   }
@@ -964,14 +991,25 @@ export function _countCodepoints(s) {
   return c;
 }
 
+export function _asciiCodepointsLen(s, cap, truncated) {
+  const b = _utf8BytesTrunc(s, cap, truncated);
+  const eff = truncated ? _utf8Dec.decode(b) : s;
+  return _countCodepoints(eff);
+}
+
 export function _wAscii(w, v, cap, masked, isFixed, clamped, truncated) {
-  _checkValidUnicodeStr(v);
-  const cps = Array.from(v);
-  let n = cps.length;
+  const b = _utf8BytesTrunc(v, cap, truncated && !isFixed);
+  const eff = (!isFixed && truncated) ? _utf8Dec.decode(b) : v;
+  const cps = Array.from(eff);
+  const n = cps.length;
   if (isFixed) {
-    if (n !== cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[${cap}]: len=${n}`);
+    if (b.length !== cap || n !== cap) {
+      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[${cap}]: bytes=${b.length}, cps=${n}`);
+    }
   } else {
-    if (truncated && n > cap) n = cap;
+    if (b.length > cap) {
+      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[..${cap}]: bytes=${b.length}`);
+    }
     const min = masked ? 1 : 0;
     if (n < min || n > cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[..${cap}]: len=${n}`);
     const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
@@ -1007,9 +1045,11 @@ export function _rAscii(r, cap, masked, isFixed) {
 '''
 
 
-def _check_js_ident(name: str, kind: str, loc, *, check_member: bool = False) -> None:
+def _check_js_ident(name: str, kind: str, loc, *, check_top: bool = False, check_member: bool = False) -> None:
     if not _JS_IDENT_RE.match(name) or name in _JS_KEYWORDS:
         raise BistroError(f"JavaScript reserved keyword {name!r} cannot be used as {kind}", loc)
+    if check_top and (name in _JS_RESERVED_TOP or name.startswith("_")):
+        raise BistroError(f"JavaScript reserved module identifier {name!r} cannot be used as {kind}", loc)
     if check_member and name in _JS_RESERVED_MEMBERS:
         raise BistroError(f"JavaScript reserved member {name!r} cannot be used as {kind}", loc)
 
@@ -1032,7 +1072,9 @@ def _int_lit_js(val: int, force_bigint: bool = False) -> str:
 
 def _is_bigint_base(t: TypeRef) -> bool:
     if t.resolved is not None:
-        return isinstance(t.resolved, (EnumDecl, FlagsDecl)) and t.resolved.width > 53
+        if isinstance(t.resolved, FlagsDecl):
+            return t.resolved.width > 31
+        return isinstance(t.resolved, EnumDecl) and t.resolved.width > 53
     if t.base in ("uint64", "int64"):
         return True
     if t.base == "int":
@@ -1073,7 +1115,7 @@ def _base_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp
             zero_item = next(it for it in t.resolved.items if it.value == 0)
             return f"{ref}.{zero_item.name}"
         if isinstance(t.resolved, FlagsDecl):
-            return "0n" if t.resolved.width > 53 else "0"
+            return "0n" if t.resolved.width > 31 else "0"
         return f"new {ref}()"
     b = t.base
     if b == "bool":
@@ -1118,13 +1160,13 @@ def _fixed_args_js(t: TypeRef) -> str:
 
 def _is_zero_base_js(t: TypeRef, expr: str) -> str:
     if t.resolved is not None:
-        if isinstance(t.resolved, (EnumDecl, FlagsDecl)):
-            if t.resolved.width > 53:
-                return f"({expr} === 0n || {expr} === 0)"
-            return f"({expr} === 0)"
+        if isinstance(t.resolved, FlagsDecl):
+            return f"({expr} === 0n)" if t.resolved.width > 31 else f"({expr} === 0)"
+        if isinstance(t.resolved, EnumDecl):
+            return f"({expr} === 0n)" if t.resolved.width > 53 else f"({expr} === 0)"
         if isinstance(t.resolved, UnionDecl):
             return "false"
-        return f"({expr} != null && {expr}._isZero())"
+        return f"({expr} != null && typeof {expr}._isZero === 'function' && {expr}._isZero())"
     b = t.base
     if b == "bool":
         return f"({expr} === false)"
@@ -1132,7 +1174,9 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
         return "false"
     if b == "float16":
         return f"_isZeroF16({expr})"
-    if b in ("float", "double"):
+    if b == "float":
+        return f"_isZeroF32({expr})"
+    if b == "double":
         return f"(typeof {expr} === 'number' && {expr} === 0)"
     if b == "int":
         assert t.range_min is not None and t.range_max is not None
@@ -1148,8 +1192,14 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
         cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
         cl = "true" if t.clamped else "false"
         return f"_isZeroFixed({expr}, {_fixed_args_js(t)}, {t.fixed_q_zero}, {cbz}, {cl})"
+    fp = parse_fixed_prim(b)
+    if fp is not None and fp[0] == "ubits":
+        cl = "true" if t.clamped else "false"
+        if _is_bigint_base(t):
+            return f"_isZeroUbitsBig({expr}, {cl})"
+        return f"_isZeroUbits({expr}, {cl})"
     if _is_bigint_base(t):
-        return f"({expr} === 0n || {expr} === 0)"
+        return f"({expr} === 0n)"
     return f"({expr} === 0)"
 
 
@@ -1169,6 +1219,8 @@ def _is_zero_field_js(t: TypeRef, expr: str) -> str:
     if t.base == "ascii":
         if t.array_kind == "fixed":
             return "false"
+        if t.truncated:
+            return f"(typeof {expr} === 'string' && _utf8BytesTrunc({expr}, {t.array_size}, true).length === 0)"
         return f"(typeof {expr} === 'string' && {expr}.length === 0)"
     if t.array_kind == "bounded":
         return f"(Array.isArray({expr}) && {expr}.length === 0)"
@@ -1199,7 +1251,7 @@ def _measure_base_js(t: TypeRef, expr: str, bit_pos_var: str) -> str:
                     if wbits == 64:
                         return f"_leb128Bits(((BigInt({expr}) << 1n) ^ (BigInt({expr}) >> 63n)) & 0xFFFFFFFFFFFFFFFFn, 8)"
                     mask = (1 << wbits) - 1
-                    return f"_leb128Bits((({expr} << 1) ^ ({expr} >> 31)) & {mask}, {nb})"
+                    return f"_leb128Bits(((({expr} << 1) ^ ({expr} >> 31)) & {mask}) >>> 0, {nb})"
                 return f"_leb128Bits({expr}, {nb})"
             return str(t.resolved.width)
         if isinstance(t.resolved, FlagsDecl):
@@ -1276,8 +1328,8 @@ def _emit_measure_field_js(
             lines.append(f"{ind}{pos_var} += {t.array_size * 7};")
         else:
             lb = _bounded_lb_js(t, masked_var)
-            n_expr = f"Math.min(_countCodepoints({expr}), {t.array_size})" if t.truncated else f"_countCodepoints({expr})"
-            lines.append(f"{ind}{pos_var} += {lb} + {n_expr} * 7;")
+            tr = "true" if t.truncated else "false"
+            lines.append(f"{ind}{pos_var} += {lb} + _asciiCodepointsLen({expr}, {t.array_size}, {tr}) * 7;")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -1306,7 +1358,7 @@ def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
             kind, param = _enum_wire_js(t.resolved)
             return f"_wEnum(w, {expr}, {ref}, {kind!r}, {param});"
         if isinstance(t.resolved, FlagsDecl):
-            is_big = "true" if t.resolved.width > 53 else "false"
+            is_big = "true" if t.resolved.width > 31 else "false"
             return f"_wFlags(w, {expr}, {t.resolved.width}, 0x{t.resolved.valid_mask:X}n, {is_big});"
         return f"if (!({expr} instanceof {ref})) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, '{t.resolved.name}'); {expr}._writeTo(w);"
     b = t.base
@@ -1443,7 +1495,7 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
             kind, param = _enum_wire_js(t.resolved)
             return f"_rEnum(r, {ref}, {kind!r}, {param})"
         if isinstance(t.resolved, FlagsDecl):
-            is_big = "true" if t.resolved.width > 53 else "false"
+            is_big = "true" if t.resolved.width > 31 else "false"
             return f"_rFlags(r, {t.resolved.width}, 0x{t.resolved.valid_mask:X}n, {is_big})"
         return f"{ref}._readFrom(r)"
     b = t.base
@@ -1584,9 +1636,9 @@ def _emit_read_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[st
 
 def _validate_js_file(sf: SchemaFile) -> None:
     for c in sf.consts:
-        _check_js_ident(c.name, "const name", c.loc)
+        _check_js_ident(c.name, "const name", c.loc, check_top=True)
     for d in sf.decls:
-        _check_js_ident(d.name, "type name", d.loc)
+        _check_js_ident(d.name, "type name", d.loc, check_top=True)
         if isinstance(d, EnumDecl):
             for it in d.items:
                 _check_js_ident(it.name, f"enumerator in {d.fqn}", it.loc)
@@ -1597,8 +1649,13 @@ def _validate_js_file(sf: SchemaFile) -> None:
             for f in d.named_fields:
                 _check_js_ident(f.name, f"field in {d.fqn}", f.loc, check_member=True)
         elif isinstance(d, UnionDecl):
+            seen_u = set(_JS_RESERVED_MEMBERS) | {"tag", "value"}
             for v in d.variants:
                 _check_js_ident(v.name, f"variant in {d.fqn}", v.loc, check_member=True)
+                fac = f"make_{v.name}"
+                if fac in seen_u:
+                    raise BistroError(f"JavaScript union factory collision on {fac!r} in {d.fqn}", v.loc)
+                seen_u.add(fac)
 
 
 def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], out_dir: Path) -> str:
@@ -1621,8 +1678,8 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
         "// Generated by bistroc (BISTRO v1). Do not edit.",
         "import {",
         "  BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
-        "  _countCodepoints, _isZeroF16, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
-        "  _isZeroRange, _isZeroRangeBig, _leb128Bits,",
+        "  _asciiCodepointsLen, _countCodepoints, _isZeroF16, _isZeroF32, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
+        "  _isZeroRange, _isZeroRangeBig, _isZeroUbits, _isZeroUbitsBig, _leb128Bits,",
         "  _rAlign, _rAscii, _rBytes, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
         "  _rQNorm, _rRange, _rRangeBig, _rReserved, _rSbits, _rSbitsBig, _rSbitsSafe, _rString,",
         "  _rUbits, _rUbitsBig, _rUbitsSafe, _rVarSInt, _rVarSInt64, _rVarUInt, _rVarUInt64,",
@@ -1651,7 +1708,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                 lines.append(f"  {it.name}: {_int_lit_js(it.value, force_bi)},")
             lines += ["});", ""]
         elif isinstance(d, FlagsDecl):
-            force_bi = d.width > 53
+            force_bi = d.width > 31
             lines.append(f"// flags {d.name}: {d.width}b, valid_mask = 0x{d.valid_mask:X}")
             lines.append(f"export const {d.name} = Object.freeze({{")
             for it in d.items:

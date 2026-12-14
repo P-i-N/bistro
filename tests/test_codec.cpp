@@ -38,11 +38,11 @@ struct traits<Mask32Msg>
 	static constexpr uint32_t features = FEAT_MSG_MASK;
 	static inline constexpr auto fields = make_mask32_fields();
 	static inline constexpr detail::type_desc desc = {
-		detail::TK_MESSAGE,
+		detail::pack_type_kind( detail::TK_MESSAGE, false, true, alignof( Mask32Msg ) ),
 		32,
 		32,
 		static_cast<uint8_t>( max_bytes ),
-		detail::pack_size_flags( sizeof( Mask32Msg ), alignof( Mask32Msg ), true ),
+		static_cast<uint16_t>( sizeof( Mask32Msg ) ),
 		33,
 		fields.data(),
 		nullptr,

@@ -196,11 +196,22 @@ struct string : repeated<char, N>
 	}
 
 	/// Copies `sv` into the buffer, truncating to `<= N` bytes on a UTF-8 codepoint boundary.
-	constexpr void assign_truncated( std::string_view sv ) noexcept
+	/// Returns `false` without modifying the string if `sv` is not valid UTF-8.
+	constexpr bool assign_truncated( std::string_view sv ) noexcept
 	{
-		const size_t n = detail::utf8_truncate_len( sv.data(), sv.size(), N );
-		std::copy_n( sv.data(), n, this->_items.data() );
-		this->_count = static_cast<typename base_type::count_type>( n );
+		size_t i = 0;
+		size_t cut = 0;
+		uint32_t cp = 0;
+		while ( i < sv.size() )
+		{
+			if ( !detail::utf8_next_cp( sv.data(), sv.size(), i, cp ) )
+				return false;
+			if ( i <= N )
+				cut = i;
+		}
+		std::copy_n( sv.data(), cut, this->_items.data() );
+		this->_count = static_cast<typename base_type::count_type>( cut );
+		return true;
 	}
 
 	template <size_t M>

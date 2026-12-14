@@ -47,7 +47,7 @@ BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evol
 | **Schema matching** | Per-field tags, wire types, and unknown-field skipping on every message. | **Matching schemas on both ends** (no field numbers or wire tags). Verified out-of-band via a deterministic 32-bit `SchemaHash` over the canonical AST. |
 | **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
 | **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter), plus **`sparse`** 1-bit zero flags. |
-| **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii`. |
+| **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii` (with `[N]`/`[..Max]` sized in UTF-8 bytes). |
 | **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A`, and field modifiers `optional`, `sparse`, `clamped`, `truncated` (`MaxBits <= 2032`). |
 | **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
 | **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
@@ -164,7 +164,7 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
 
 ### C++23 (`src/bistro/`)
 
-Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact 8-byte `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.5 KB Flash for a single command `encode` + `decode`, or ~0.8 KB single-direction on Arm Cortex-M4F / Cortex-M0+; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` reorders struct fields by descending alignment to eliminate RAM padding without affecting wire order; pass `--strict-order` to keep `.bistro` field order.
+Header-only, little-endian, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact 8-byte `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.5 KB Flash for a single command `encode` + `decode`, or ~0.8 KB single-direction on Arm Cortex-M4F / Cortex-M0+; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` preserves `.bistro` field declaration order so C++23 designated initializers match the schema directly; pass `--pack-layout` to reorder host struct fields by descending alignment for minimal RAM padding without affecting wire order.
 
 ```cpp
 #include "sensor_node.bistro.hpp"
@@ -211,7 +211,7 @@ const uint8_t value = bistro::match(
 
 ### C# (.NET 8+, `src/Bistro.NET/`)
 
-Zero-allocation runtime (`namespace Bistro`) using `Span<byte>`, `ReadOnlySpan<byte>`, `Half`, overlapped explicit-layout unions, value-semantic `IEquatable<T>`, and `[InlineArray]` buffers with zero managed heap allocations during encode/decode.
+Zero-allocation runtime (`namespace Bistro`) using `Span<byte>`, `ReadOnlySpan<byte>`, `Half`, overlapped explicit-layout unions, `NaN`-reflexive value-semantic `IEquatable<T>` + `GetHashCode`, and `[InlineArray]` buffers with zero managed heap allocations during encode/decode.
 
 ```csharp
 using System;
@@ -241,7 +241,7 @@ Reference `src/Bistro.NET/Bistro.NET.csproj` (defaults to `net8.0`; override wit
 
 ### JavaScript (ES Modules, `--js-out`)
 
-Zero-dependency ES modules (`bistro_runtime.js` + `<schema>.bistro.js`) for browsers, Node.js, Deno, and Bun using `Uint8Array`, `DataView`, `BigInt` for `> 53`-bit integers, and strict `SPEC.md` validation.
+Zero-dependency ES modules (`bistro_runtime.js` + `<schema>.bistro.js`) for browsers, Node.js, Deno, and Bun using `Uint8Array`, `DataView`, `BigInt` for integers outside safe range and `>= 32`-bit `flags`, and strict `SPEC.md` validation.
 
 ```js
 import { Mode, NodeCommand } from "./gen/js/sensor_node.bistro.js";

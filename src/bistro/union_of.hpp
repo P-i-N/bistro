@@ -250,9 +250,20 @@ struct union_of
 		requires( I < sizeof...( Ts ) && std::is_constructible_v<variant_t<I>, Args...> )
 	constexpr variant_t<I>& emplace( Args&&... args )
 	{
-		variant_t<I>& slot = _storage.template emplace_at<I>( std::forward<Args>( args )... );
-		_tag = static_cast<Tag>( I );
-		return slot;
+		using V = std::remove_const_t<variant_t<I>>;
+		if constexpr ( sizeof...( Args ) > 0 && std::is_move_constructible_v<V> && std::is_constructible_v<V, Args...> )
+		{
+			V tmp( std::forward<Args>( args )... );
+			variant_t<I>& slot = _storage.template emplace_at<I>( std::move( tmp ) );
+			_tag = static_cast<Tag>( I );
+			return slot;
+		}
+		else
+		{
+			variant_t<I>& slot = _storage.template emplace_at<I>( std::forward<Args>( args )... );
+			_tag = static_cast<Tag>( I );
+			return slot;
+		}
 	}
 
 	template <Tag TVal, typename... Args>
@@ -481,6 +492,8 @@ template <typename T, typename U>
 inline constexpr bool is_view_of = false;
 template <size_t N>
 inline constexpr bool is_view_of<bytes<N>, std::span<const uint8_t>> = true;
+template <size_t N>
+inline constexpr bool is_view_of<string<N>, std::string_view> = true;
 template <typename T, size_t N>
 inline constexpr bool is_view_of<repeated<T, N>, std::span<const T>> = true;
 template <typename T, size_t N>
@@ -539,8 +552,9 @@ template <typename F, typename Union, size_t I>
 [[nodiscard]] consteval bool tagged_accepts()
 {
 	using tag_t = match_tag_t<Union, I>;
-	return std::invocable<F, tag_t, match_arg_t<Union, I>> &&
-	       std::invocable<F, strict_arg<tag_t&&>, match_arg_t<Union, I>>;
+	using arg_t = match_arg_t<Union, I>;
+	return std::invocable<F, tag_t, arg_t> &&
+	       std::invocable<F, strict_arg<tag_t&&>, strict_arg<arg_t>>;
 }
 
 template <typename F, typename Union, size_t I>
@@ -807,7 +821,8 @@ template <typename Derived, typename... Fs>
 constexpr decltype( auto ) match( Derived&& value, Fs&&... fns )
 {
 	using base_t = decltype( detail::deduce_union_base( value ) );
-	return match( std::forward_like<Derived>( static_cast<base_t&>( value ) ), std::forward<Fs>( fns )... );
+	using base_ref_t = decltype( std::forward_like<Derived>( std::declval<base_t>() ) );
+	return match( static_cast<base_ref_t>( value ), std::forward<Fs>( fns )... );
 }
 
 } // namespace bistro

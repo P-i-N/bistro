@@ -32,7 +32,14 @@ struct traits<Holder>
 		detail::sub_ref{ .fn = &detail::enum_valid_wrap<UnknownEnum> },
 	};
 	static inline constexpr detail::type_desc desc = {
-		detail::TK_STRUCT, 0, 1, 1, detail::pack_size_flags( sizeof( Holder ), alignof( Holder ), true ), 8, fields, subs
+		detail::pack_type_kind( detail::TK_STRUCT, false, true, alignof( Holder ) ),
+		0,
+		1,
+		1,
+		static_cast<uint16_t>( sizeof( Holder ) ),
+		8,
+		fields,
+		subs,
 	};
 };
 } // namespace bistro

@@ -91,11 +91,24 @@ public ref struct BitReader
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public BistroError ReadUBits(int width, out ulong value) => ReadBits(width, out value);
+    public BistroError ReadUBits(int width, out ulong value)
+    {
+        if (width < 1 || width > 64)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
+        return ReadBits(width, out value);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BistroError ReadSBits(int width, out long value)
     {
+        if (width < 2 || width > 64)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
         var err = ReadBits(width, out ulong raw);
         if (err != BistroError.Ok)
         {
@@ -216,6 +229,11 @@ public ref struct BitReader
     public BistroError ReadQNorm(
         int width, double minD, double spanD, float minF, float maxF, uint maxQ, bool symmetric, out float value)
     {
+        if (width < 2 || width > 24)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
         var err = ReadBits56(width, out ulong raw);
         if (err != BistroError.Ok)
         {
@@ -230,6 +248,11 @@ public ref struct BitReader
     public BistroError ReadFixed(
         double minD, double stepD, float minF, float maxF, int width, uint steps, bool exactZero, uint qZero, out float value)
     {
+        if (width < 1 || width > 24)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
         var err = ReadBits56(width, out ulong raw);
         if (err != BistroError.Ok)
         {
@@ -265,6 +288,8 @@ public ref struct BitReader
     public BistroError ReadBytes(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
     {
         count = 0;
+        if ((uint)lenBits > 56u)
+            return BistroError.OutOfRange;
         int n = lenOffset;
         if (lenBits > 0)
         {
@@ -329,6 +354,8 @@ public ref struct BitReader
     public BistroError ReadAsciiString(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
     {
         count = 0;
+        if ((uint)lenBits > 56u)
+            return BistroError.OutOfRange;
         int n = lenOffset;
         if (lenBits > 0)
         {

@@ -84,18 +84,16 @@ public static class BitCodec
                 return true;
             }
             double ax = value < 0.0f ? -(double)value : (double)value;
-            uint qa = (uint)((ax / spanD) * maxQ + 0.5);
-            if (qa > maxQ)
-                qa = maxQ;
+            double maxSymD = maxQ;
+            double rawQa = (ax / spanD) * maxSymD + 0.5;
+            uint qa = rawQa >= maxSymD ? maxQ : (uint)rawQa;
             int qs = value < 0.0f ? -(int)qa : (int)qa;
             q = unchecked((uint)qs);
             return true;
         }
-        double dx = value;
-        uint qVal = (uint)(((dx - minD) / spanD) * maxQ + 0.5);
-        if (qVal > maxQ)
-            qVal = maxQ;
-        q = qVal;
+        double maxD = maxQ;
+        double rawQ = (((double)value - minD) / spanD) * maxD + 0.5;
+        q = rawQ <= 0.0 ? 0u : (rawQ >= maxD ? maxQ : (uint)rawQ);
         return true;
     }
 
@@ -197,10 +195,9 @@ public static class BitCodec
             }
             value = value < minF ? minF : maxF;
         }
-        uint qVal = (uint)(((double)value - minD) / stepD + 0.5);
-        if (qVal > steps)
-            qVal = steps;
-        q = qVal;
+        double maxD = steps;
+        double rawQ = ((double)value - minD) / stepD + 0.5;
+        q = rawQ <= 0.0 ? 0u : (rawQ >= maxD ? steps : (uint)rawQ);
         return true;
     }
 

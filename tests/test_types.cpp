@@ -57,6 +57,14 @@ constexpr bool test_optional()
 	if ( !a.has_value() || *a != 123u || a != uint16_t{ 123 } )
 		return false;
 
+	// Self-aliasing emplace / assignment must preserve value without lifetime UB
+	a.emplace( *a );
+	if ( !a.has_value() || *a != 123u )
+		return false;
+	a = *a;
+	if ( !a.has_value() || *a != 123u )
+		return false;
+
 	const std::optional<uint16_t> std_a = a;
 	if ( !std_a || *std_a != 123u || !( a == std_a ) || !( std_a == a ) || ( a != std_a ) )
 		return false;
@@ -106,6 +114,20 @@ constexpr bool test_bytes()
 	return true;
 }
 
+enum class StrUnionTag : uint8_t
+{
+	NONE = 0,
+	TEXT = 1,
+	NUM = 2,
+};
+
+struct DerivedStrUnion : union_of<StrUnionTag, unit, string<8>, uint32_t>
+{
+	using base_type = union_of<StrUnionTag, unit, string<8>, uint32_t>;
+	using base_type::base_type;
+	using base_type::operator=;
+};
+
 constexpr bool test_union_of_and_match()
 {
 	using U = union_of<SampleTag, unit, uint32_t, bytes<8>>;
@@ -120,6 +142,14 @@ constexpr bool test_union_of_and_match()
 		return false;
 	const auto* count_ptr = get_if<uint32_t>( &u );
 	if ( !count_ptr || *count_ptr != 99u )
+		return false;
+
+	// Self-aliasing assignment and emplace on active union alternative
+	u = *count_ptr;
+	if ( !u.holds<uint32_t>() || *get_if<uint32_t>( &u ) != 99u )
+		return false;
+	u.emplace<SampleTag::COUNT>( *get_if<uint32_t>( &u ) );
+	if ( !u.holds<uint32_t>() || *get_if<uint32_t>( &u ) != 99u )
 		return false;
 
 	const int r1 = match(
@@ -175,7 +205,30 @@ constexpr bool test_union_of_and_match()
 	  b1,
 	  []( double x ) { return static_cast<int>( x * 2.0 ); },
 	  []( otherwise_t ) { return 0; } );
-	return rb == 7;
+	if ( rb != 7 )
+		return false;
+
+	// Derived union match on const lvalue, mutable lvalue, rvalue, and string<N> -> std::string_view arm
+	DerivedStrUnion du{};
+	string<8> hello{};
+	if ( !hello.assign( "bistro" ) )
+		return false;
+	du.emplace<StrUnionTag::TEXT>( hello );
+	const DerivedStrUnion& cdu = du;
+	const size_t sv_len = match(
+	  cdu,
+	  []( union_tag<StrUnionTag::NONE> ) { return size_t{ 0 }; },
+	  []( std::string_view sv ) { return sv.size(); },
+	  []( const uint32_t& n ) { return static_cast<size_t>( n ); } );
+	if ( sv_len != 6 )
+		return false;
+
+	const uint32_t rval_res = match(
+	  DerivedStrUnion{ uint32_t{ 77 } },
+	  []( union_tag<StrUnionTag::NONE> ) { return uint32_t{ 0 }; },
+	  []( const string<8>& s ) { return static_cast<uint32_t>( s.size() ); },
+	  []( uint32_t&& n ) { return n + 1u; } );
+	return rval_res == 78u;
 }
 
 constexpr bool test_string()
@@ -193,14 +246,20 @@ constexpr bool test_string()
 
 	// Truncate on UTF-8 codepoint boundary: "ab€" is 5 bytes (2 + 3), "ab€x" -> cap 4 truncates before '€' to "ab"
 	string<4> t{};
-	t.assign_truncated( "ab\xE2\x82\xACx" );
+	if ( !t.assign_truncated( "ab\xE2\x82\xACx" ) )
+		return false;
 	if ( t.view() != "ab" || t.size() != 2 )
+		return false;
+
+	// Invalid UTF-8 (including after the truncation boundary or overlong sequences) must fail and preserve t
+	if ( t.assign_truncated( "abcd\xFF" ) || t.view() != "ab" )
+		return false;
+	if ( t.assign_truncated( "a\xC0\xAF" ) || t.view() != "ab" )
 		return false;
 
 	// "€" is 3 bytes: cap 2 truncates to empty ""
 	string<2> empty_utf8{};
-	empty_utf8.assign_truncated( "\xE2\x82\xAC" );
-	if ( !empty_utf8.empty() )
+	if ( !empty_utf8.assign_truncated( "\xE2\x82\xAC" ) || !empty_utf8.empty() )
 		return false;
 
 	// repeated::assign_truncated

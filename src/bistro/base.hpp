@@ -13,6 +13,8 @@
 
 namespace bistro {
 
+static_assert( std::endian::native == std::endian::little, "bistro: only little-endian hosts are supported" );
+
 ////////////////////////////////////////////////////////////////////////////////
 
 /// Error codes of the codec. Functions return them as `std::expected` values.
@@ -210,14 +212,20 @@ namespace detail {
 	return true;
 }
 
-/// Returns the largest byte prefix `<= max_bytes` on a UTF-8 codepoint boundary.
+/// Returns the largest byte prefix `<= max_bytes` on a UTF-8 codepoint boundary,
+/// or `0` if `p[0..len)` is not valid UTF-8.
 [[nodiscard]] constexpr size_t utf8_truncate_len( const char* p, size_t len, size_t max_bytes ) noexcept
 {
-	if ( len <= max_bytes )
-		return len;
-	size_t cut = max_bytes;
-	while ( cut > 0u && ( static_cast<uint8_t>( p[cut] ) & 0xC0u ) == 0x80u )
-		--cut;
+	size_t i = 0;
+	size_t cut = 0;
+	uint32_t cp = 0;
+	while ( i < len )
+	{
+		if ( !utf8_next_cp( p, len, i, cp ) )
+			return 0;
+		if ( i <= max_bytes )
+			cut = i;
+	}
 	return cut;
 }
 

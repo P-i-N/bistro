@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import decimal
+import fractions
 import importlib
 import math
 import re
@@ -20,8 +20,10 @@ from typing import Literal, Union
 # AST & Compiled IR
 # ---------------------------------------------------------------------------
 
-PRIMITIVE_FIXED_RE = re.compile(r"^(ubits|sbits)(\d+)$")
-QNORM_RE = re.compile(r"^qnorm(\d+)$")
+PRIMITIVE_FIXED_RE = re.compile(r"^(ubits|sbits)(0|[1-9]\d*)$")
+PRIMITIVE_FIXED_LEADZERO_RE = re.compile(r"^(ubits|sbits)0\d+$")
+QNORM_RE = re.compile(r"^qnorm(0|[1-9]\d*)$")
+QNORM_LEADZERO_RE = re.compile(r"^qnorm0\d+$")
 VARINT_BYTES: dict[str, int] = {
     "uint16": 2, "int16": 2,
     "uint32": 4, "int32": 4,
@@ -247,6 +249,8 @@ class StructDecl:
     can_be_zero: bool = True
     has_align: bool = False
     schema_hash: int = 0
+    max_delta_mod64: tuple[int, ...] = ()
+    zero_delta_mod64: tuple[int, ...] = ()
 
     @property
     def named_fields(self) -> list[Field]:
@@ -266,6 +270,8 @@ class MessageDecl:
     can_be_zero: bool = True
     has_align: bool = False
     schema_hash: int = 0
+    max_delta_mod64: tuple[int, ...] = ()
+    zero_delta_mod64: tuple[int, ...] = ()
 
     @property
     def named_fields(self) -> list[Field]:
@@ -290,6 +296,7 @@ class UnionDecl:
     max_bits: int = 0
     has_align: bool = False
     schema_hash: int = 0
+    max_delta_mod64: tuple[int, ...] = ()
 
 
 Decl = Union[EnumDecl, FlagsDecl, StructDecl, MessageDecl, UnionDecl]
@@ -347,7 +354,13 @@ def is_builtin_base(base: str) -> bool:
 
 
 def f32_round(val: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", val))[0]
+    if not math.isfinite(val):
+        return val
+    try:
+        r = struct.unpack("<f", struct.pack("<f", val))[0]
+    except OverflowError:
+        return float("-inf") if val < 0.0 else float("inf")
+    return 0.0 if r == 0.0 else r
 
 
 def f32_bits_canon(val: float) -> int:
@@ -356,13 +369,54 @@ def f32_bits_canon(val: float) -> int:
     return struct.unpack("<I", struct.pack("<f", val))[0]
 
 
-def normalize_decimal_str(d: decimal.Decimal) -> str:
-    if d == 0:
-        return "0"
-    s = format(d.normalize(), "f")
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return "0" if s == "-0" else s
+@dataclasses.dataclass(frozen=True)
+class ExactDecimal:
+    frac: fractions.Fraction
+    canon: str
+    f64: float
+
+
+def parse_exact_decimal(neg: bool, raw: str, loc: SourceLoc) -> ExactDecimal:
+    if "e" in raw or "E" in raw:
+        mant_str, exp_str = re.split(r"[eE]", raw, maxsplit=1)
+        exp = int(exp_str)
+    else:
+        mant_str, exp = raw, 0
+    if "." in mant_str:
+        ip, fp = mant_str.split(".", 1)
+    else:
+        ip, fp = mant_str, ""
+    if len(ip) > 1 and ip.startswith("0"):
+        raise BistroError(f"Leading zeros are not allowed in decimal literal {raw!r}", loc)
+    scale = exp - len(fp)
+    digits = (ip + fp).lstrip("0")
+    if not digits:
+        return ExactDecimal(fractions.Fraction(0), "0", 0.0)
+    if abs(scale) > 2000:
+        raise BistroError(f"Numeric literal {('-' if neg else '') + raw!r} exponent out of range", loc)
+    tz = len(digits) - len(digits.rstrip("0"))
+    sig = digits.rstrip("0")
+    eff_scale = scale + tz
+    if eff_scale >= 0:
+        body = sig + ("0" * eff_scale)
+        num = int(sig) * (10 ** eff_scale)
+        frac = fractions.Fraction(-num if neg else num, 1)
+    else:
+        pt = len(sig) + eff_scale
+        if pt > 0:
+            body = sig[:pt] + "." + sig[pt:]
+        else:
+            body = "0." + ("0" * (-pt)) + sig
+        num = int(sig)
+        frac = fractions.Fraction(-num if neg else num, 10 ** (-eff_scale))
+    canon = f"-{body}" if neg else body
+    try:
+        f64 = float(frac)
+    except OverflowError:
+        f64 = float("-inf") if neg else float("inf")
+    if f64 == 0.0:
+        f64 = 0.0
+    return ExactDecimal(frac, canon, f64)
 
 
 def int_range_host_spec(lo: int, hi: int) -> tuple[bool, int]:
@@ -602,11 +656,19 @@ def tokenize(text: str, path: Path) -> list[Token]:
             col += 1
             buf: list[str] = []
             while i < n and text[i] != '"':
-                if text[i] == "\n":
+                if text[i] in "\r\n":
                     raise BistroError("Unterminated string literal", start_loc)
-                if text[i] == "\\" and i + 1 < n:
-                    i += 1
-                    col += 1
+                if text[i] == "\\":
+                    if i + 1 >= n or text[i + 1] in "\r\n":
+                        raise BistroError("Unterminated string literal", start_loc)
+                    esc = text[i + 1]
+                    esc_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}
+                    if esc not in esc_map:
+                        raise BistroError(f"Invalid escape sequence '\\{esc}' in string literal", SourceLoc(path, line, col))
+                    buf.append(esc_map[esc])
+                    i += 2
+                    col += 2
+                    continue
                 buf.append(text[i])
                 i += 1
                 col += 1
@@ -703,7 +765,7 @@ class Parser:
         val, tok_loc = self.parse_uint()
         return (-val if neg else val), (loc if neg else tok_loc)
 
-    def parse_decimal_number(self) -> tuple[decimal.Decimal, SourceLoc]:
+    def parse_decimal_number(self) -> tuple[ExactDecimal, SourceLoc]:
         neg = False
         loc = self.peek().loc
         if self.peek().kind == "-":
@@ -716,11 +778,8 @@ class Parser:
         raw = tok.value.replace("_", "")
         if tok.kind == "INT" and raw.lower().startswith("0x"):
             raise BistroError(f"Hex integer {tok.value!r} not allowed as numeric parameter here", tok.loc)
-        try:
-            d = decimal.Decimal(raw)
-        except decimal.InvalidOperation as e:
-            raise BistroError(f"Invalid numeric literal {tok.value!r}", tok.loc) from e
-        return (-d if neg else d), (loc if neg else tok.loc)
+        use_loc = loc if neg else tok.loc
+        return parse_exact_decimal(neg, raw, use_loc), use_loc
 
     def parse_qual_ident(self) -> tuple[str, SourceLoc]:
         first = self.expect("IDENT")
@@ -865,7 +924,7 @@ class Parser:
             if it_tok.value in KEYWORDS:
                 raise BistroError(f"Flag name {it_tok.value!r} is a reserved keyword", it_tok.loc)
             self.expect("=")
-            bit_val, _ = self.parse_int()
+            bit_val, _ = self.parse_uint()
             self.expect(";")
             items.append(FlagsItem(name=it_tok.value, bit=bit_val, loc=it_tok.loc))
         self.expect("}")
@@ -880,7 +939,11 @@ class Parser:
         if allow_sparse:
             valid_mods.add("sparse")
 
-        while self.peek().kind == "IDENT" and self.peek().value in {"optional", "sparse", "clamped", "truncated"}:
+        while (
+            self.peek().kind == "IDENT"
+            and self.peek().value in {"optional", "sparse", "clamped", "truncated"}
+            and self.peek(1).kind != "."
+        ):
             m_tok = self.advance()
             if m_tok.value == "sparse" and not allow_sparse:
                 raise BistroError("'sparse' modifier is not allowed on union variants", m_tok.loc)
@@ -891,6 +954,8 @@ class Parser:
         base, base_loc = self.parse_qual_ident()
         if not mods:
             loc = base_loc
+        if PRIMITIVE_FIXED_LEADZERO_RE.match(base) or QNORM_LEADZERO_RE.match(base):
+            raise BistroError(f"Invalid leading zero in bit-width type {base!r}", base_loc)
 
         t = TypeRef(
             base=base,
@@ -923,8 +988,8 @@ class Parser:
             self.expect(",")
             dmax, dmax_loc = self.parse_decimal_number()
             self.expect(">")
-            min_f = f32_round(float(dmin))
-            max_f = f32_round(float(dmax))
+            min_f = f32_round(dmin.f64)
+            max_f = f32_round(dmax.f64)
             if not (math.isfinite(min_f) and math.isfinite(max_f)):
                 raise BistroError(f"qnorm bounds must be finite float32 values", dmin_loc)
             if not (min_f < max_f):
@@ -939,7 +1004,7 @@ class Parser:
                 t.qnorm_q_zero = 0
             elif t.qnorm_min <= 0.0 <= t.qnorm_max:
                 m = (1 << w) - 1
-                q_z = int(((0.0 - t.qnorm_min) / (t.qnorm_max - t.qnorm_min)) * m + 0.5)
+                q_z = math.floor(((0.0 - t.qnorm_min) / (t.qnorm_max - t.qnorm_min)) * m + 0.5)
                 t.qnorm_q_zero = min(m, max(0, q_z))
         elif base == "fixed":
             self.expect("<")
@@ -949,41 +1014,44 @@ class Parser:
             self.expect(",")
             dstep, dstep_loc = self.parse_decimal_number()
             self.expect(">")
-            if dstep <= 0:
-                raise BistroError(f"fixed step must be > 0 (got {dstep})", dstep_loc)
-            if dmin >= dmax:
-                raise BistroError(f"fixed requires min < max (got {dmin} >= {dmax})", dmax_loc)
-            diff = dmax - dmin
-            if diff % dstep != 0:
+            if dstep.frac <= 0:
+                raise BistroError(f"fixed step must be > 0 (got {dstep.canon})", dstep_loc)
+            if dmin.frac >= dmax.frac:
+                raise BistroError(f"fixed requires min < max (got {dmin.canon} >= {dmax.canon})", dmax_loc)
+            ratio = (dmax.frac - dmin.frac) / dstep.frac
+            if ratio.denominator != 1:
                 raise BistroError(
-                    f"fixed (max - min) must be an exact integer multiple of step ({diff} / {dstep})",
+                    f"fixed (max - min) must be an exact integer multiple of step ({dmax.canon} - {dmin.canon}) / {dstep.canon}",
                     dstep_loc,
                 )
-            steps = int(diff // dstep)
+            steps = ratio.numerator
             if not (1 <= steps <= (1 << 24) - 1):
                 raise BistroError(
                     f"fixed step count {steps} out of range 1..{(1 << 24) - 1}",
                     dstep_loc,
                 )
-            min_f = f32_round(float(dmin))
-            max_f = f32_round(float(dmax))
+            if not (math.isfinite(dmin.f64) and math.isfinite(dmax.f64) and math.isfinite(dstep.f64) and dstep.f64 > 0.0):
+                raise BistroError("fixed min/max/step must be finite float values", dmin_loc)
+            min_f = f32_round(dmin.f64)
+            max_f = f32_round(dmax.f64)
             if not (math.isfinite(min_f) and math.isfinite(max_f)) or not (min_f < max_f):
                 raise BistroError("fixed min/max must be finite float32 values with f32(min) < f32(max)", dmin_loc)
-            t.fixed_min_dec = normalize_decimal_str(dmin)
-            t.fixed_max_dec = normalize_decimal_str(dmax)
-            t.fixed_step_dec = normalize_decimal_str(dstep)
-            t.fixed_min = float(dmin)
-            t.fixed_max = float(dmax)
-            t.fixed_step = float(dstep)
+            t.fixed_min_dec = dmin.canon
+            t.fixed_max_dec = dmax.canon
+            t.fixed_step_dec = dstep.canon
+            t.fixed_min = 0.0 if dmin.f64 == 0.0 else dmin.f64
+            t.fixed_max = 0.0 if dmax.f64 == 0.0 else dmax.f64
+            t.fixed_step = dstep.f64
             t.fixed_steps = steps
             t.fixed_width = ceil_log2(steps + 1)
-            if dmin <= 0 <= dmax:
-                if (-dmin) % dstep == 0:
+            if dmin.frac <= 0 <= dmax.frac:
+                r0 = (-dmin.frac) / dstep.frac
+                if r0.denominator == 1:
                     t.fixed_exact_zero = True
-                    t.fixed_q_zero = int((-dmin) // dstep)
+                    t.fixed_q_zero = r0.numerator
                 else:
                     t.fixed_exact_zero = False
-                    t.fixed_q_zero = min(steps, max(0, int((0.0 - t.fixed_min) / t.fixed_step + 0.5)))
+                    t.fixed_q_zero = min(steps, max(0, math.floor((0.0 - t.fixed_min) / t.fixed_step + 0.5)))
 
         if self.peek().kind == "[":
             raise BistroError(
@@ -1386,7 +1454,10 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             chain = " -> ".join(str(p.name) for p in [*loading, path])
             raise BistroError(f"Cyclic import detected: {chain}")
         loading.append(path)
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise BistroError(f"Schema file {path} is not valid UTF-8: {exc}") from exc
         sf = Parser(tokenize(text, path), path).parse_file()
         for rel, loc in sf.imports:
             imp_path = _find_import(rel, path, include_dirs, loc)
@@ -1533,6 +1604,55 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
     for d in all_types.values():
         visit(d)
 
+    def _max_end_base(t: TypeRef, pos: int) -> int:
+        if t.resolved is not None and isinstance(t.resolved, (StructDecl, MessageDecl, UnionDecl)) and t.resolved.max_delta_mod64:
+            return pos + t.resolved.max_delta_mod64[pos & 63]
+        return pos + base_max_bits(t)
+
+    def _max_end_type(t: TypeRef, pos: int) -> int:
+        if t.optional:
+            pos += 1
+        sp = 1 if t.sparse else 0
+        if t.array_kind == "bounded":
+            assert t.array_size is not None
+            pos += t.length_bits(False)
+            if type_has_align(t):
+                for _ in range(t.array_size):
+                    pos = _max_end_base(t, pos + sp)
+            else:
+                pos += t.array_size * (sp + base_max_bits(t))
+            return pos
+        if t.array_kind == "fixed":
+            assert t.array_size is not None
+            if type_has_align(t):
+                for _ in range(t.array_size):
+                    pos = _max_end_base(t, pos + sp)
+            else:
+                pos += t.array_size * (sp + base_max_bits(t))
+            return pos
+        return _max_end_base(t, pos + sp)
+
+    def _zero_end_base(t: TypeRef, pos: int) -> int:
+        if t.resolved is not None and isinstance(t.resolved, (StructDecl, MessageDecl)) and t.resolved.zero_delta_mod64:
+            return pos + t.resolved.zero_delta_mod64[pos & 63]
+        return pos + base_zero_bits(t)
+
+    def _zero_end_type(t: TypeRef, pos: int) -> int:
+        if t.optional:
+            return pos + 1
+        if t.array_kind == "bounded":
+            return pos + t.length_bits(False)
+        if t.sparse:
+            return pos + (t.array_size if t.array_kind == "fixed" and t.array_size is not None else 1)
+        if t.array_kind == "fixed":
+            assert t.array_size is not None
+            if type_has_align(t):
+                for _ in range(t.array_size):
+                    pos = _zero_end_base(t, pos)
+                return pos
+            return pos + t.array_size * base_zero_bits(t)
+        return _zero_end_base(t, pos)
+
     # Compute zero-ability, zero_bits, maskability, sparse validity, has_align, tag_bits, max_bits, schema_hash
     reachable: dict[str, dict[str, Decl]] = {}
     for d in topo:
@@ -1572,20 +1692,43 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 True if f.kind != "field" else _type_can_be_zero(f.type)  # type: ignore[arg-type]
                 for f in d.fields
             )
-            max_b = 0
             for f in d.fields:
                 if f.kind == "reserved":
                     f.zero_bits = f.reserved_bits
-                    max_b += f.reserved_bits
                 elif f.kind == "align":
                     f.zero_bits = 0
-                    max_b += f.align_bits - 1
                 else:
                     assert f.type is not None
                     f.zero_bits = type_zero_bits(f.type) if _type_can_be_zero(f.type) else 0
-                    max_b += type_max_bits(f.type)
-            d.zero_bits = sum(f.zero_bits for f in d.fields) if d.can_be_zero else 0
-            d.max_bits = max_b
+            max_deltas: list[int] = []
+            zero_deltas: list[int] = []
+            for s in range(64 if d.has_align else 1):
+                p = s
+                pz = s
+                for f in d.fields:
+                    if f.kind == "reserved":
+                        p += f.reserved_bits
+                        pz += f.reserved_bits
+                    elif f.kind == "align":
+                        mask = f.align_bits - 1
+                        p += (f.align_bits - (p & mask)) & mask
+                        pz += (f.align_bits - (pz & mask)) & mask
+                    else:
+                        assert f.type is not None
+                        p = _max_end_type(f.type, p)
+                        if d.can_be_zero:
+                            pz = _zero_end_type(f.type, pz)
+                max_deltas.append(p - s)
+                if d.can_be_zero:
+                    zero_deltas.append(pz - s)
+            d.max_delta_mod64 = tuple(max_deltas * 64) if len(max_deltas) == 1 else tuple(max_deltas)
+            d.max_bits = d.max_delta_mod64[0]
+            if d.can_be_zero:
+                d.zero_delta_mod64 = tuple(zero_deltas * 64) if len(zero_deltas) == 1 else tuple(zero_deltas)
+                d.zero_bits = min(zero_deltas)
+            else:
+                d.zero_delta_mod64 = ()
+                d.zero_bits = 0
         elif isinstance(d, MessageDecl):
             d.has_align = any(
                 f.kind == "align" or (f.kind == "field" and f.type is not None and type_has_align(f.type))
@@ -1596,18 +1739,15 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 for f in d.fields
             )
             m_idx = 0
-            max_b = 0
             for f in d.fields:
                 if f.kind == "reserved":
                     f.zero_bits = f.reserved_bits
                     f.maskable = False
                     f.mask_index = None
-                    max_b += f.reserved_bits
                 elif f.kind == "align":
                     f.zero_bits = 0
                     f.maskable = False
                     f.mask_index = None
-                    max_b += f.align_bits - 1
                 else:
                     assert f.type is not None
                     can_z = _type_can_be_zero(f.type)
@@ -1618,21 +1758,54 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         m_idx += 1
                     else:
                         f.mask_index = None
-                    max_b += type_max_bits(f.type)
             d.mask_bits = m_idx
             header = 1 if d.mask_bits > 0 else 0
-            d.max_bits = header + max_b
-            if not d.can_be_zero:
-                d.zero_bits = 0
-            elif d.mask_bits == 0:
-                d.zero_bits = sum(f.zero_bits for f in d.fields)
+            mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
+            max_deltas = []
+            zero_deltas = []
+            for s in range(64 if d.has_align else 1):
+                p = s + header
+                pz0 = s + header
+                pz1 = s + 1 + mask_wire
+                for f in d.fields:
+                    if f.kind == "reserved":
+                        p += f.reserved_bits
+                        pz0 += f.reserved_bits
+                        pz1 += f.reserved_bits
+                    elif f.kind == "align":
+                        mask = f.align_bits - 1
+                        p += (f.align_bits - (p & mask)) & mask
+                        pz0 += (f.align_bits - (pz0 & mask)) & mask
+                        pz1 += (f.align_bits - (pz1 & mask)) & mask
+                    else:
+                        assert f.type is not None
+                        p = _max_end_type(f.type, p)
+                        if d.can_be_zero:
+                            pz0 = _zero_end_type(f.type, pz0)
+                            if not f.maskable:
+                                pz1 = _zero_end_type(f.type, pz1)
+                max_deltas.append(p - s)
+                if d.can_be_zero:
+                    pz = pz0 if d.mask_bits == 0 else min(pz0, pz1)
+                    zero_deltas.append(pz - s)
+            d.max_delta_mod64 = tuple(max_deltas * 64) if len(max_deltas) == 1 else tuple(max_deltas)
+            d.max_bits = d.max_delta_mod64[0]
+            if d.can_be_zero:
+                d.zero_delta_mod64 = tuple(zero_deltas * 64) if len(zero_deltas) == 1 else tuple(zero_deltas)
+                d.zero_bits = min(zero_deltas)
             else:
-                mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
-                d.zero_bits = 1 + mask_wire + sum(f.zero_bits for f in d.fields if not f.maskable)
+                d.zero_delta_mod64 = ()
+                d.zero_bits = 0
         elif isinstance(d, UnionDecl):
             d.has_align = any(v.type is not None and type_has_align(v.type) for v in d.variants)
             d.tag_bits = ceil_log2(len(d.variants))
-            d.max_bits = d.tag_bits + max((type_max_bits(v.type) if v.type else 0) for v in d.variants)
+            max_deltas = []
+            for s in range(64 if d.has_align else 1):
+                p_tag = s + d.tag_bits
+                p_end = max((_max_end_type(v.type, p_tag) if v.type else p_tag) for v in d.variants)
+                max_deltas.append(p_end - s)
+            d.max_delta_mod64 = tuple(max_deltas * 64) if len(max_deltas) == 1 else tuple(max_deltas)
+            d.max_bits = d.max_delta_mod64[0]
 
         if isinstance(d, (StructDecl, MessageDecl, UnionDecl)) and d.max_bits > MAX_PACKET_BITS:
             kind_name = type(d).__name__.removesuffix("Decl")
@@ -1685,10 +1858,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--print-info", action="store_true", help="Print resolved schema summary and SchemaHash")
     ap.add_argument("--Werror", action="store_true", help="Treat naming warnings as errors")
     ap.add_argument("--clang-format", action="store_true",
-                    help="Format generated C++ headers in-place with clang-format (if available)")
-    ap.add_argument("--strict-order", action="store_true",
-                    help="Keep struct fields in .bistro schema order instead of reordering to minimize padding")
+                    help="Format generated C++ headers with clang-format (if available)")
+    ap.add_argument("--strict-order", action="store_true", default=None,
+                    help="Keep struct fields in .bistro schema order (default)")
+    ap.add_argument("--pack-layout", action="store_true",
+                    help="Reorder C++/C# struct fields by alignment to minimize host padding")
     args = ap.parse_args(argv)
+    strict_order = not args.pack_layout
 
     try:
         unit = compile_schema(args.schema, args.includes)
@@ -1713,6 +1889,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"max={d.max_bits}b ({max_bytes(d.max_bits)}B{extra})"
             )
 
+    clang_fmt: str | None = None
+    if args.clang_format and args.cpp_out is not None:
+        clang_fmt = shutil.which("clang-format")
+        if clang_fmt is None:
+            print(
+                "bistroc: warning: --clang-format requested, but 'clang-format' was not found on PATH; skipping",
+                file=sys.stderr,
+            )
+
     targets = [
         (args.cpp_out, "bistroc_generator_cpp"),
         (args.csharp_out, "bistroc_generator_csharp"),
@@ -1721,28 +1906,18 @@ def main(argv: list[str] | None = None) -> int:
     ]
     for out_dir, mod_name in targets:
         if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            gen = importlib.import_module(mod_name)
             try:
-                if mod_name in ("bistroc_generator_cpp", "bistroc_generator_csharp"):
-                    written = gen.generate(unit, out_dir, strict_order=args.strict_order)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                gen = importlib.import_module(mod_name)
+                if mod_name == "bistroc_generator_cpp":
+                    written = gen.generate(unit, out_dir, strict_order=strict_order, clang_format=clang_fmt)
+                elif mod_name == "bistroc_generator_csharp":
+                    written = gen.generate(unit, out_dir, strict_order=strict_order)
                 else:
                     written = gen.generate(unit, out_dir)
-            except BistroError as exc:
+            except (BistroError, OSError) as exc:
                 print(f"bistroc: error: {exc}", file=sys.stderr)
                 return 1
-            if args.clang_format and mod_name == "bistroc_generator_cpp" and written:
-                clang_fmt = shutil.which("clang-format")
-                if clang_fmt is None:
-                    print(
-                        "bistroc: warning: --clang-format requested, but 'clang-format' was not found on PATH; skipping",
-                        file=sys.stderr,
-                    )
-                else:
-                    res = subprocess.run([clang_fmt, "-i", *(str(p) for p in written)], check=False)
-                    if res.returncode != 0:
-                        print(f"bistroc: error: clang-format failed with exit code {res.returncode}", file=sys.stderr)
-                        return 1
             for p in written:
                 print(f"Generated {p}")
 

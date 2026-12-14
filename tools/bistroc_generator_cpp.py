@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import struct
+import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -42,7 +44,8 @@ _CPP_KEYWORDS = {
     "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
     "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
 }
-_CPP_UNION_RESERVED = {"Tag", "base_type", "make"}
+_CPP_UNION_RESERVED = {"Tag", "base_type", "make", "tag_type", "variant_count", "tag", "index", "emplace", "holds", "get_if"}
+_CPP_NAMESPACE_RESERVED = {"kSchemaHash", "kUnitFeatures", "detail_tags"}
 
 
 def _check_cpp_ident(name: str, kind: str, loc) -> None:
@@ -116,7 +119,7 @@ def _emit_const_cpp(c: ConstDecl) -> str:
 
 def _base_cpp_type(t: TypeRef, cur_pkg: str) -> str:
     if t.resolved is not None:
-        return t.resolved.name if t.resolved.package == cur_pkg else _fqn_cpp(t.resolved)
+        return _fqn_cpp(t.resolved)
     b = t.base
     if b == "bool":
         return "bool"
@@ -193,21 +196,81 @@ def _field_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     return _base_cpp_align(t, decl_align)
 
 
-def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
+def _align_up(val: int, align: int) -> int:
+    return (val + align - 1) & ~(align - 1)
+
+
+def _field_cpp_size(t: TypeRef, decl_align: dict[str, int], decl_size: dict[str, int]) -> int:
+    ea = _field_cpp_align(t, decl_align)
+    if t.base in ("bytes", "string", "ascii"):
+        esz = 1
+    elif t.resolved is not None:
+        esz = decl_size[t.resolved.fqn]
+    else:
+        esz = ea
+    assert t.array_size is not None or t.array_kind == "none"
+    if t.array_kind == "fixed":
+        inner_sz = esz * (t.array_size or 1)
+    elif t.array_kind == "bounded":
+        inner_sz = _align_up(esz * (t.array_size or 1) + 1, ea)
+    else:
+        inner_sz = esz
+    if t.optional:
+        return _align_up(inner_sz + 1, ea)
+    return inner_sz
+
+
+def _compute_decl_alignments(unit: CompiledUnit, strict_order: bool = True) -> dict[str, int]:
     decl_align: dict[str, int] = {}
+    decl_size: dict[str, int] = {}
     for d in unit.topo_order:
         if isinstance(d, (EnumDecl, FlagsDecl)):
-            decl_align[d.fqn] = _uint_bytes(d.width)
+            sz = _uint_bytes(d.width)
+            decl_align[d.fqn] = sz
+            decl_size[d.fqn] = sz
         elif isinstance(d, (StructDecl, MessageDecl)):
-            decl_align[d.fqn] = max(
+            al = max(
                 (_field_cpp_align(f.type, decl_align) for f in d.named_fields if f.type is not None),
                 default=1,
             )
+            decl_align[d.fqn] = al
+            if not d.named_fields:
+                sz = 1
+            else:
+                fields = (
+                    d.named_fields
+                    if strict_order
+                    else sorted(d.named_fields, key=lambda f: -_field_cpp_align(f.type, decl_align))  # type: ignore[arg-type]
+                )
+                off = 0
+                for f in fields:
+                    assert f.type is not None
+                    fa = _field_cpp_align(f.type, decl_align)
+                    off = _align_up(off, fa) + _field_cpp_size(f.type, decl_align, decl_size)
+                sz = _align_up(off, al)
+            if sz > 65535:
+                raise BistroError(
+                    f"C++ host sizeof({d.fqn}) is {sz} bytes, exceeding the 65535-byte compact descriptor limit",
+                    d.loc,
+                )
+            decl_size[d.fqn] = sz
         elif isinstance(d, UnionDecl):
-            decl_align[d.fqn] = max(
+            al = max(
                 (_field_cpp_align(v.type, decl_align) for v in d.variants if v.type is not None),
                 default=1,
             )
+            decl_align[d.fqn] = al
+            payload_sz = max(
+                (_field_cpp_size(v.type, decl_align, decl_size) for v in d.variants if v.type is not None),
+                default=1,
+            )
+            sz = _align_up(_align_up(payload_sz, al) + 1, al)
+            if sz > 65535:
+                raise BistroError(
+                    f"C++ host sizeof({d.fqn}) is {sz} bytes, exceeding the 65535-byte compact descriptor limit",
+                    d.loc,
+                )
+            decl_size[d.fqn] = sz
     return decl_align
 
 
@@ -306,6 +369,8 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
             for f in d.fields:
                 if f.kind in ("reserved", "align"):
                     feats.add(f"{prefix}FEAT_PAD_ALIGN")
+                    if (f.kind == "reserved" and f.reserved_bits > 32) or (f.kind == "align" and f.align_bits > 32):
+                        feats.add(f"{prefix}FEAT_BITS64")
                 else:
                     assert f.type is not None
                     add_typeref(f.type)
@@ -456,10 +521,16 @@ def _field_op_info(
 def _validate_cpp_file(sf: SchemaFile) -> None:
     for seg in sf.package.split("."):
         _check_cpp_ident(seg, "package segment", sf.package_loc)
+        if seg == "detail_tags":
+            raise BistroError("C++ reserved identifier 'detail_tags' cannot be used as package segment", sf.package_loc)
     for c in sf.consts:
         _check_cpp_ident(c.name, "const name", c.loc)
+        if c.name in _CPP_NAMESPACE_RESERVED or c.name.startswith(("kSchemaHash_", "kUnitFeatures_")):
+            raise BistroError(f"C++ reserved identifier {c.name!r} cannot be used as const name", c.loc)
     for d in sf.decls:
         _check_cpp_ident(d.name, "type name", d.loc)
+        if d.name in _CPP_NAMESPACE_RESERVED or d.name.startswith(("kSchemaHash_", "kUnitFeatures_")):
+            raise BistroError(f"C++ reserved identifier {d.name!r} cannot be used as type name", d.loc)
         if isinstance(d, EnumDecl):
             for it in d.items:
                 _check_cpp_ident(it.name, f"enumerator in {d.fqn}", it.loc)
@@ -469,11 +540,22 @@ def _validate_cpp_file(sf: SchemaFile) -> None:
         elif isinstance(d, (StructDecl, MessageDecl)):
             for f in d.named_fields:
                 _check_cpp_ident(f.name, f"field in {d.fqn}", f.loc)
+                if f.name == d.name:
+                    raise BistroError(f"C++ field {f.name!r} cannot have the same name as enclosing {d.fqn}", f.loc)
         elif isinstance(d, UnionDecl):
+            seen_factories: set[str] = set()
             for v in d.variants:
                 _check_cpp_ident(v.name, f"variant in {d.fqn}", v.loc)
-                if v.name in _CPP_UNION_RESERVED or f"make_{v.name}" in _CPP_UNION_RESERVED:
+                factory = f"make_{v.name}"
+                if (
+                    v.name in _CPP_UNION_RESERVED
+                    or factory in _CPP_UNION_RESERVED
+                    or v.name == d.name
+                    or factory == d.name
+                    or factory in seen_factories
+                ):
                     raise BistroError(f"C++ union member collision on {v.name!r} in {d.fqn}", v.loc)
+                seen_factories.add(factory)
 
 
 def _header_rel_path(sf: SchemaFile) -> Path:
@@ -515,9 +597,16 @@ def _emit_file(
     ]
     if sf.path == unit.root.path:
         unit_feats = _compute_features_for_decls(unit.topo_order, prefix="bistro::")
+        pkg_guard = "BISTRO_UNIT_CONSTS_" + re.sub(r"[^A-Za-z0-9_]", "_", sf.package)
+        stem_ident = re.sub(r"[^A-Za-z0-9_]", "_", sf.path.stem)
         lines += [
+            f"inline constexpr uint32_t kSchemaHash_{stem_ident} = 0x{unit.schema_hash:08X}u;",
+            f"inline constexpr uint32_t kUnitFeatures_{stem_ident} = {unit_feats};",
+            f"#ifndef {pkg_guard}",
+            f"#define {pkg_guard}",
             f"inline constexpr uint32_t kSchemaHash = 0x{unit.schema_hash:08X}u;",
             f"inline constexpr uint32_t kUnitFeatures = {unit_feats};",
+            "#endif",
             "",
         ]
 
@@ -660,8 +749,7 @@ def _emit_file(
         elif isinstance(d, (StructDecl, MessageDecl)):
             is_msg = isinstance(d, MessageDecl)
             tk = "detail::TK_MESSAGE" if is_msg else "detail::TK_STRUCT"
-            if d.has_align:
-                tk = f"static_cast<uint8_t>({tk} | detail::TF_HAS_ALIGN)"
+            has_al = "true" if d.has_align else "false"
             mask_bits = d.mask_bits if is_msg else 0
             cbz = "true" if d.can_be_zero else "false"
             mbytes = max_bytes(d.max_bits)
@@ -693,8 +781,8 @@ def _emit_file(
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
-                f"  static_assert(sizeof({fqn}) <= 4095, "
-                '"bistro: type exceeds 4095-byte compact descriptor limit");',
+                f"  static_assert(sizeof({fqn}) <= 65535, "
+                '"bistro: type exceeds 65535-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 f"  static constexpr bool is_message = {'true' if is_msg else 'false'};",
                 f"  static constexpr bool can_be_zero = {cbz};",
@@ -704,6 +792,8 @@ def _emit_file(
                 f"  static constexpr uint32_t own_features = {own_feats};",
                 "#ifdef BISTRO_FEATURES",
                 "  static constexpr uint32_t features = BISTRO_FEATURES;",
+                "  static_assert((features & own_features) == own_features, "
+                '"bistro: BISTRO_FEATURES is missing flags required by this type");',
                 "#else",
                 "  static constexpr uint32_t features = own_features;",
                 "#endif",
@@ -728,8 +818,8 @@ def _emit_file(
 
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
-                f"{tk}, {mask_bits}, {len(d.fields)}, {mbytes}, "
-                f"detail::pack_size_flags(sizeof({fqn}), alignof({fqn}), {cbz}), "
+                f"detail::pack_type_kind({tk}, {has_al}, {cbz}, alignof({fqn})), {mask_bits}, {len(d.fields)}, {mbytes}, "
+                f"static_cast<uint16_t>(sizeof({fqn})), "
                 f"{d.zero_bits}, {fptr}, {sptr} }};",
                 "};",
                 "",
@@ -737,9 +827,7 @@ def _emit_file(
         elif isinstance(d, UnionDecl):
             mbytes = max_bytes(d.max_bits)
             own_feats = _compute_features_for_decls(unit.reachable[d.fqn].values())
-            tk = "detail::TK_UNION"
-            if d.has_align:
-                tk = f"static_cast<uint8_t>({tk} | detail::TF_HAS_ALIGN)"
+            has_al = "true" if d.has_align else "false"
             sub_map = {}
             sub_list = []
             aux_decls = []
@@ -758,8 +846,8 @@ def _emit_file(
             lines += [
                 "template <>",
                 f"struct traits<{fqn}> {{",
-                f"  static_assert(sizeof({fqn}) <= 4095, "
-                '"bistro: type exceeds 4095-byte compact descriptor limit");',
+                f"  static_assert(sizeof({fqn}) <= 65535, "
+                '"bistro: type exceeds 65535-byte compact descriptor limit");',
                 f"  static constexpr uint32_t schema_hash = 0x{d.schema_hash:08X}u;",
                 "  static constexpr bool is_union = true;",
                 f"  static constexpr size_t tag_bits = {d.tag_bits};",
@@ -769,6 +857,8 @@ def _emit_file(
                 f"  static constexpr uint32_t own_features = {own_feats};",
                 "#ifdef BISTRO_FEATURES",
                 "  static constexpr uint32_t features = BISTRO_FEATURES;",
+                "  static_assert((features & own_features) == own_features, "
+                '"bistro: BISTRO_FEATURES is missing flags required by this type");',
                 "#else",
                 "  static constexpr uint32_t features = own_features;",
                 "#endif",
@@ -790,8 +880,8 @@ def _emit_file(
 
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
-                f"{tk}, {d.tag_bits}, {len(d.variants)}, {mbytes}, "
-                f"detail::pack_size_flags(sizeof({fqn}), alignof({fqn}), false), "
+                f"detail::pack_type_kind(detail::TK_UNION, {has_al}, false, alignof({fqn})), {d.tag_bits}, {len(d.variants)}, {mbytes}, "
+                f"static_cast<uint16_t>(sizeof({fqn})), "
                 f"detail::union_access::tag_offset<{fqn}::base_type>(), fields, {sptr} }};",
                 "};",
                 "",
@@ -801,11 +891,29 @@ def _emit_file(
     return "\n".join(lines)
 
 
-def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = False) -> list[Path]:
-    decl_align = _compute_decl_alignments(unit)
+def generate(
+    unit: CompiledUnit,
+    out_dir: Path,
+    *,
+    strict_order: bool = True,
+    clang_format: str | None = None,
+) -> list[Path]:
+    decl_align = _compute_decl_alignments(unit, strict_order=strict_order)
     written: list[Path] = []
     for sf in unit.files.values():
         out_path = out_dir / _header_rel_path(sf)
-        write_if_changed(out_path, _emit_file(unit, sf, decl_align, strict_order))
+        content = _emit_file(unit, sf, decl_align, strict_order)
+        if clang_format is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.parent / f".{out_path.name}.fmt.{os.getpid()}"
+            try:
+                tmp_path.write_text(content, encoding="utf-8")
+                res = subprocess.run([clang_format, "-i", str(tmp_path)], check=False)
+                if res.returncode != 0:
+                    raise BistroError(f"clang-format failed with exit code {res.returncode}")
+                content = tmp_path.read_text(encoding="utf-8")
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        write_if_changed(out_path, content)
         written.append(out_path)
     return written

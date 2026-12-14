@@ -168,8 +168,22 @@ constexpr bool test_ubits_sbits()
 		return false;
 	if ( !w.write_ubits( std::numeric_limits<uint64_t>::max(), 64 ) )
 		return false;
+	if ( w.write_ubits( 0, 0 ).error() != error::OUT_OF_RANGE ||
+	     w.write_ubits( 0, 65 ).error() != error::OUT_OF_RANGE ||
+	     w.write_sbits( 0, 0 ).error() != error::OUT_OF_RANGE ||
+	     w.write_sbits( 0, 1 ).error() != error::OUT_OF_RANGE ||
+	     w.write_sbits( 0, 65 ).error() != error::OUT_OF_RANGE )
+		return false;
 	const auto written = w.finish();
 	if ( !written )
+		return false;
+
+	bit_reader r_bad( std::span<const uint8_t>( buf ).first( *written ) );
+	if ( r_bad.read_ubits( 0 ).error() != error::OUT_OF_RANGE ||
+	     r_bad.read_ubits( 65 ).error() != error::OUT_OF_RANGE ||
+	     r_bad.read_sbits( 0 ).error() != error::OUT_OF_RANGE ||
+	     r_bad.read_sbits( 1 ).error() != error::OUT_OF_RANGE ||
+	     r_bad.read_sbits( 65 ).error() != error::OUT_OF_RANGE )
 		return false;
 
 	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );

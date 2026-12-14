@@ -67,6 +67,16 @@ internal static class Program
             Check(w.WriteQNorm(float.NaN, 5, -1.0, 2.0, -1.0f, 1.0f, 15u, true, false) == BistroError.OutOfRange, "sym qnorm NaN");
             Check(w.WriteFixed(float.NaN, 6, 0.0, 0.5, 0.0f, 10.0f, 20u, false) == BistroError.OutOfRange, "fixed NaN");
             Check(w.WriteFixed(10.5f, 6, 0.0, 0.5, 0.0f, 10.0f, 20u, false) == BistroError.OutOfRange, "fixed > max");
+            Check(w.WriteUBits(0, 0) == BistroError.OutOfRange && w.WriteUBits(0, 65) == BistroError.OutOfRange, "write ubits width bounds");
+            Check(w.WriteSBits(0, 0) == BistroError.OutOfRange && w.WriteSBits(0, 1) == BistroError.OutOfRange && w.WriteSBits(0, 65) == BistroError.OutOfRange, "write sbits width bounds");
+        }
+
+        // Invalid bit widths on BitReader
+        {
+            ReadOnlySpan<byte> sample = stackalloc byte[] { 0xFF, 0xFF };
+            var r = new BitReader(sample);
+            Check(r.ReadUBits(0, out _) == BistroError.OutOfRange && r.ReadUBits(65, out _) == BistroError.OutOfRange, "read ubits width bounds");
+            Check(r.ReadSBits(0, out _) == BistroError.OutOfRange && r.ReadSBits(1, out _) == BistroError.OutOfRange && r.ReadSBits(65, out _) == BistroError.OutOfRange, "read sbits width bounds");
         }
 
         // Forbidden sym qnorm -2^(W-1) on decode
@@ -219,13 +229,22 @@ internal static class Program
     {
         Span<byte> wire = stackalloc byte[KitchenSink.MaxBytes];
 
-        // Overlapped C# union storage verification + active-variant equality
+        // Overlapped C# union storage verification + active-variant equality + safe Kind mutation
         Check(Unsafe.SizeOf<Packet>() < Unsafe.SizeOf<WeaponStatus>() + Unsafe.SizeOf<BootloaderCommand>() + 4,
               "Packet union uses overlapped storage");
-        Packet dirtyUnion = Packet.FromWeapon(new WeaponStatus { ShotCounter = 99, Ammo = 77 });
+        var bigWs = new WeaponStatus { ShotCounter = 99, Ammo = 45 };
+        for (byte i = 0; i < 16; i++)
+            bigWs.Values.TryAdd(i);
+        Packet dirtyUnion = Packet.FromWeapon(bigWs);
         dirtyUnion.Kind = Packet.Tag.Ping;
         Check(dirtyUnion == Packet.FromPing() && dirtyUnion.Equals(Packet.FromPing()),
               "union equality ignores inactive variant bytes");
+
+        // Mutating Kind directly to another payload variant clears overlapped storage (never throws on stale Count)
+        Packet mutatedUnion = Packet.FromWeapon(bigWs);
+        mutatedUnion.Kind = Packet.Tag.Boot;
+        Check(mutatedUnion == Packet.FromBoot(default) && mutatedUnion.Encode(wire, out int mutBytes) == BistroError.Ok && mutBytes > 0,
+              "mutating Kind clears overlapped storage safely");
 
         // UnmaskedMessage (M == 0) & NonZeroMessage (M == 1, 0-bit mask -> 3 bits = 1B when tag_id == 0)
         var um = default(UnmaskedMessage);
@@ -301,19 +320,49 @@ internal static class Program
         Check(ksDec.SingleBounded.Count == 1 && ksDec.SingleBounded[0] == 9, "ks single_bounded");
         Check(ksDec.Dup.HasValue && ksDec.Dup.Value.Kind == DuplicateTypes.Tag.Channel && ksDec.Dup.Value.Channel == 12, "ks dup");
 
-        // Verify zero heap allocations during hot encode + decode + Equals loop
+        // Verify zero heap allocations during hot encode + decode + Equals + GetHashCode loop
         _ = ks.Encode(wire, out n);
         _ = KitchenSink.Decode(wire[..n], out ksDec, out r);
         _ = ksDec.Equals(ks);
+        _ = ksDec.GetHashCode();
         long before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 100; i++)
         {
             _ = ks.Encode(wire, out n);
             _ = KitchenSink.Decode(wire[..n], out ksDec, out r);
             _ = ksDec == ks;
+            _ = ksDec.GetHashCode();
         }
         long after = GC.GetAllocatedBytesForCurrentThread();
         Check(after == before, $"zero allocations expected, got {after - before} bytes");
+
+        // NaN reflexivity on IEquatable<T>.Equals and == across Half, float, double
+        var ksNanA = ks;
+        ksNanA.F16 = Half.NaN;
+        ksNanA.F32 = float.NaN;
+        ksNanA.F64 = double.NaN;
+        var ksNanB = ksNanA;
+        Check(ksNanA.Equals(ksNanB) && ksNanA == ksNanB && ksNanA.GetHashCode() == ksNanB.GetHashCode(),
+              "NaN reflexivity in IEquatable<T>.Equals and GetHashCode");
+
+        // Non-degenerate GetHashCode distribution
+        var c1 = new BootloaderCommand { RequestId = 1, Cmd = Command.Run, Param = 10 };
+        var c2 = new BootloaderCommand { RequestId = 2, Cmd = Command.Halt, Param = 20 };
+        Check(c1.GetHashCode() != c2.GetHashCode(), "distinct BootloaderCommand hashes");
+        Check(Packet.FromBoot(c1).GetHashCode() != Packet.FromBoot(c2).GetHashCode(), "distinct Packet union hashes");
+
+        // BistroRepeated indexer bounds-checks against Count (not Capacity)
+        var emptyRep = default(BistroRepeated<byte, WeaponStatus.ValuesBuf>);
+        bool idxThrew = false;
+        try
+        {
+            _ = emptyRep[0];
+        }
+        catch (IndexOutOfRangeException)
+        {
+            idxThrew = true;
+        }
+        Check(idxThrew, "BistroRepeated[0] on empty container throws IndexOutOfRangeException");
     }
 
     private static void TestV1Features()
@@ -353,6 +402,13 @@ internal static class Program
         Check(tc.TruncStr.TrySetTruncated("abcd€"), "tc TruncStr");
         "NOD1"u8.CopyTo(tc.CodeFixed.AsSpan());
         Check(tc.ShortAsc.TrySet("ok!"), "tc ShortAsc");
+        // Failed TrySet (overflow or lone surrogate) and TrySetTruncated (lone surrogate) must NOT corrupt existing contents
+        Check(!tc.ShortAsc.TrySet("this-string-is-way-too-long-for-short-asc") && tc.ShortAsc.ToString() == "ok!",
+              "failed TrySet overflow preserves existing BistroString");
+        Check(!tc.ShortAsc.TrySet("a\uD800") && tc.ShortAsc.ToString() == "ok!",
+              "failed TrySet lone surrogate preserves existing BistroString");
+        Check(!tc.TruncStr.TrySetTruncated("abcd\uD800") && tc.TruncStr.ToString() == "abcd",
+              "failed TrySetTruncated lone surrogate preserves existing BistroString");
         Check(tc.SafeAsc.TrySet("café\n"), "tc SafeAsc");
         Check(tc.SafeTruncAsc.TrySet("a\nb\tc"), "tc SafeTruncAsc set");
         Check(tc.TruncArr.TryAdd(1) && tc.TruncArr.TryAdd(2) && tc.TruncArr.TryAdd(3), "tc TruncArr");

@@ -336,8 +336,8 @@ int main()
 
 	ok &= verify_vector( "weapon_typical",
 		WeaponStatus{{
-			.accel = std::nullopt, .battery = 0.5f, .status_flags = 1, .last_shot_delta = 12,
-			.shot_counter = 42, .ammo = 17, .values = {{}},
+			.shot_counter = 42, .accel = std::nullopt, .battery = 0.5f, .ammo = 17,
+			.status_flags = 1, .last_shot_delta = 12, .values = {{}},
 		}},
 		std::array<uint8_t, {len(v_weapon_typical)}>{{ {hex_array(v_weapon_typical)} }} );
 
@@ -349,16 +349,16 @@ int main()
 
 	ok &= verify_vector( "weapon_full",
 		WeaponStatus{{
-			.accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .status_flags = 0xCAFEu, .last_shot_delta = 65535,
-			.shot_counter = 255, .ammo = 200,
+			.shot_counter = 255, .accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .ammo = 200,
+			.status_flags = 0xCAFEu, .last_shot_delta = 65535,
 			.values = {{ {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_full)}>{{ {hex_array(v_weapon_full)} }} );
 
 	ok &= verify_vector( "weapon_opt_a",
 		WeaponStatus{{
-			.accel = std::nullopt, .battery = 0.0f, .status_flags = 0, .last_shot_delta = 0,
-			.shot_counter = 1, .ammo = 0,
+			.shot_counter = 1, .accel = std::nullopt, .battery = 0.0f, .ammo = 0,
+			.status_flags = 0, .last_shot_delta = 0,
 			.values = {{ {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }} }},
 		}},
 		std::array<uint8_t, {len(v_weapon_opt_a)}>{{ {hex_array(v_weapon_opt_a)} }} );
@@ -1444,7 +1444,7 @@ union bad_union {
         assert (cf_present_out / "common.bistro.hpp").read_text(encoding="utf-8").startswith("// formatted\n")
         assert (cf_present_out / "commands.bistro.hpp").read_text(encoding="utf-8").startswith("// formatted\n")
 
-        # Verify default padding-minimizing field reordering vs --strict-order (identical wire output!)
+        # Verify default schema-order layout vs --pack-layout padding-minimizing field reordering (identical wire output!)
         pad_schema = tmp / "padded.bistro"
         pad_schema.write_text('''\
 syntax = "bistro1";
@@ -1464,12 +1464,12 @@ message Padded {
         pad_py = tmp / "pad_py"
         subprocess.run(
             [sys.executable, str(repo / "tools" / "bistroc.py"), str(pad_schema),
-             "--cpp-out", str(pad_reord), "--python-out", str(pad_py)],
+             "--cpp-out", str(pad_reord), "--pack-layout", "--python-out", str(pad_py)],
             check=True,
         )
         subprocess.run(
             [sys.executable, str(repo / "tools" / "bistroc.py"), str(pad_schema),
-             "--cpp-out", str(pad_strict), "--strict-order"],
+             "--cpp-out", str(pad_strict)],
             check=True,
         )
         sys.path.insert(0, str(pad_py))
@@ -2087,6 +2087,796 @@ int main()
             check=True,
         )
         subprocess.run([str(sub_check_exe)], check=True)
+
+        # -------------------------------------------------------------------
+        # Comprehensive review regression matrix (Python, C++23, C#, JS, Playground)
+        # -------------------------------------------------------------------
+        expect_compile_error(
+            "qnorm_overflow_f32",
+            'syntax = "bistro1"; package p; struct S { qnorm8<0, 1e39> x; }',
+            "finite float32",
+        )
+        expect_compile_error(
+            "fixed_overflow_steps",
+            'syntax = "bistro1"; package p; struct S { fixed<0, 1e30, 1> x; }',
+            "step count",
+        )
+        expect_compile_error(
+            "fixed_inexact_28digits",
+            'syntax = "bistro1"; package p; struct S { fixed<1e-30, 1.0, 0.1> x; }',
+            "exact integer multiple",
+        )
+        expect_compile_error(
+            "fixed_huge_exponent",
+            'syntax = "bistro1"; package p; struct S { fixed<0, 1e9999999, 1> x; }',
+            "exponent",
+        )
+        expect_compile_error(
+            "leading_zero_ubits",
+            'syntax = "bistro1"; package p; struct S { ubits08 x; }',
+            "Invalid leading zero",
+        )
+        expect_compile_error(
+            "flags_neg_zero",
+            'syntax = "bistro1"; package p; flags F : uint8 { A = -0; }',
+            "Expected INT",
+        )
+
+        # Exact mod-64 align zero_bits & max_bits analysis + keyword package FQN
+        kw_dir = tmp / "kw_pkg"
+        kw_dir.mkdir(parents=True)
+        (kw_dir / "dep.bistro").write_text(
+            'syntax = "bistro1"; package optional.sub;\n'
+            'struct AlignedFlag { align 8; bool b; align 8; }\n',
+            encoding="utf-8",
+        )
+        (kw_dir / "main.bistro").write_text(
+            'syntax = "bistro1"; package app.main; import "dep.bistro";\n'
+            'message UseAligned { sparse optional.sub.AlignedFlag af; }\n'
+            'struct ExactAligned254 { align 64; bytes payload[254]; }\n',
+            encoding="utf-8",
+        )
+        kw_unit = bistroc.compile_schema(kw_dir / "main.bistro", [kw_dir])
+        assert kw_unit.types["optional.sub.AlignedFlag"].zero_bits == 8
+        assert kw_unit.types["app.main.ExactAligned254"].max_bits == 2032
+
+        # Host struct sizeof(T) > 4095 (> 12-bit cap) valid v1 schema in C++
+        large_schema = tmp / "large_host.bistro"
+        large_schema.write_text(
+            'syntax = "bistro1";\npackage large.host;\n'
+            'struct BigRam {\n'
+            '  int<1000000000000, 1000000000001> a[254];\n'
+            '  int<1000000000000, 1000000000001> b[254];\n'
+            '  int<1000000000000, 1000000000001> c[254];\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        large_cpp = tmp / "large_cpp"
+        assert bistroc.main([str(large_schema), "--cpp-out", str(large_cpp)]) == 0
+
+        reg_schema_text = '''\
+syntax = "bistro1";
+package reg.test;
+
+enum Eu31 : ubits31 {
+  ZERO = 0;
+  TOP = 0x7FFFFFFF;
+}
+
+enum Es32 : int32 {
+  ZERO = 0;
+  BIG_NEG = -2000000000;
+}
+
+flags F32 : ubits32 {
+  B0 = 0;
+  B31 = 31;
+}
+
+flags F40 : ubits40 {
+  B0 = 0;
+  B31 = 31;
+  B39 = 39;
+}
+
+flags F64 : ubits64 {
+  B0 = 0;
+  B63 = 63;
+}
+
+struct OptHolder {
+  uint8 v;
+}
+
+union InnerUnion {
+  UnitA;
+  uint8 byte_val;
+}
+
+union ComplexUnion {
+  Empty;
+  optional uint16 opt_u16;
+  uint8 bounded_u8[..4];
+  uint8 fixed_u8[3];
+  InnerUnion nested;
+  optional OptHolder opt_holder;
+}
+
+message M1Align {
+  uint8 items[..2];
+  align 2;
+}
+
+struct Pad64 {
+  ubits3 head;
+  reserved 40;
+  align 64;
+  uint8 tail;
+  qnorm8<-1e18, 1.0> qn_extreme;
+  reserved 64;
+}
+
+message RegPacket {
+  clamped fixed<1.3, 1.4, 0.00000001> fx_pos;
+  clamped fixed<-0.1, -0.095, 0.0000000005> fx_neg;
+  fixed<-0.3, 0.3, 0.1> fx_zero;
+  qnorm8<-10.0, 1.0> qn_asym;
+  clamped ascii asc_fixed[4];
+  clamped truncated ascii asc_trunc[..4];
+  truncated string str_trunc[..4];
+  ubits31 u31;
+  Eu31 e31;
+  Es32 es32;
+  align 64;
+  F32 f32;
+  F40 f40;
+  F64 f64;
+  clamped ubits8 cu8;
+  sparse clamped ubits8 scu8;
+  int<-9223372036854775808, 9223372036854775807> i64_full;
+  int<0, 18446744073709551615> u64_full;
+  ComplexUnion cu;
+}
+'''
+        reg_schema = tmp / "regressions.bistro"
+        reg_schema.write_text(reg_schema_text, encoding="utf-8")
+        reg_cpp = tmp / "reg_cpp"
+        reg_py = tmp / "reg_py"
+        reg_cs = tmp / "reg_cs"
+        reg_js = tmp / "reg_js"
+        reg_args = [
+            str(reg_schema),
+            "--cpp-out", str(reg_cpp),
+            "--python-out", str(reg_py),
+        ]
+        if args.dotnet:
+            reg_args += ["--csharp-out", str(reg_cs)]
+        if args.node:
+            reg_args += ["--js-out", str(reg_js)]
+        assert bistroc.main(reg_args) == 0
+
+        sys.path.insert(0, str(reg_py))
+        import regressions_bistro as reg_mod
+
+        # Vector 1: M1Align empty (Mode 1) & non-empty (Mode 0, F-09 regression)
+        m1_empty_wire = reg_mod.M1Align(items=[]).encode()
+        m1_nonempty_wire = reg_mod.M1Align(items=[42]).encode()
+        assert reg_mod.M1Align.decode(m1_empty_wire)[0].items == []
+        assert reg_mod.M1Align.decode(m1_nonempty_wire)[0].items == [42]
+
+        # Vector 2: Pad64 (reserved 40, align 64, qnorm8<-1e18, 1.0>, reserved 64 - F-03 & F-16.1 regression)
+        pad64_wire = reg_mod.Pad64(head=5, tail=0xAB, qn_extreme=1.0).encode()
+        assert len(pad64_wire) == 18  # 3 + 40 + 21 + 8 + 8 + 64 = 144 bits = 18 bytes
+        assert reg_mod.Pad64.decode(pad64_wire)[0] == reg_mod.Pad64(head=5, tail=0xAB, qn_extreme=1.0)
+
+        # Corrupted high bits (>32) in reserved 40, align 64, and reserved 64
+        bad_pad_res40 = bytearray(pad64_wire)
+        bad_pad_res40[38 // 8] |= 1 << (38 % 8)  # bit 38 is bit 35 of reserved 40 (>32)
+        bad_pad_aln64 = bytearray(pad64_wire)
+        bad_pad_aln64[60 // 8] |= 1 << (60 % 8)  # bit 60 is inside align 64 padding
+        bad_pad_res64 = bytearray(pad64_wire)
+        bad_pad_res64[138 // 8] |= 1 << (138 % 8)  # bit 138 is bit 58 of reserved 64 (>32)
+        for bp in (bad_pad_res40, bad_pad_aln64, bad_pad_res64):
+            try:
+                reg_mod.Pad64.decode(bytes(bp))
+                raise AssertionError("Expected INVALID_PADDING")
+            except reg_mod.BistroCodecError as exc:
+                assert exc.code == reg_mod.BistroErrorCode.INVALID_PADDING
+
+        # Vector 3: RegPacket edge cases (F-01, F-02, F-06..F-08, F-13..F-15, F-18)
+        # Note: cu8=-5 and scu8=-5 in Python clamp to 0 and must zero-suppress identically to cu8=0, scu8=0!
+        rp_edge = reg_mod.RegPacket(
+            fx_pos=1.3,
+            fx_neg=-0.1,
+            fx_zero=0.0,
+            qn_asym=1.0,
+            asc_fixed="caf\n",
+            asc_trunc="héllo",  # 6 UTF-8 bytes -> truncates on UTF-8 boundary to "hél" (4B, 3 cps) -> "h?l"
+            str_trunc="a€z",    # 'a' (1B) + '€' (3B) + 'z' (1B) -> truncates to "a€" (4B)
+            u31=0x7FFFFFFF,
+            e31=reg_mod.Eu31.TOP,
+            es32=reg_mod.Es32.BIG_NEG,
+            f32=reg_mod.F32.B0 | reg_mod.F32.B31,
+            f40=reg_mod.F40.B0 | reg_mod.F40.B31 | reg_mod.F40.B39,
+            f64=reg_mod.F64.B0 | reg_mod.F64.B63,
+            cu8=-5,
+            scu8=-5,
+            i64_full=-9223372036854775808,
+            u64_full=18446744073709551615,
+            cu=reg_mod.ComplexUnion.make_opt_u16(0xBEEF),
+        )
+        rp_edge_wire = rp_edge.encode()
+        rp_edge_zero_equiv = reg_mod.RegPacket(
+            fx_pos=0.5,       # below min -> clamps to 1.3 (q=0)
+            fx_neg=-1.0,      # below min -> clamps to -0.1 (q=0)
+            fx_zero=0.0,
+            qn_asym=1.0,
+            asc_fixed="caf?",
+            asc_trunc="h?l",
+            str_trunc="a€",
+            u31=0x7FFFFFFF,
+            e31=reg_mod.Eu31.TOP,
+            es32=reg_mod.Es32.BIG_NEG,
+            f32=reg_mod.F32.B0 | reg_mod.F32.B31,
+            f40=reg_mod.F40.B0 | reg_mod.F40.B31 | reg_mod.F40.B39,
+            f64=reg_mod.F64.B0 | reg_mod.F64.B63,
+            cu8=0,
+            scu8=0,
+            i64_full=-9223372036854775808,
+            u64_full=18446744073709551615,
+            cu=reg_mod.ComplexUnion.make_opt_u16(0xBEEF),
+        )
+        assert rp_edge_wire == rp_edge_zero_equiv.encode(), "Post-clamp zero suppression mismatch in Python"
+        rp_dec, rp_n = reg_mod.RegPacket.decode(rp_edge_wire)
+        assert rp_n == len(rp_edge_wire)
+        assert rp_dec.fx_zero == 0.0 and rp_dec.qn_asym == 1.0
+        assert rp_dec.asc_fixed == "caf?" and rp_dec.asc_trunc == "h?l" and rp_dec.str_trunc == "a€"
+        assert rp_dec.cu8 == 0 and rp_dec.scu8 == 0
+        assert rp_dec.i64_full == -9223372036854775808 and rp_dec.u64_full == 18446744073709551615
+
+        # "café" is 5 UTF-8 bytes (4 codepoints) -> MUST fail ascii[4] (byte capacity 4)
+        try:
+            reg_mod.RegPacket(
+                fx_pos=1.3, fx_neg=-0.1, asc_fixed="café",
+                i64_full=0, u64_full=0,
+            ).encode()
+            raise AssertionError("Expected OUT_OF_RANGE for 5-byte UTF-8 'café' in ascii[4]")
+        except reg_mod.BistroCodecError as exc:
+            assert exc.code == reg_mod.BistroErrorCode.OUT_OF_RANGE
+
+        # Vector 4: Emoji UTF-8 truncation ("😀😀a" -> 9B -> 4B "😀" -> 1 cp "?") + nested union variant
+        rp_emoji = reg_mod.RegPacket(
+            fx_pos=1.4,
+            fx_neg=-0.095,
+            fx_zero=-0.3,
+            qn_asym=0.0,
+            asc_fixed="ABCD",
+            asc_trunc="😀😀a",
+            str_trunc="😀a",
+            u31=0,
+            e31=reg_mod.Eu31.ZERO,
+            es32=reg_mod.Es32.ZERO,
+            f32=reg_mod.F32(0),
+            f40=reg_mod.F40(0),
+            f64=reg_mod.F64(0),
+            cu8=200,
+            scu8=0,
+            i64_full=9223372036854775807,
+            u64_full=0,
+            cu=reg_mod.ComplexUnion.make_nested(reg_mod.InnerUnion.make_byte_val(77)),
+        )
+        rp_emoji_wire = rp_emoji.encode()
+        rp_emoji_dec, _ = reg_mod.RegPacket.decode(rp_emoji_wire)
+        assert rp_emoji_dec.asc_trunc == "?" and rp_emoji_dec.str_trunc == "😀"
+
+        # Compile & run C++23 at -O2 against all regression vectors + BigRam (>4095B sizeof)
+        reg_cpp_src = tmp / "check_reg.cpp"
+        reg_cpp_exe = tmp / "check_reg"
+        reg_cpp_src.write_text(f'''\
+#include <array>
+#include <limits>
+#include <span>
+#include "regressions.bistro.hpp"
+#include "large_host.bistro.hpp"
+
+int main()
+{{
+	using namespace reg::test;
+
+	static_assert( sizeof( large::host::BigRam ) == 6096 );
+	{{
+		large::host::BigRam big{{}};
+		big.a.fill( 1000000000000LL );
+		big.b.fill( 1000000000001LL );
+		big.c.fill( 1000000000000LL );
+		big.a[0] = 1000000000001LL;
+		big.c[253] = 1000000000001LL;
+		std::array<uint8_t, bistro::traits<large::host::BigRam>::max_bytes> lwire{{}};
+		const auto lw = bistro::encode( big, lwire );
+		if ( !lw ) return 10;
+		large::host::BigRam lrx{{}};
+		const auto lr = bistro::decode( std::span<const uint8_t>( lwire.data(), *lw ), lrx );
+		if ( !lr || *lr != *lw || !( lrx == big ) ) return 11;
+	}}
+
+	// M1Align empty & non-empty
+	{{
+		constexpr std::array<uint8_t, {len(m1_empty_wire)}> exp0{{ {hex_array(m1_empty_wire)} }};
+		constexpr std::array<uint8_t, {len(m1_nonempty_wire)}> exp1{{ {hex_array(m1_nonempty_wire)} }};
+		std::array<uint8_t, 16> buf{{}};
+		M1Align m0{{}};
+		auto w0 = bistro::encode( m0, buf );
+		if ( !w0 || *w0 != exp0.size() || !std::equal( exp0.begin(), exp0.end(), buf.begin() ) ) return 12;
+		M1Align m1{{}};
+		static_cast<void>( m1.items.push_back( 42 ) );
+		auto w1 = bistro::encode( m1, buf );
+		if ( !w1 || *w1 != exp1.size() || !std::equal( exp1.begin(), exp1.end(), buf.begin() ) ) return 13;
+	}}
+
+	// Pad64 (>32-bit reserved & align 64 at -O2)
+	{{
+		constexpr std::array<uint8_t, {len(pad64_wire)}> exp{{ {hex_array(pad64_wire)} }};
+		std::array<uint8_t, 32> buf{{}};
+		Pad64 p{{ .head = 5, .tail = 0xABu, .qn_extreme = 1.0f }};
+		auto w = bistro::encode( p, buf );
+		if ( !w || *w != exp.size() || !std::equal( exp.begin(), exp.end(), buf.begin() ) ) return 14;
+		Pad64 rx{{}};
+		auto r = bistro::decode( exp, rx );
+		if ( !r || *r != exp.size() || !( rx == p ) || rx.qn_extreme != 1.0f ) return 15;
+
+		constexpr std::array<uint8_t, {len(bad_pad_res40)}> b1{{ {hex_array(bytes(bad_pad_res40))} }};
+		constexpr std::array<uint8_t, {len(bad_pad_aln64)}> b2{{ {hex_array(bytes(bad_pad_aln64))} }};
+		constexpr std::array<uint8_t, {len(bad_pad_res64)}> b3{{ {hex_array(bytes(bad_pad_res64))} }};
+		if ( bistro::decode( b1, rx ).error() != bistro::error::INVALID_PADDING ) return 16;
+		if ( bistro::decode( b2, rx ).error() != bistro::error::INVALID_PADDING ) return 17;
+		if ( bistro::decode( b3, rx ).error() != bistro::error::INVALID_PADDING ) return 18;
+	}}
+
+	// RegPacket edge & emoji vectors
+	{{
+		constexpr std::array<uint8_t, {len(rp_edge_wire)}> exp_edge{{ {hex_array(rp_edge_wire)} }};
+		RegPacket tx{{}};
+		tx.fx_pos = 1.3f;
+		tx.fx_neg = -0.1f;
+		tx.fx_zero = 0.0f;
+		tx.qn_asym = 1.0f;
+		tx.asc_fixed = {{ 'c', 'a', 'f', '\\n' }};
+		if ( !tx.asc_trunc.assign_truncated( "h\\xC3\\xA9llo" ) ) return 19;
+		if ( !tx.str_trunc.assign_truncated( "a\\xE2\\x82\\xACz" ) ) return 20;
+		tx.u31 = 0x7FFFFFFFu;
+		tx.e31 = Eu31::TOP;
+		tx.es32 = Es32::BIG_NEG;
+		tx.f32 = F32::B0 | F32::B31;
+		tx.f40 = F40::B0 | F40::B31 | F40::B39;
+		tx.f64 = F64::B0 | F64::B63;
+		tx.cu8 = 0;
+		tx.scu8 = 0;
+		tx.i64_full = std::numeric_limits<int64_t>::min();
+		tx.u64_full = std::numeric_limits<uint64_t>::max();
+		tx.cu = ComplexUnion::make_opt_u16( bistro::optional<uint16_t>{{ uint16_t{{ 0xBEEFu }} }} );
+
+		std::array<uint8_t, bistro::traits<RegPacket>::max_bytes> wire{{}};
+		auto w = bistro::encode( tx, wire );
+		if ( !w || *w != exp_edge.size() || !std::equal( exp_edge.begin(), exp_edge.end(), wire.begin() ) ) return 21;
+		RegPacket rx{{}};
+		auto r = bistro::decode( exp_edge, rx );
+		if ( !r || *r != exp_edge.size() || rx.fx_zero != 0.0f || rx.qn_asym != 1.0f ) return 22;
+		if ( rx.asc_trunc.view() != "h?l" || rx.str_trunc.view() != "a\\xE2\\x82\\xAC" ) return 23;
+
+		constexpr std::array<uint8_t, {len(rp_emoji_wire)}> exp_emoji{{ {hex_array(rp_emoji_wire)} }};
+		RegPacket tx2{{}};
+		tx2.fx_pos = 1.4f;
+		tx2.fx_neg = -0.095f;
+		tx2.fx_zero = -0.3f;
+		tx2.qn_asym = 0.0f;
+		tx2.asc_fixed = {{ 'A', 'B', 'C', 'D' }};
+		if ( !tx2.asc_trunc.assign_truncated( "\\xF0\\x9F\\x98\\x80\\xF0\\x9F\\x98\\x80" "a" ) ) return 24;
+		if ( !tx2.str_trunc.assign_truncated( "\\xF0\\x9F\\x98\\x80" "a" ) ) return 25;
+		tx2.cu8 = 200u;
+		tx2.i64_full = std::numeric_limits<int64_t>::max();
+		tx2.cu = ComplexUnion::make_nested( InnerUnion::make_byte_val( 77u ) );
+		auto w2 = bistro::encode( tx2, wire );
+		if ( !w2 || *w2 != exp_emoji.size() || !std::equal( exp_emoji.begin(), exp_emoji.end(), wire.begin() ) ) return 26;
+	}}
+
+	return 0;
+}}
+''', encoding="utf-8")
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-O2", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror",
+             f"-I{repo / 'src'}", f"-I{reg_cpp}", f"-I{large_cpp}", str(reg_cpp_src), "-o", str(reg_cpp_exe)],
+            check=True,
+        )
+        subprocess.run([str(reg_cpp_exe)], check=True)
+
+        if args.dotnet:
+            cs_reg_dir = tmp / "cs_reg_proj"
+            cs_reg_dir.mkdir(parents=True, exist_ok=True)
+            for g in reg_cs.glob("*.cs"):
+                shutil.copy2(g, cs_reg_dir / g.name)
+            (cs_reg_dir / "CsReg.csproj").write_text(f'''\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <BistroTargetFramework>{tfm}</BistroTargetFramework>
+    <TargetFramework>$(BistroTargetFramework)</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="{repo / 'src' / 'Bistro.NET' / 'Bistro.NET.csproj'}" />
+  </ItemGroup>
+</Project>
+''', encoding="utf-8")
+            (cs_reg_dir / "Program.cs").write_text(f'''\
+using System;
+using Bistro;
+using Reg.Test;
+
+internal static class Program
+{{
+    static int Main()
+    {{
+        Span<byte> buf = stackalloc byte[256];
+
+        // M1Align empty & non-empty
+        ReadOnlySpan<byte> expM0 = new byte[] {{ {hex_array_cs(m1_empty_wire)} }};
+        ReadOnlySpan<byte> expM1 = new byte[] {{ {hex_array_cs(m1_nonempty_wire)} }};
+        var m0 = default(M1Align);
+        if (m0.Encode(buf, out int n) != BistroError.Ok || !buf[..n].SequenceEqual(expM0)) return 1;
+        var m1 = default(M1Align);
+        m1.Items.TryAdd(42);
+        if (m1.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expM1)) return 2;
+        if (M1Align.Decode(expM1, out var m1Dec, out int nr) != BistroError.Ok || nr != expM1.Length || m1Dec.Items.Count != 1 || m1Dec.Items[0] != 42) return 3;
+
+        // Pad64
+        ReadOnlySpan<byte> expPad = new byte[] {{ {hex_array_cs(pad64_wire)} }};
+        var p = new Pad64 {{ Head = 5, Tail = 0xAB, QnExtreme = 1.0f }};
+        if (p.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expPad)) return 4;
+        if (Pad64.Decode(expPad, out var pDec, out int pr) != BistroError.Ok || pr != expPad.Length || pDec.QnExtreme != 1.0f) return 40;
+        if (Pad64.Decode(new byte[] {{ {hex_array_cs(bytes(bad_pad_res40))} }}, out _, out _) != BistroError.InvalidPadding) return 5;
+        if (Pad64.Decode(new byte[] {{ {hex_array_cs(bytes(bad_pad_aln64))} }}, out _, out _) != BistroError.InvalidPadding) return 6;
+        if (Pad64.Decode(new byte[] {{ {hex_array_cs(bytes(bad_pad_res64))} }}, out _, out _) != BistroError.InvalidPadding) return 7;
+
+        // RegPacket edge vector (includes union with optional, long.MinValue, UTF-8 byte-truncated ascii)
+        ReadOnlySpan<byte> expEdge = new byte[] {{ {hex_array_cs(rp_edge_wire)} }};
+        var tx = new RegPacket
+        {{
+            FxPos = 1.3f,
+            FxNeg = -0.1f,
+            FxZero = 0.0f,
+            QnAsym = 1.0f,
+            U31 = 0x7FFFFFFFu,
+            E31 = Eu31.Top,
+            Es32 = Es32.BigNeg,
+            F32 = F32.B0 | F32.B31,
+            F40 = F40.B0 | F40.B31 | F40.B39,
+            F64 = F64.B0 | F64.B63,
+            Cu8 = 0,
+            Scu8 = 0,
+            I64Full = long.MinValue,
+            U64Full = ulong.MaxValue,
+            Cu = ComplexUnion.FromOptU16(0xBEEF),
+        }};
+        "caf\\n"u8.CopyTo(tx.AscFixed.AsSpan());
+        if (!tx.AscTrunc.TrySetTruncated("héllo")) return 8;
+        if (!tx.StrTrunc.TrySetTruncated("a€z")) return 9;
+        if (tx.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expEdge)) return 10;
+        if (RegPacket.Decode(expEdge, out var rx, out nr) != BistroError.Ok || nr != expEdge.Length) return 11;
+        if (rx.FxZero != 0.0f || rx.QnAsym != 1.0f || rx.AscTrunc.ToString() != "h?l" || rx.StrTrunc.ToString() != "a€") return 12;
+        if (rx.I64Full != long.MinValue || rx.U64Full != ulong.MaxValue || rx.Cu.Kind != ComplexUnion.Tag.OptU16 || rx.Cu.OptU16 != 0xBEEF) return 13;
+
+        // Emoji vector + nested union
+        ReadOnlySpan<byte> expEmoji = new byte[] {{ {hex_array_cs(rp_emoji_wire)} }};
+        var tx2 = new RegPacket
+        {{
+            FxPos = 1.4f,
+            FxNeg = -0.095f,
+            FxZero = -0.3f,
+            QnAsym = 0.0f,
+            Cu8 = 200,
+            I64Full = long.MaxValue,
+            U64Full = 0,
+            Cu = ComplexUnion.FromNested(InnerUnion.FromByteVal(77)),
+        }};
+        "ABCD"u8.CopyTo(tx2.AscFixed.AsSpan());
+        if (!tx2.AscTrunc.TrySetTruncated("😀😀a")) return 14;
+        if (!tx2.StrTrunc.TrySetTruncated("😀a")) return 15;
+        if (tx2.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expEmoji)) return 16;
+
+        return 0;
+    }}
+}}
+''', encoding="utf-8")
+            build_cmd = [
+                args.dotnet, "build", str(cs_reg_dir / "CsReg.csproj"),
+                "-c", "Release",
+                f"-p:BistroTargetFramework={tfm}",
+                "-p:UseAppHost=false",
+                "-p:NuGetAudit=false",
+                f"-p:CustomAfterMicrosoftCommonTargets={offline_targets}",
+            ]
+            packs_dir = Path("/usr/share/dotnet/packs")
+            if packs_dir.is_dir():
+                build_cmd.append(f"-p:RestoreSources={packs_dir}")
+            subprocess.run(build_cmd, check=True, env=env)
+            subprocess.run(
+                [args.dotnet, str(cs_reg_dir / "bin" / "Release" / tfm / "CsReg.dll")],
+                check=True,
+                env=env,
+            )
+
+        if args.node:
+            (reg_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_reg_test = reg_js / "check_reg.mjs"
+            js_reg_test.write_text(f'''\
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import {{
+  Eu31, Es32, F32, F40, F64, InnerUnion, ComplexUnion, M1Align, Pad64, RegPacket,
+  BistroCodecError, BistroErrorCode,
+}} from "./regressions.bistro.js";
+
+// 1. Generated JS ESM tests (F-01, F-02, F-08, F-13, F-14, F-15, F-16)
+assert.equal(typeof F32.B31, "bigint");
+assert.equal(typeof F40.B39, "bigint");
+assert.equal(typeof F64.B63, "bigint");
+
+const expM0 = [{hex_array_js(m1_empty_wire)}];
+const expM1 = [{hex_array_js(m1_nonempty_wire)}];
+assert.deepEqual([...new M1Align({{ items: [] }}).encode()], expM0);
+assert.deepEqual([...new M1Align({{ items: [42] }}).encode()], expM1);
+assert.deepEqual(M1Align.decode(new Uint8Array(expM1)).value.items, [42]);
+
+const expPad = [{hex_array_js(pad64_wire)}];
+assert.deepEqual([...new Pad64({{ head: 5, tail: 0xAB, qn_extreme: 1.0 }}).encode()], expPad);
+assert.equal(Pad64.decode(new Uint8Array(expPad)).value.qn_extreme, 1.0);
+for (const bad of [
+  [{hex_array_js(bytes(bad_pad_res40))}],
+  [{hex_array_js(bytes(bad_pad_aln64))}],
+  [{hex_array_js(bytes(bad_pad_res64))}],
+]) {{
+  assert.throws(
+    () => Pad64.decode(new Uint8Array(bad)),
+    (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_PADDING,
+  );
+}}
+
+const expEdge = [{hex_array_js(rp_edge_wire)}];
+const rpTx = new RegPacket({{
+  fx_pos: 0.5,
+  fx_neg: -1.0,
+  fx_zero: 0.0,
+  qn_asym: 1.0,
+  asc_fixed: "caf\\n",
+  asc_trunc: "héllo",
+  str_trunc: "a€z",
+  u31: 0x7FFFFFFF,
+  e31: Eu31.TOP,
+  es32: Es32.BIG_NEG,
+  f32: F32.B0 | F32.B31,
+  f40: F40.B0 | F40.B31 | F40.B39,
+  f64: F64.B0 | F64.B63,
+  cu8: -5,
+  scu8: -5,
+  i64_full: -9223372036854775808n,
+  u64_full: 18446744073709551615n,
+  cu: ComplexUnion.make_opt_u16(0xBEEF),
+}});
+assert.deepEqual([...rpTx.encode()], expEdge);
+const {{ value: rpRx }} = RegPacket.decode(new Uint8Array(expEdge));
+assert.equal(rpRx.fx_zero, 0);
+assert.equal(rpRx.qn_asym, 1);
+assert.equal(rpRx.asc_fixed, "caf?");
+assert.equal(rpRx.asc_trunc, "h?l");
+assert.equal(rpRx.str_trunc, "a€");
+assert.equal(rpRx.cu8, 0);
+assert.equal(rpRx.scu8, 0);
+assert.equal(rpRx.f40, F40.B0 | F40.B31 | F40.B39);
+
+// 5-byte UTF-8 "café" in ascii[4] & lone UTF-16 surrogate in truncated string[..4] must fail
+assert.throws(
+  () => new RegPacket({{ ...rpTx, asc_fixed: "café" }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+assert.throws(
+  () => new RegPacket({{ ...rpTx, str_trunc: "abcd\\uD800" }}).encode(),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
+);
+
+const expEmoji = [{hex_array_js(rp_emoji_wire)}];
+const rpEmoji = new RegPacket({{
+  fx_pos: 1.4,
+  fx_neg: -0.095,
+  fx_zero: -0.3,
+  qn_asym: 0.0,
+  asc_fixed: "ABCD",
+  asc_trunc: "😀😀a",
+  str_trunc: "😀a",
+  u31: 0,
+  e31: Eu31.ZERO,
+  es32: Es32.ZERO,
+  f32: 0n,
+  f40: 0n,
+  f64: 0n,
+  cu8: 200,
+  scu8: 0,
+  i64_full: 9223372036854775807n,
+  u64_full: 0n,
+  cu: ComplexUnion.make_nested(InnerUnion.make_byte_val(77)),
+}});
+assert.deepEqual([...rpEmoji.encode()], expEmoji);
+
+// 2. Load tools/playground.html directly in Node vm and verify full engine + UI controller parity!
+const html = fs.readFileSync({str(repo / 'tools' / 'playground.html')!r}, "utf8");
+const scriptMatch = /<script>([\\s\\S]*?)<\\/script>/.exec(html);
+assert.ok(scriptMatch, "Failed to extract <script> from playground.html");
+
+function makeDummyEl() {{
+  return {{
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    disabled: false,
+    scrollTop: 0,
+    scrollLeft: 0,
+    dataset: {{}},
+    style: {{ setProperty() {{}} }},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+    addEventListener() {{}},
+    appendChild() {{}},
+    append() {{}},
+    querySelectorAll() {{ return []; }},
+    closest() {{ return null; }},
+    get firstElementChild() {{
+      if (!this._fc) this._fc = {{ innerHTML: "" }};
+      return this._fc;
+    }},
+  }};
+}}
+const elCache = new Map();
+const ctx = vm.createContext({{
+  console,
+  TextEncoder,
+  TextDecoder,
+  Uint8Array,
+  ArrayBuffer,
+  DataView,
+  BigInt,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Object,
+  Array,
+  Map,
+  Set,
+  Error,
+  SyntaxError,
+  TypeError,
+  RangeError,
+  RegExp,
+  JSON,
+  parseInt,
+  setTimeout: () => 0,
+  clearTimeout: () => {{}},
+  navigator: {{ clipboard: {{ writeText() {{}} }} }},
+  window: {{ addEventListener() {{}}, matchMedia: () => ({{ matches: false }}) }},
+  document: {{
+    documentElement: {{ setAttribute() {{}} }},
+    body: {{ style: {{}} }},
+    getElementById(id) {{
+      if (!elCache.has(id)) elCache.set(id, makeDummyEl());
+      return elCache.get(id);
+    }},
+    createElement() {{ return makeDummyEl(); }},
+    querySelectorAll() {{ return []; }},
+  }},
+}});
+vm.runInContext(
+  scriptMatch[1] + "\\nglobalThis.__pg = {{ compileBistroSchema, serializeAnnotated, decodeAnnotated, toBigIntExact, BistroCompileError, state, els, compileAndRun, loadPreset }};",
+  ctx,
+);
+const pg = ctx.__pg;
+
+// Verify all 3 built-in presets compile & render without error
+for (const preset of ["sensor", "weapon", "varints"]) {{
+  pg.loadPreset(preset);
+  assert.equal(pg.els.schemaError.textContent, "", `preset ${{preset}} schema error`);
+  assert.equal(pg.els.payloadError.textContent, "", `preset ${{preset}} payload error`);
+}}
+
+// F-16.5: Huge exponent must reject immediately without freezing
+const t0 = Date.now();
+assert.throws(
+  () => pg.compileBistroSchema('syntax = "bistro1"; package p; struct S {{ fixed<0, 1e9999999, 1> x; }}'),
+  (e) => e.message.includes("exponent"),
+);
+assert.ok(Date.now() - t0 < 500, "Huge exponent took too long");
+
+// F-16.4: Unsafe integer > MAX_SAFE_INTEGER rejected in toBigIntExact
+assert.throws(
+  () => pg.toBigIntExact(Number.MAX_SAFE_INTEGER + 1, "u64"),
+  (e) => e.message.startsWith("OutOfRange:"),
+);
+
+// Compile regressions.bistro in Playground and verify wire bytes & decodeAnnotated parity!
+const pgUnit = pg.compileBistroSchema({reg_schema_text!r});
+const pgM1 = pgUnit.types.get("reg.test.M1Align");
+const pgPad = pgUnit.types.get("reg.test.Pad64");
+const pgReg = pgUnit.types.get("reg.test.RegPacket");
+
+// F-09: M == 1 + align empty & non-empty in Playground
+const pgM0Enc = pg.serializeAnnotated(pgM1, {{ items: [] }});
+assert.deepEqual([...pgM0Enc.wireBytes], expM0);
+const pgM1Enc = pg.serializeAnnotated(pgM1, {{ items: [42] }});
+assert.deepEqual([...pgM1Enc.wireBytes], expM1);
+assert.deepEqual([...pg.decodeAnnotated(pgM1, pgM1Enc.wireBytes).decodedValue.items], [42]);
+
+// F-03 & F-16.1: Pad64 in Playground
+const pgPadEnc = pg.serializeAnnotated(pgPad, {{ head: 5, tail: 0xAB, qn_extreme: 1.0 }});
+assert.deepEqual([...pgPadEnc.wireBytes], expPad);
+assert.equal(pg.decodeAnnotated(pgPad, pgPadEnc.wireBytes).decodedValue.qn_extreme, 1.0);
+
+// F-01, F-02, F-14, F-15, F-16: RegPacket in Playground
+const pgEdgeEnc = pg.serializeAnnotated(pgReg, {{
+  fx_pos: 0.5,
+  fx_neg: -1.0,
+  fx_zero: 0.0,
+  qn_asym: 1.0,
+  asc_fixed: "caf\\n",
+  asc_trunc: "héllo",
+  str_trunc: "a€z",
+  u31: 0x7FFFFFFF,
+  e31: "TOP",
+  es32: "BIG_NEG",
+  f32: (1n << 0n) | (1n << 31n),
+  f40: (1n << 0n) | (1n << 31n) | (1n << 39n),
+  f64: (1n << 0n) | (1n << 63n),
+  cu8: -5,
+  scu8: -5,
+  i64_full: -9223372036854775808n,
+  u64_full: 18446744073709551615n,
+  cu: {{ opt_u16: 0xBEEF }},
+}});
+assert.deepEqual([...pgEdgeEnc.wireBytes], expEdge);
+const pgEdgeDec = pg.decodeAnnotated(pgReg, pgEdgeEnc.wireBytes).decodedValue;
+assert.equal(pgEdgeDec.fx_zero, 0);
+assert.equal(pgEdgeDec.qn_asym, 1);
+assert.equal(pgEdgeDec.asc_fixed, "caf?");
+assert.equal(pgEdgeDec.asc_trunc, "h?l");
+assert.equal(pgEdgeDec.str_trunc, "a€");
+assert.equal(pgEdgeDec.f40, (1n << 0n) | (1n << 31n) | (1n << 39n));
+
+// F-16.2 & F-16.3: Flags invalid bit throws OutOfRange; lone surrogate throws OutOfRange
+const pgFlagsSchema = pg.compileBistroSchema('syntax = "bistro1"; package p; flags F : uint8 {{ A = 0; }} struct S {{ F f; }}');
+assert.throws(
+  () => pg.decodeAnnotated(pgFlagsSchema.types.get("p.S"), new Uint8Array([0x02])),
+  (e) => e.message.startsWith("OutOfRange:"),
+);
+assert.throws(
+  () => pg.serializeAnnotated(pgReg, {{ str_trunc: "a\\uD800" }}),
+  (e) => e.message.startsWith("OutOfRange:"),
+);
+
+// F-24: Playground UI JS evaluator ("return" inside string literal, flags-first schema, JS keyword const/decl)
+pg.els.schemaInput.value = 'syntax = "bistro1"; package p; const default = 7; flags F : ubits40 {{ B0 = 0; B39 = 39; }} struct Note {{ F f; clamped ascii note[..20]; }}';
+pg.state.jsByType.clear();
+pg.state.rootTypeName = "Note";
+pg.els.jsInput.value = '{{ f: F.B0 | F.B39, note: "please return" }}';
+pg.compileAndRun();
+assert.equal(pg.els.schemaError.textContent, "");
+assert.equal(pg.els.payloadError.textContent, "");
+assert.equal(
+  pg.decodeAnnotated(pg.state.activeDecl, pg.state.result.wireBytes).decodedValue.note,
+  "please return",
+);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_reg_test)], check=True)
 
         return 0
     finally:

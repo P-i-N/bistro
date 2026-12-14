@@ -341,11 +341,15 @@ struct bit_reader
 
 	[[nodiscard]] constexpr std::expected<uint64_t, error> read_ubits( size_t width ) noexcept
 	{
+		if ( width < 1 || width > 64 )
+			return std::unexpected( error::OUT_OF_RANGE );
 		return read_bits( width );
 	}
 
 	[[nodiscard]] constexpr std::expected<int64_t, error> read_sbits( size_t width ) noexcept
 	{
+		if ( width < 2 || width > 64 )
+			return std::unexpected( error::OUT_OF_RANGE );
 		const auto bits = read_bits( width );
 		if ( !bits )
 			return std::unexpected( bits.error() );

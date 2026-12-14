@@ -84,11 +84,12 @@ inline constexpr uint8_t FL_BOUNDED   = 0x40u;
 
 enum type_kind : uint8_t
 {
-	TK_STRUCT    = 0u,
-	TK_MESSAGE   = 1u,
-	TK_UNION     = 2u,
-	TK_MASK      = 0x03u,
-	TF_HAS_ALIGN = 0x80u,
+	TK_STRUCT      = 0u,
+	TK_MESSAGE     = 1u,
+	TK_UNION       = 2u,
+	TK_MASK        = 0x03u,
+	TF_CAN_BE_ZERO = 0x04u,
+	TF_HAS_ALIGN   = 0x80u,
 };
 
 inline constexpr uint8_t QF_SYMMETRIC   = 0x01u;
@@ -156,7 +157,7 @@ struct field_desc
 	uint8_t sub_idx;  // index into type_desc::subs
 	uint8_t bound;    // N for fixed / Max for bounded (1..254)
 	uint8_t esz_hint; // scalar element byte size (0,1,2,4,8)
-	uint16_t offset;  // byte offset (0..4095)
+	uint16_t offset;  // byte offset (0..65535)
 };
 
 static_assert( sizeof( field_desc ) == 8, "bistro: field_desc must pack into 8 bytes" );
@@ -164,26 +165,30 @@ static_assert( sizeof( field_desc ) == 8, "bistro: field_desc must pack into 8 b
 /// Compact ROM descriptor for a `struct`, `message`, or `union`.
 struct type_desc
 {
-	uint8_t kind;         // TK_STRUCT / TK_MESSAGE / TK_UNION | TF_HAS_ALIGN
+	uint8_t kind;         // bits 0..1: TK_*; bit 2: TF_CAN_BE_ZERO; bits 3..5: log2(alignof(T)); bit 7: TF_HAS_ALIGN
 	uint8_t meta_bits;    // mask_bits (0..32) or tag_bits (0..8)
 	uint8_t count;        // member count (0..64) or variant count (1..255)
 	uint8_t max_bytes;    // max wire bytes (0..254)
-	uint16_t size_flags;  // bits 0..11: sizeof(T) (0..4095); bit 12: can_be_zero; bits 13..15: log2(alignof(T))
+	uint16_t elem_sz;     // sizeof(T) (0..65535)
 	uint16_t tag_or_zero; // union: Tag byte offset; struct/message: exact zero_bits (0..2032)
 	const field_desc* fields;
 	const sub_ref* subs;
 
 	[[nodiscard]] constexpr uint8_t type_kind() const noexcept { return static_cast<uint8_t>( kind & TK_MASK ); }
 	[[nodiscard]] constexpr bool has_align() const noexcept { return ( kind & TF_HAS_ALIGN ) != 0u; }
-	[[nodiscard]] constexpr uint16_t sizeof_t() const noexcept { return static_cast<uint16_t>( size_flags & 0x0FFFu ); }
-	[[nodiscard]] constexpr bool can_be_zero() const noexcept { return ( size_flags & 0x1000u ) != 0; }
-	[[nodiscard]] constexpr size_t align_t() const noexcept { return size_t{ 1 } << ( size_flags >> 13u ); }
+	[[nodiscard]] constexpr uint16_t sizeof_t() const noexcept { return elem_sz; }
+	[[nodiscard]] constexpr bool can_be_zero() const noexcept { return ( kind & TF_CAN_BE_ZERO ) != 0u; }
+	[[nodiscard]] constexpr size_t align_t() const noexcept { return size_t{ 1 } << ( ( kind >> 3u ) & 0x07u ); }
 };
 
-[[nodiscard]] constexpr uint16_t pack_size_flags( size_t sz, size_t align_t, bool can_be_zero ) noexcept
+[[nodiscard]] constexpr uint8_t pack_type_kind( uint8_t tk, bool has_align, bool can_be_zero, size_t align_t ) noexcept
 {
 	const auto log2_a = static_cast<unsigned>( std::bit_width( align_t ) - 1 );
-	return static_cast<uint16_t>( ( sz & 0x0FFFu ) | ( can_be_zero ? 0x1000u : 0u ) | ( log2_a << 13u ) );
+	return static_cast<uint8_t>(
+	  tk |
+	  ( can_be_zero ? static_cast<unsigned>( TF_CAN_BE_ZERO ) : 0u ) |
+	  ( ( log2_a & 0x07u ) << 3u ) |
+	  ( has_align ? static_cast<unsigned>( TF_HAS_ALIGN ) : 0u ) );
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -266,6 +271,17 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 	return esz;
 }
 
+[[nodiscard]] inline uint32_t clamp_quant_raw( double raw_q, uint32_t max_q ) noexcept
+{
+	const auto hi = static_cast<uint32_t>( std::bit_cast<uint64_t>( raw_q ) >> 32u );
+	if ( ( hi & 0x80000000u ) != 0u )
+		return 0u;
+	if ( hi >= 0x41700000u ) // >= 2^24 (16777216.0), whereas max_q <= 2^24 - 1
+		return max_q;
+	const auto q = static_cast<uint32_t>( raw_q );
+	return ( q > max_q ) ? max_q : q;
+}
+
 [[nodiscard]] inline bool quantize_qnorm( const quant_desc& qd, float x, bool clamped, uint32_t& out_q ) noexcept
 {
 	if ( is_f32_nan( x ) )
@@ -284,18 +300,14 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 			return true;
 		}
 		const double ax = ( x < 0.0f ) ? -static_cast<double>( x ) : static_cast<double>( x );
-		uint32_t qa = static_cast<uint32_t>( ( ax / qd.span_or_step_d ) * static_cast<double>( qd.max_q ) + 0.5 );
-		if ( qa > qd.max_q )
-			qa = qd.max_q;
+		const double raw_qa = ( ax / qd.span_or_step_d ) * static_cast<double>( qd.max_q ) + 0.5;
+		const uint32_t qa = clamp_quant_raw( raw_qa, qd.max_q );
 		const int32_t qs = ( x < 0.0f ) ? -static_cast<int32_t>( qa ) : static_cast<int32_t>( qa );
 		out_q = static_cast<uint32_t>( qs );
 		return true;
 	}
-	const double dx = static_cast<double>( x );
-	uint32_t q = static_cast<uint32_t>( ( ( dx - qd.min_d ) / qd.span_or_step_d ) * static_cast<double>( qd.max_q ) + 0.5 );
-	if ( q > qd.max_q )
-		q = qd.max_q;
-	out_q = q;
+	const double raw_q = ( ( static_cast<double>( x ) - qd.min_d ) / qd.span_or_step_d ) * static_cast<double>( qd.max_q ) + 0.5;
+	out_q = clamp_quant_raw( raw_q, qd.max_q );
 	return true;
 }
 
@@ -350,10 +362,8 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 			return false;
 		x = ( x < qd.min_f ) ? qd.min_f : qd.max_f;
 	}
-	uint32_t q = static_cast<uint32_t>( ( static_cast<double>( x ) - qd.min_d ) / qd.span_or_step_d + 0.5 );
-	if ( q > qd.max_q )
-		q = qd.max_q;
-	out_q = q;
+	const double raw_q = ( static_cast<double>( x ) - qd.min_d ) / qd.span_or_step_d + 0.5;
+	out_q = clamp_quant_raw( raw_q, qd.max_q );
 	return true;
 }
 
@@ -1219,7 +1229,7 @@ struct engine
 		{
 			if ( fd.op == OP_RESERVED )
 			{
-				w.write_bits64( 0u, fd.param );
+				write_u( w, 0u, fd.param );
 				return ok_sentinel();
 			}
 			if ( fd.op == OP_ALIGN )
@@ -1227,7 +1237,7 @@ struct engine
 				const size_t mask = static_cast<size_t>( fd.param ) - 1u;
 				const auto pad = static_cast<uint8_t>( ( fd.param - ( w.bit_pos() & mask ) ) & mask );
 				if ( pad > 0u )
-					w.write_bits64( 0u, pad );
+					write_u( w, 0u, pad );
 				return ok_sentinel();
 			}
 		}

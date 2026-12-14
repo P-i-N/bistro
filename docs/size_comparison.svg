@@ -100,7 +100,7 @@
   <!-- Row 4: Active Telemetry (14B / 37B / 150B) -->
   <g transform="translate(0, 270)">
     <text class="label" x="24" y="15">Active Telemetry</text>
-    <text class="label-sub" x="24" y="31">IMU + 4 RSSI + float16</text>
+    <text class="label-sub" x="24" y="31">IMU + 4 RSSI + fixed</text>
     <rect x="210" y="2" width="39" height="11" rx="2" fill="#38bdf8" />
     <text class="val-bistro" x="255" y="11">14 B</text>
     <rect x="210" y="16" width="104" height="11" rx="2" fill="#64748b" />

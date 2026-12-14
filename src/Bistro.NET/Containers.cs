@@ -16,7 +16,14 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
     private TBuf _buffer;
     private byte _count;
 
-    public static int Capacity => Unsafe.SizeOf<TBuf>() / Unsafe.SizeOf<T>();
+    public static int Capacity
+    {
+        get
+        {
+            int cap = Unsafe.SizeOf<TBuf>() / Unsafe.SizeOf<T>();
+            return cap <= byte.MaxValue ? cap : byte.MaxValue;
+        }
+    }
 
     public int Count
     {
@@ -29,7 +36,7 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
     }
 
     [UnscopedRef]
-    public ref T this[int index] => ref AsWritableSpan()[index];
+    public ref T this[int index] => ref AsSpan()[index];
 
     [UnscopedRef]
     public Span<T> AsSpan()
@@ -95,12 +102,26 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
     public void Clear() => _count = 0;
 
     public readonly bool Equals(BistroRepeated<T, TBuf> other)
-        => AsReadOnlySpan().SequenceEqual(other.AsReadOnlySpan());
+    {
+        int cap = Capacity;
+        if (_count > cap || other._count > cap)
+            return _count == other._count;
+        return AsReadOnlySpan().SequenceEqual(other.AsReadOnlySpan());
+    }
 
     public override readonly bool Equals(object? obj)
         => obj is BistroRepeated<T, TBuf> other && Equals(other);
 
-    public override readonly int GetHashCode() => _count;
+    public override readonly int GetHashCode()
+    {
+        var hc = new HashCode();
+        int n = _count <= Capacity ? _count : Capacity;
+        var sp = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<TBuf, T>(ref Unsafe.AsRef(in _buffer)), n);
+        hc.Add(n);
+        for (int i = 0; i < sp.Length; i++)
+            hc.Add(sp[i]);
+        return hc.ToHashCode();
+    }
 
     public static bool operator ==(BistroRepeated<T, TBuf> left, BistroRepeated<T, TBuf> right) => left.Equals(right);
     public static bool operator !=(BistroRepeated<T, TBuf> left, BistroRepeated<T, TBuf> right) => !left.Equals(right);
@@ -113,7 +134,7 @@ public struct BistroBytes<TBuf> : IEquatable<BistroBytes<TBuf>>
 {
     private BistroRepeated<byte, TBuf> _inner;
 
-    public static int Capacity => Unsafe.SizeOf<TBuf>();
+    public static int Capacity => BistroRepeated<byte, TBuf>.Capacity;
 
     public int Count
     {
@@ -161,7 +182,7 @@ public struct BistroString<TBuf> : IEquatable<BistroString<TBuf>>
 {
     private BistroRepeated<byte, TBuf> _inner;
 
-    public static int Capacity => Unsafe.SizeOf<TBuf>();
+    public static int Capacity => BistroRepeated<byte, TBuf>.Capacity;
 
     public int Count
     {
@@ -185,6 +206,18 @@ public struct BistroString<TBuf> : IEquatable<BistroString<TBuf>>
 
     public bool TrySet(ReadOnlySpan<char> text)
     {
+        int cap = Capacity;
+        int i = 0;
+        int totalBytes = 0;
+        while (i < text.Length)
+        {
+            if (Rune.DecodeFromUtf16(text.Slice(i), out Rune rune, out int consumed) != OperationStatus.Done || consumed <= 0)
+                return false;
+            totalBytes += rune.Utf8SequenceLength;
+            if (totalBytes > cap)
+                return false;
+            i += consumed;
+        }
         var status = Utf8.FromUtf16(text, _inner.AsWritableSpan(), out _, out int written, replaceInvalidSequences: false);
         if (status != OperationStatus.Done)
             return false;
@@ -194,8 +227,21 @@ public struct BistroString<TBuf> : IEquatable<BistroString<TBuf>>
 
     public bool TrySetTruncated(ReadOnlySpan<char> text)
     {
-        var status = Utf8.FromUtf16(text, _inner.AsWritableSpan(), out _, out int written, replaceInvalidSequences: false);
-        if (status == OperationStatus.InvalidData)
+        int cap = Capacity;
+        int i = 0;
+        int totalBytes = 0;
+        int truncChars = 0;
+        while (i < text.Length)
+        {
+            if (Rune.DecodeFromUtf16(text.Slice(i), out Rune rune, out int consumed) != OperationStatus.Done || consumed <= 0)
+                return false;
+            totalBytes += rune.Utf8SequenceLength;
+            i += consumed;
+            if (totalBytes <= cap)
+                truncChars = i;
+        }
+        var status = Utf8.FromUtf16(text.Slice(0, truncChars), _inner.AsWritableSpan(), out _, out int written, replaceInvalidSequences: false);
+        if (status != OperationStatus.Done)
             return false;
         _inner.Count = written;
         return true;

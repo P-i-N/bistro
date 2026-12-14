@@ -196,6 +196,8 @@ public ref struct BitWriter
     public BistroError WriteQNorm(
         float value, int width, double minD, double spanD, float minF, float maxF, uint maxQ, bool symmetric, bool clamped)
     {
+        if (width < 2 || width > 24)
+            return BistroError.OutOfRange;
         if (!BitCodec.TryQuantizeQNorm(value, width, minD, spanD, minF, maxF, maxQ, symmetric, clamped, out uint q))
             return BistroError.OutOfRange;
         return WriteBits56(q, width);
@@ -204,6 +206,8 @@ public ref struct BitWriter
     public BistroError WriteFixed(
         float value, int width, double minD, double stepD, float minF, float maxF, uint steps, bool clamped)
     {
+        if (width < 1 || width > 24)
+            return BistroError.OutOfRange;
         if (!BitCodec.TryQuantizeFixed(value, minD, stepD, minF, maxF, steps, clamped, out uint q))
             return BistroError.OutOfRange;
         return WriteBits56(q, width);
@@ -227,6 +231,8 @@ public ref struct BitWriter
 
     public BistroError WriteBytes(scoped ReadOnlySpan<byte> data, int maxLen, int lenBits, int lenOffset)
     {
+        if ((uint)lenBits > 56u)
+            return BistroError.OutOfRange;
         int n = data.Length;
         if (n < lenOffset || n > maxLen)
             return BistroError.OutOfRange;
@@ -292,6 +298,24 @@ public ref struct BitWriter
         bool clamped,
         bool truncated)
     {
+        if ((uint)lenBits > 56u)
+            return BistroError.OutOfRange;
+        if (!BitCodec.IsValidUtf8(utf8))
+            return BistroError.OutOfRange;
+        if (isFixed)
+        {
+            if (utf8.Length != maxLen)
+                return BistroError.OutOfRange;
+        }
+        else if (utf8.Length > maxLen)
+        {
+            if (!truncated)
+                return BistroError.OutOfRange;
+            int cut = maxLen;
+            while (cut > 0 && (utf8[cut] & 0xC0) == 0x80)
+                cut--;
+            utf8 = utf8.Slice(0, cut);
+        }
         if (!BitCodec.TryCountUtf8Codepoints(utf8, out int cps))
             return BistroError.OutOfRange;
         if (isFixed)
@@ -301,13 +325,7 @@ public ref struct BitWriter
         }
         else
         {
-            if (cps > maxLen)
-            {
-                if (!truncated)
-                    return BistroError.OutOfRange;
-                cps = maxLen;
-            }
-            if (cps < lenOffset)
+            if (cps < lenOffset || cps > maxLen)
                 return BistroError.OutOfRange;
             if (lenBits > 0)
             {

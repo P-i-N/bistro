@@ -124,7 +124,16 @@ struct optional
 		requires std::is_constructible_v<T, Args...>
 	constexpr T& emplace( Args&&... args )
 	{
-		std::construct_at( const_cast<std::remove_const_t<T>*>( &_storage.value ), std::forward<Args>( args )... );
+		using V = std::remove_const_t<T>;
+		if constexpr ( sizeof...( Args ) > 0 && std::is_move_constructible_v<V> && std::is_constructible_v<V, Args...> )
+		{
+			V tmp( std::forward<Args>( args )... );
+			std::construct_at( const_cast<V*>( &_storage.value ), std::move( tmp ) );
+		}
+		else
+		{
+			std::construct_at( const_cast<V*>( &_storage.value ), std::forward<Args>( args )... );
+		}
 		_has_value = true;
 		return _storage.value;
 	}

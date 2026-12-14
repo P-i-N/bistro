@@ -56,7 +56,7 @@ fixed_type     = "fixed" "<" number "," number "," number ">" ;
 * No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types and `const` bounds must be declared in the current file or a direct `import`).
 * `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..254`, or as an `int<min, max>` bound.
 * `uint8` / `int8` are exact aliases for fixed 8-bit `ubits8` / `sbits8`.
-* `bytes`, `string`, and `ascii` require `[N]` or `[..Max]` (`1 <= N, Max <= 254`). `bytes` is wire-identical to `ubits8` arrays.
+* `bytes`, `string`, and `ascii` require `[N]` or `[..Max]` (`1 <= N, Max <= 254`), where `N` and `Max` are always **byte** capacities (UTF-8 byte length for `string` and `ascii`). `bytes` is wire-identical to `ubits8` arrays.
 * `enum`: explicit integer underlying type (`ubits1..ubits64`, `sbits2..sbits64`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`); `>= 1` enumerators; unique values within the underlying type's range (negative values allowed for signed types); MUST define an enumerator with value `0`.
 * `flags`: explicit unsigned underlying type (`ubits1..ubits64`, `uint8`); `>= 1` entries; unique names; unique bit indices in `0 .. W - 1`. `valid_mask = sum(1 << idx)`.
 * `int<min, max>`: `min < max`; `W = ceil(log2(max - min + 1))` MUST satisfy `1 <= W <= 64`. If `min < 0`, `max <= 2^63 - 1`; if `min >= 0`, `max <= 2^64 - 1`.
@@ -77,6 +77,7 @@ fixed_type     = "fixed" "<" number "," number "," number ">" ;
 ## 2. Bitstream & Framing
 
 * **Bit order:** LSB-first within bytes (bit 0 = `0x01`, bit 7 = `0x80`); multi-bit values packed LSB-first. No byte alignment between fields or nested types unless explicit `reserved` / `align` members are used.
+* **Host endianness:** Little-endian hosts only (big-endian platforms are not supported).
 * **End padding:** Encoder pads the final partial byte with `0` bits. Decoder **MUST reject** non-zero padding (`InvalidPadding`).
 * **Trailing bytes:** Decoder consumes `ceil(bits_read / 8)` bytes and returns `bytes_read` (extra trailing bytes are allowed for framing/streaming).
 
@@ -99,7 +100,7 @@ fixed_type     = "fixed" "<" number "," number "," number ">" ;
 | `flags : ubitsW` | `W` | Unsigned bitmask `ubitsW`; undefined bits `(raw & ~valid_mask) != 0` on encode or decode → `OutOfRange` |
 | `bytes` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Identical to `ubits8` arrays |
 | `string` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Valid UTF-8 bytes; invalid UTF-8 → `OutOfRange`; `truncated` cuts on UTF-8 codepoint boundary (`<= Max` bytes) |
-| `ascii` (`[N]` / `[..Max]`) | `7 * N` / `len_bits + 7 * len` | Printable ASCII `0x20..0x7E` as `ubits7` per char (§3.5) |
+| `ascii` (`[N]` / `[..Max]`) | `7 * N` / `len_bits + 7 * len` | Printable ASCII `0x20..0x7E` as `ubits7` per char; `N` and `Max` are UTF-8 byte capacities (§3.5) |
 | `T[N]` | `N * bits(elem)` | `N` elements inline, 0 length bits |
 | `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(elem)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` (`truncated` clamps `len` to `Max` on encode) |
 | `optional T` | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
@@ -133,20 +134,24 @@ Let `span = max - min` and `W = ceil(log2(span + 1))`.
 ### 3.3 Quantized Normalized Floats (`qnorm2..24<min, max>`)
 Let `min_f = f32(min)`, `max_f = f32(max)`, `min_d = double(min_f)`, `max_d = double(max_f)`. Reject `NaN` with `OutOfRange` (even when `clamped`). Otherwise, if `x < min_f` or `x > max_f`: clamp to `[min_f, max_f]` if `clamped`, else return `OutOfRange`.
 * **Symmetric (`min_f == -max_f`):** `M = 2^(W-1) - 1`.
-  * Encode: `qa = floor((|double(x)| / max_d) * M + 0.5)` (clamped to `M`), `q = (x < 0) ? -qa : qa` written as `sbitsW`.
+  * Encode: `qa = clamp(floor((|double(x)| / max_d) * M + 0.5), 0, M)`, `q = (x < 0) ? -qa : qa` written as `sbitsW`.
   * Decode: reject `q == -2^(W-1)` (`OutOfRange`). Return `+0.0f` for `q == 0`, `max_f` for `q == M`, `-max_f` for `q == -M`, else `float((double(q) / double(M)) * max_d)`.
 * **Asymmetric (`min_f != -max_f`):** `M = 2^W - 1`.
-  * Encode: `q = floor(((double(x) - min_d) / (max_d - min_d)) * M + 0.5)` (clamped to `M`) written as `ubitsW`.
+  * Encode: `q = clamp(floor(((double(x) - min_d) / (max_d - min_d)) * M + 0.5), 0, M)` written as `ubitsW`.
   * Decode: return `min_f` for `q == 0`, `max_f` for `q == M`, else `float(min_d + (double(q) / double(M)) * (max_d - min_d))`.
 
 ### 3.4 Linearly Scaled Fixed-Point (`fixed<min, max, step>`)
 Let `steps = (max - min) / step` (exact integer in `1 .. 2^24 - 1`) and `W = ceil(log2(steps + 1))`. Let `min_d = double(min)`, `max_d = double(max)`, `step_d = double(step)`, `min_f = f32(min_d)`, `max_f = f32(max_d)`, and `has_exact_zero = (min <= 0 <= max) && ((-min) % step == 0)`.
-* **Encode:** Reject `NaN` (`OutOfRange`). Clamp or reject out-of-`[min_f, max_f]`. `q = floor((double(x) - min_d) / step_d + 0.5)` (clamped to `steps`) written in `W` bits.
+* **Encode:** Reject `NaN` (`OutOfRange`). Clamp or reject out-of-`[min_f, max_f]`. `q = clamp(floor((double(x) - min_d) / step_d + 0.5), 0, steps)` written in `W` bits.
 * **Decode:** Read `W` bits as `q`; if `q > steps` return `OutOfRange`. Return `min_f` for `q == 0`, `max_f` for `q == steps`, `+0.0f` when `has_exact_zero && q == (-min) / step`, else `float(min_d + double(q) * step_d)`.
 
 ### 3.5 Printable ASCII (`ascii`)
-* **Encode:** Iterate Unicode codepoints of the UTF-8 string (and truncate codepoint count to `Max` if `truncated` on `[..Max]`). For each codepoint `cp`: if `0x20 <= cp <= 0x7E`, write 7 bits `cp`; else if `clamped`, write 7 bits `0x3F` (`'?'`); else return `OutOfRange`. (Invalid UTF-8 on encode returns `OutOfRange`.)
-* **Decode:** Read `len` 7-bit values; if any value is `< 0x20` or `> 0x7E`, return `OutOfRange`.
+`N` and `Max` on `ascii[N]` and `ascii[..Max]` are **UTF-8 byte** capacities (`1..254` bytes, matching `string[N]` and `string[..Max]`).
+* **Encode:** Input MUST be valid UTF-8 (invalid UTF-8 returns `OutOfRange`).
+  * `ascii[N]`: input MUST be `N` UTF-8 bytes and `N` Unicode codepoints (i.e. `N` single-byte codepoints `0x00..0x7F`); otherwise return `OutOfRange`.
+  * `ascii[..Max]`: if `truncated` and UTF-8 byte length `> Max`, truncate on a UTF-8 codepoint boundary to `<= Max` bytes (identical to `truncated string[..Max]`); otherwise if UTF-8 byte length `> Max`, return `OutOfRange`. Write codepoint count `len` (`0..Max`, or `len - 1` when masked in Mode `1`) in `len_bits`.
+  * For each Unicode codepoint `cp`: if `0x20 <= cp <= 0x7E`, write 7 bits `cp`; else if `clamped`, write 7 bits `0x3F` (`'?'`); else return `OutOfRange`.
+* **Decode:** Read `len` (`N` for `ascii[N]`) 7-bit values (`len > Max` → `InvalidLength`); if any value is `< 0x20` or `> 0x7E`, return `OutOfRange` (producing `len` printable ASCII bytes).
 
 ---
 
@@ -187,8 +192,8 @@ A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its z
    * **Unit `SchemaHash`**: all types declared in the compiled root unit + imports.
    * **Per-Type `SchemaHash`**: `T` plus all types transitively reachable from `T`.
 2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, `const` aliases, imports, top-level order, `clamped`, and `truncated`):
-   * `E:<fqn>:<uW|sW|vu16|vu32|vu64|vs16|vs32|vs64>:<name>=<val>,...;`
-   * `F:<fqn>:u<W>:<name>=<bit>,...;`
+   * `E:<fqn>:<uW|sW|vu16|vu32|vu64|vs16|vs32|vs64>:<name>=<val>,...;` *(items sorted ascending by `<val>`)*
+   * `F:<fqn>:u<W>:<name>=<bit>,...;` *(items sorted ascending by `<bit>`)*
    * `S:<fqn>:<member>,...;` and `M:<fqn>:<member>,...;` where each `<member>` is `<name>:<type_sig>`, `_res:<N>`, or `_aln:<A>`
    * `U:<fqn>:<name>:<type_sig|unit>,...;`
    * `<type_sig>` includes `r(<min>,<max>)`, `qn<W>(<min_f32_hex8>,<max_f32_hex8>)`, `fx(<min_dec>,<max_dec>,<step_dec>)`, `str`, `asc`, `F(<fqn>)`, element-level `~` prefix for `sparse` (before array suffix), and outermost `?` for `optional`.
@@ -205,10 +210,10 @@ A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its z
 | `bool` | `bool` | `bool` | `bool` | `boolean` |
 | `ubits1..64` / `uint8..64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | `byte` / `ushort` / `uint` / `ulong` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
 | `sbits2..64` / `int8..64` | `int8_t` / `int16_t` / `int32_t` / `int64_t` | `sbyte` / `short` / `int` / `long` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
-| `int<min, max>` | Smallest matching `uint*_t` / `int*_t` | Smallest matching `byte`..`ulong` / `sbyte`..`long` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
+| `int<min, max>` | Smallest matching `uint*_t` / `int*_t` | Smallest matching `byte`..`ulong` / `sbyte`..`long` | `int` | `number` (`[-2^53+1, 2^53-1]`) / `bigint` (wider) |
 | `float16` / `float` / `double` | `bistro::float16` / `float` / `double` | `Half` / `float` / `double` | `float` | `number` |
 | `qnormW<min, max>` / `fixed<min, max, step>` | `float` | `float` | `float` | `number` |
-| `flags : ubitsW` | `enum class` + bitwise ops | `[Flags] enum` | `enum.IntFlag` | Frozen bitmask constants (`number` / `bigint`) |
+| `flags : ubitsW` | `enum class` + bitwise ops | `[Flags] enum` | `enum.IntFlag` | Frozen bitmask constants (`number` `<=31b` / `bigint` `>=32b`) |
 | `T ident[N]` / `T ident[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` | `Array<T>` |
 | `bytes ident[N]` / `bytes ident[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` | `Uint8Array` |
 | `string`/`ascii` (`[N]` / `[..Max]`) | `std::array<char, N>` / `bistro::string<Max>` | `[InlineArray(N)]` / `BistroString<Buf>` | `str` | `string` |

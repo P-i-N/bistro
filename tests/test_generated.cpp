@@ -79,16 +79,16 @@ bool test_bootloader_golden_bytes()
 
 bool test_weapon_status_and_quantized_zero()
 {
-	static_assert( sizeof( WeaponStatus ) == 44 ); // Reordered by alignment (48 without reordering)
+	static_assert( sizeof( WeaponStatus ) == 48 ); // Schema field order by default (44 with --pack-layout)
 
 	// Sparse telemetry with 16 values: Mode 1 saves 1 bit on length (4b instead of 5b)
 	WeaponStatus tx{
+		.shot_counter = 12,
 		.accel = std::nullopt,
 		.battery = 1.0f,
+		.ammo = 30,
 		.status_flags = 0,
 		.last_shot_delta = 255,
-		.shot_counter = 12,
-		.ammo = 30,
 		.values = { { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
 	};
 
@@ -199,17 +199,32 @@ bool test_union_packet_and_match()
 	if ( !read || *read != *written )
 		return false;
 
+	// Match on const lvalue generated union (README.md pattern) and rvalue generated union
+	const Packet& crx = rx;
 	const uint8_t param = bistro::match(
-	  rx,
+	  crx,
 	  []( bistro::union_tag<Packet::Tag::Ping> ) { return uint8_t{ 0 }; },
 	  []( const BootloaderCommand& b ) { return b.param; },
 	  []( const WeaponStatus& w ) { return w.ammo; } );
 	if ( param != 42 )
 		return false;
 
+	const uint8_t rval_param = bistro::match(
+	  Packet::make_boot( BootloaderCommand{ .request_id = 3, .failed = true, .cmd = Command::HALT, .param = 77 } ),
+	  []( bistro::union_tag<Packet::Tag::Ping> ) { return uint8_t{ 0 }; },
+	  []( BootloaderCommand&& b ) { return b.param; },
+	  []( const WeaponStatus& w ) { return w.ammo; } );
+	if ( rval_param != 77 )
+		return false;
+
+	// Self-aliasing assignment from active alternative reference
+	rx = *bistro::get_if<BootloaderCommand>( &rx );
+	if ( !rx.holds<BootloaderCommand>() || bistro::get_if<BootloaderCommand>( &rx )->param != 42 )
+		return false;
+
 	// Catch-all fallback arm on generated union
 	const uint8_t only_ping = bistro::match(
-	  rx,
+	  crx,
 	  []( bistro::union_tag<Packet::Tag::Ping> ) { return uint8_t{ 1 }; },
 	  []( bistro::otherwise_t ) { return uint8_t{ 99 }; } );
 	return only_ping == 99;

@@ -33,6 +33,7 @@ _CS_RESERVED_MEMBERS = {
     "SchemaHash",
     "IsZero",
     "MeasureBits",
+    "MeasureEndBit",
     "SelectMode",
     "WriteTo",
     "ReadFrom",
@@ -42,6 +43,7 @@ _CS_RESERVED_MEMBERS = {
     "GetHashCode",
     "ToString",
     "GetType",
+    "ReferenceEquals",
 }
 
 _CS_KEYWORDS = {
@@ -71,19 +73,30 @@ def _pascal(name: str) -> str:
     return _pascal_part(name)
 
 
+def _pascal_checked(name: str, kind: str, loc=None) -> str:
+    p = _pascal(name)
+    if not p or p[0].isdigit():
+        raise BistroError(f"Identifier {name!r} maps to invalid C# PascalCase identifier {p!r} in {kind}", loc)
+    return p
+
+
 def _ns_cs(pkg: str, loc=None) -> str:
     parts = []
     for p in pkg.split("."):
-        pp = _pascal(p)
-        if pp in _CS_KEYWORDS:
-            raise BistroError(f"C# reserved keyword {pp!r} in package {pkg!r}", loc)
+        pp = _pascal_checked(p, f"package {pkg!r}", loc)
         parts.append(pp)
     return ".".join(parts)
 
 
-def _fqn_cs(d: Decl, cur_pkg: str) -> str:
+def _fqn_full_cs(d: Decl) -> str:
+    return f"global::{_ns_cs(d.package)}.{_pascal(d.name)}"
+
+
+def _fqn_cs(d: Decl, cur_pkg: str, nested_names: set[str] | None = None) -> str:
     cs_name = _pascal(d.name)
-    return cs_name if d.package == cur_pkg else f"global::{_ns_cs(d.package)}.{cs_name}"
+    if d.package == cur_pkg and (nested_names is None or cs_name not in nested_names):
+        return cs_name
+    return f"global::{_ns_cs(d.package)}.{cs_name}"
 
 
 def _uint_bytes(bits: int) -> int:
@@ -128,14 +141,20 @@ def _cs_int_lit(val: int, is_signed: bool) -> str:
     return str(val)
 
 
+def _cs_long_lit(val: int) -> str:
+    if val == -(1 << 63):
+        return "long.MinValue"
+    return f"{val}L"
+
+
 def _cs_f32_expr(val: float) -> str:
     bits = struct.unpack("<I", struct.pack("<f", val))[0]
-    return f"BitConverter.UInt32BitsToSingle(0x{bits:08X}u)"
+    return f"global::System.BitConverter.UInt32BitsToSingle(0x{bits:08X}u)"
 
 
 def _cs_f64_expr(val: float) -> str:
     bits = struct.unpack("<Q", struct.pack("<d", val))[0]
-    return f"BitConverter.UInt64BitsToDouble(0x{bits:016X}UL)"
+    return f"global::System.BitConverter.UInt64BitsToDouble(0x{bits:016X}UL)"
 
 
 def _emit_const_cs(c: ConstDecl) -> str:
@@ -150,16 +169,16 @@ def _emit_const_cs(c: ConstDecl) -> str:
     return f"    public const ulong {pname} = {v}UL;"
 
 
-def _base_cs_type(t: TypeRef, cur_pkg: str) -> str:
+def _base_cs_type(t: TypeRef, cur_pkg: str, *, full_qual: bool = False, nested_names: set[str] | None = None) -> str:
     if t.resolved is not None:
-        return _fqn_cs(t.resolved, cur_pkg)
+        return _fqn_full_cs(t.resolved) if full_qual else _fqn_cs(t.resolved, cur_pkg, nested_names)
     b = t.base
     if b == "bool":
         return "bool"
     if b in ("bytes", "string", "ascii"):
         return "byte"
     if b == "float16":
-        return "Half"
+        return "global::System.Half"
     if b in ("float", "fixed") or parse_qnorm_prim(b) is not None:
         return "float"
     if b == "double":
@@ -239,17 +258,19 @@ def _buf_name(field_name: str) -> str:
     return f"{_pascal(field_name)}Buf"
 
 
-def _field_cs_type(t: TypeRef, field_name: str, cur_pkg: str) -> str:
+def _field_cs_type(
+    t: TypeRef, field_name: str, cur_pkg: str, *, full_qual: bool = False, nested_names: set[str] | None = None
+) -> str:
     if t.base == "bytes":
-        inner = _buf_name(field_name) if t.array_kind == "fixed" else f"BistroBytes<{_buf_name(field_name)}>"
+        inner = _buf_name(field_name) if t.array_kind == "fixed" else f"global::Bistro.BistroBytes<{_buf_name(field_name)}>"
     elif t.base in ("string", "ascii"):
-        inner = _buf_name(field_name) if t.array_kind == "fixed" else f"BistroString<{_buf_name(field_name)}>"
+        inner = _buf_name(field_name) if t.array_kind == "fixed" else f"global::Bistro.BistroString<{_buf_name(field_name)}>"
     elif t.array_kind == "fixed":
         inner = _buf_name(field_name)
     elif t.array_kind == "bounded":
-        inner = f"BistroRepeated<{_base_cs_type(t, cur_pkg)}, {_buf_name(field_name)}>"
+        inner = f"global::Bistro.BistroRepeated<{_base_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)}, {_buf_name(field_name)}>"
     else:
-        inner = _base_cs_type(t, cur_pkg)
+        inner = _base_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)
     return f"{inner}?" if t.optional else inner
 
 
@@ -286,7 +307,7 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
     if b == "bool":
         return f"!{expr}"
     if b == "float16":
-        return f"({expr} == Half.Zero)"
+        return f"({expr} == global::System.Half.Zero)"
     if b == "ascii":
         return "false"
     if b == "int":
@@ -294,17 +315,17 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
         if not (t.range_min <= 0 <= t.range_max):
             return "false"
         if t.clamped and t.range_signed:
-            return f"(Math.Clamp((long){expr}, {_cs_int_lit(t.range_min, True)}L, {_cs_int_lit(t.range_max, True)}L) == 0L)"
+            return f"(global::System.Math.Clamp((long){expr}, {_cs_long_lit(t.range_min)}, {_cs_long_lit(t.range_max)}) == 0L)"
         return f"({expr} == 0)"
     if parse_qnorm_prim(b) is not None:
         cbz = "true" if (t.qnorm_min <= 0.0 <= t.qnorm_max) else "false"
         cl = "true" if t.clamped else "false"
-        return f"BitCodec.IsZeroQNorm({expr}, {_qnorm_args_cs(t)}, {t.qnorm_q_zero}u, {cbz}, {cl})"
+        return f"global::Bistro.BitCodec.IsZeroQNorm({expr}, {_qnorm_args_cs(t)}, {t.qnorm_q_zero}u, {cbz}, {cl})"
     if b == "fixed":
         f_args, steps_u, _, qz_u = _fixed_args_cs(t)
         cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
         cl = "true" if t.clamped else "false"
-        return f"BitCodec.IsZeroFixed({expr}, {f_args}, {steps_u}, {qz_u}, {cbz}, {cl})"
+        return f"global::Bistro.BitCodec.IsZeroFixed({expr}, {f_args}, {steps_u}, {qz_u}, {cbz}, {cl})"
     return f"({expr} == 0)"
 
 
@@ -336,8 +357,8 @@ def _measure_base(t: TypeRef, expr: str, bit_pos_var: str) -> str:
             if t.resolved.is_varint:
                 nb = VARINT_BYTES[t.resolved.base_type]
                 if t.resolved.is_signed:
-                    return f"BitCodec.MeasureVarSInt((long){expr}, {nb})"
-                return f"BitCodec.MeasureVarUInt((ulong){expr}, {nb})"
+                    return f"global::Bistro.BitCodec.MeasureVarSInt((long){expr}, {nb})"
+                return f"global::Bistro.BitCodec.MeasureVarUInt((ulong){expr}, {nb})"
             return str(t.resolved.width)
         if isinstance(t.resolved, FlagsDecl):
             return str(t.resolved.width)
@@ -360,8 +381,8 @@ def _measure_base(t: TypeRef, expr: str, bit_pos_var: str) -> str:
     if b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         if b.startswith("u"):
-            return f"BitCodec.MeasureVarUInt({expr}, {nb})"
-        return f"BitCodec.MeasureVarSInt({expr}, {nb})"
+            return f"global::Bistro.BitCodec.MeasureVarUInt({expr}, {nb})"
+        return f"global::Bistro.BitCodec.MeasureVarSInt({expr}, {nb})"
     fp = parse_fixed_prim(b)
     if fp:
         return str(fp[1])
@@ -392,11 +413,12 @@ def _emit_measure_field(
     t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str, uid: int = 0
 ) -> None:
     if t.optional:
+        opt_var = f"_opt{uid}"
         lines.append(f"{ind}{pos_var} += 1;")
         lines.append(f"{ind}if ({expr}.HasValue) {{")
-        lines.append(f"{ind}    var _v = {expr}.GetValueOrDefault();")
+        lines.append(f"{ind}    var {opt_var} = {expr}.GetValueOrDefault();")
         inner = dataclasses.replace(t, optional=False)
-        _emit_measure_field(inner, "_v", None, lines, ind + "    ", pos_var, uid + 1)
+        _emit_measure_field(inner, opt_var, None, lines, ind + "    ", pos_var, uid + 1)
         lines.append(f"{ind}}}")
         return
 
@@ -408,7 +430,7 @@ def _emit_measure_field(
             lb_expr, _ = _bounded_len_exprs(t, masked_var)
             if t.base == "string" and t.truncated:
                 lines += [
-                    f"{ind}{{",
+                    f"{ind}if ((uint){expr}.Count <= {t.array_size}u) {{",
                     f"{ind}    var _sp = {expr}.AsReadOnlySpan();",
                     f"{ind}    int _n = _sp.Length;",
                     f"{ind}    if (_n > {t.array_size}) {{ int _cut = {t.array_size}; while (_cut > 0 && (_sp[_cut] & 0xC0) == 0x80) _cut--; _n = _cut; }}",
@@ -427,11 +449,15 @@ def _emit_measure_field(
             lb_expr, _ = _bounded_len_exprs(t, masked_var)
             lines += [
                 f"{ind}{{",
-                f"{ind}    int _cps = BitCodec.TryCountUtf8Codepoints({expr}.AsReadOnlySpan(), out int _c) ? _c : {expr}.Count;",
+                f"{ind}    int _cnt = (uint){expr}.Count <= {t.array_size}u ? {expr}.Count : {t.array_size};",
+                f"{ind}    var _sp = {expr}.AsWritableSpan().Slice(0, _cnt);",
             ]
             if t.truncated:
-                lines.append(f"{ind}    if (_cps > {t.array_size}) _cps = {t.array_size};")
+                lines.append(
+                    f"{ind}    if (_sp.Length > {t.array_size}) {{ int _cut = {t.array_size}; while (_cut > 0 && (_sp[_cut] & 0xC0) == 0x80) _cut--; _sp = _sp.Slice(0, _cut); }}"
+                )
             lines += [
+                f"{ind}    int _cps = global::Bistro.BitCodec.TryCountUtf8Codepoints(_sp, out int _c) ? _c : _sp.Length;",
                 f"{ind}    {pos_var} += {lb_expr} + _cps * 7;",
                 f"{ind}}}",
             ]
@@ -441,7 +467,7 @@ def _emit_measure_field(
         assert t.array_size is not None
         lb_expr, _ = _bounded_len_exprs(t, masked_var)
         lines.append(f"{ind}{pos_var} += {lb_expr};")
-        lines.append(f"{ind}{{")
+        lines.append(f"{ind}if ((uint){expr}.Count <= {t.array_size}u) {{")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
         if t.truncated:
             lines.append(f"{ind}    int _lim = _sp.Length <= {t.array_size} ? _sp.Length : {t.array_size};")
@@ -469,7 +495,7 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
     cl = "true" if t.clamped else "false"
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
-            fn = f"{_fqn_cs(t.resolved, cur_pkg)}Ext.IsValid"
+            fn = f"{_fqn_full_cs(t.resolved)}Ext.IsValid"
             lines.append(f"{ind}if (!{fn}({expr})) return BistroError.OutOfRange;")
             if t.resolved.is_varint:
                 nb = VARINT_BYTES[t.resolved.base_type]
@@ -482,7 +508,7 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
             else:
                 lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
         elif isinstance(t.resolved, FlagsDecl):
-            fn = f"{_fqn_cs(t.resolved, cur_pkg)}Ext.IsValid"
+            fn = f"{_fqn_full_cs(t.resolved)}Ext.IsValid"
             lines.append(f"{ind}if (!{fn}({expr})) return BistroError.OutOfRange;")
             lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
         else:
@@ -501,8 +527,8 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
         assert t.range_min is not None and t.range_max is not None
         if t.range_signed:
             lines.append(
-                f"{ind}if ((_err = w.WriteRangeS((long){expr}, {_cs_int_lit(t.range_min, True)}L, "
-                f"{_cs_int_lit(t.range_max, True)}L, {t.range_width}, {cl})) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = w.WriteRangeS((long){expr}, {_cs_long_lit(t.range_min)}, "
+                f"{_cs_long_lit(t.range_max)}, {t.range_width}, {cl})) != BistroError.Ok) return _err;"
             )
         else:
             lines.append(
@@ -548,11 +574,12 @@ def _emit_write_field(
     t: TypeRef, expr: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str, uid: int = 0
 ) -> None:
     if t.optional:
+        opt_var = f"_opt{uid}"
         lines.append(f"{ind}if ((_err = w.WriteBool({expr}.HasValue)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}if ({expr}.HasValue) {{")
-        lines.append(f"{ind}    var _v = {expr}.GetValueOrDefault();")
+        lines.append(f"{ind}    var {opt_var} = {expr}.GetValueOrDefault();")
         inner = dataclasses.replace(t, optional=False)
-        _emit_write_field(inner, "_v", None, cur_pkg, lines, ind + "    ", uid + 1)
+        _emit_write_field(inner, opt_var, None, cur_pkg, lines, ind + "    ", uid + 1)
         lines.append(f"{ind}}}")
         return
 
@@ -564,7 +591,8 @@ def _emit_write_field(
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
-            sl = f".Slice(0, Math.Min({expr}.Count, {t.array_size}))" if t.truncated else ""
+            lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
+            sl = f".Slice(0, global::System.Math.Min({expr}.Count, {t.array_size}))" if t.truncated else ""
             lines.append(
                 f"{ind}if ((_err = w.WriteBytes({expr}.AsReadOnlySpan(){sl}, {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
             )
@@ -579,6 +607,7 @@ def _emit_write_field(
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
+            lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
             lines.append(
                 f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, {tr})) != BistroError.Ok) return _err;"
             )
@@ -594,6 +623,7 @@ def _emit_write_field(
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
+            lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
             lines.append(
                 f"{ind}if ((_err = w.WriteAsciiString({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, false, {cl}, {tr})) != BistroError.Ok) return _err;"
             )
@@ -603,6 +633,7 @@ def _emit_write_field(
         assert t.array_size is not None
         lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
         lines.append(f"{ind}{{")
+        lines.append(f"{ind}    if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
         if t.truncated:
             lines.append(f"{ind}    if (_sp.Length > {t.array_size}) _sp = _sp.Slice(0, {t.array_size});")
@@ -628,7 +659,7 @@ def _emit_write_field(
 
 def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind: str) -> None:
     if t.resolved is not None:
-        fqn = _fqn_cs(t.resolved, cur_pkg)
+        fqn = _fqn_full_cs(t.resolved)
         if isinstance(t.resolved, EnumDecl):
             lines.append(f"{ind}{{")
             if t.resolved.is_varint:
@@ -669,7 +700,7 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
         lines.append(f"{ind}{{")
         if t.range_signed:
             lines.append(
-                f"{ind}    if ((_err = r.ReadRangeS({_cs_int_lit(t.range_min, True)}L, {span}UL, {t.range_width}, out long _rv)) != BistroError.Ok) return _err;"
+                f"{ind}    if ((_err = r.ReadRangeS({_cs_long_lit(t.range_min)}, {span}UL, {t.range_width}, out long _rv)) != BistroError.Ok) return _err;"
             )
             lines.append(f"{ind}    {target} = ({ct})_rv;")
         else:
@@ -732,7 +763,7 @@ def _emit_read_field(
 ) -> None:
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
-        inner_t = _field_cs_type(inner, field_name, cur_pkg)
+        inner_t = _field_cs_type(inner, field_name, cur_pkg, full_qual=True)
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _has)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}    if (_has) {{")
@@ -788,16 +819,34 @@ def _emit_read_field(
     _emit_read_elem(t, target, cur_pkg, lines, ind)
 
 
+def _field_eq_cs(t: TypeRef, lhs: str, rhs: str) -> str:
+    uses_eq = t.array_kind != "none" or (
+        (t.resolved is not None and not isinstance(t.resolved, (EnumDecl, FlagsDecl)))
+        or (t.resolved is None and (t.base in ("float16", "float", "double", "fixed") or parse_qnorm_prim(t.base) is not None))
+    )
+    if not uses_eq:
+        return f"({lhs} == {rhs})"
+    if t.optional:
+        return f"({lhs}.HasValue == {rhs}.HasValue && (!{lhs}.HasValue || {lhs}.GetValueOrDefault().Equals({rhs}.GetValueOrDefault())))"
+    return f"{lhs}.Equals({rhs})"
+
+
 def _check_cs_members(d: Decl, raw_names: list[tuple[str, bool]]) -> None:
     seen: set[str] = set(_CS_RESERVED_MEMBERS)
-    seen.add(_pascal(d.name))
-    if isinstance(d, UnionDecl):
+    seen.add(_pascal_checked(d.name, f"type {d.fqn}", d.loc))
+    is_union = isinstance(d, UnionDecl)
+    if is_union:
         seen.update({"Tag", "Kind", "Variants"})
     for rname, is_array in raw_names:
-        pname = _pascal(rname)
-        if pname in seen or pname in _CS_KEYWORDS:
+        pname = _pascal_checked(rname, f"member in {d.fqn}", d.loc)
+        if pname in seen:
             raise BistroError(f"C# PascalCase member collision on {pname!r} in {d.fqn}", d.loc)
         seen.add(pname)
+        if is_union:
+            fname = f"From{pname}"
+            if fname in seen:
+                raise BistroError(f"C# union factory collision on {fname!r} in {d.fqn}", d.loc)
+            seen.add(fname)
         if is_array:
             bname = _buf_name(rname)
             if bname in seen:
@@ -805,12 +854,12 @@ def _check_cs_members(d: Decl, raw_names: list[tuple[str, bool]]) -> None:
             seen.add(bname)
 
 
-def _emit_inline_buffers(fields: list[tuple[str, TypeRef]], cur_pkg: str, lines: list[str]) -> None:
+def _emit_inline_buffers(fields: list[tuple[str, TypeRef]], cur_pkg: str, lines: list[str], nested_names: set[str] | None = None) -> None:
     for fname, t in fields:
         if t.array_kind != "none":
             assert t.array_size is not None
             bname = _buf_name(fname)
-            elem_t = _base_cs_type(t, cur_pkg)
+            elem_t = _base_cs_type(t, cur_pkg, nested_names=nested_names)
             lines += [
                 f"    [InlineArray({t.array_size})]",
                 f"    public struct {bname} : IEquatable<{bname}>",
@@ -820,7 +869,7 @@ def _emit_inline_buffers(fields: list[tuple[str, TypeRef]], cur_pkg: str, lines:
                 f"        [UnscopedRef] public readonly ReadOnlySpan<{elem_t}> AsReadOnlySpan() => MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in _e0), {t.array_size});",
                 f"        public readonly bool Equals({bname} other) => AsReadOnlySpan().SequenceEqual(other.AsReadOnlySpan());",
                 f"        public override readonly bool Equals(object? obj) => obj is {bname} other && Equals(other);",
-                "        public override readonly int GetHashCode() => 0;",
+                "        public override readonly int GetHashCode() { var _hc = new global::System.HashCode(); var _sp = AsReadOnlySpan(); for (int _i = 0; _i < _sp.Length; _i++) _hc.Add(_sp[_i]); return _hc.ToHashCode(); }",
                 f"        public static bool operator ==({bname} left, {bname} right) => left.Equals(right);",
                 f"        public static bool operator !=({bname} left, {bname} right) => !left.Equals(right);",
                 "    }",
@@ -848,10 +897,10 @@ def _emit_top_codec_methods(name: str, lines: list[str]) -> None:
     ]
 
 
-def _emit_equatable_tail(name: str, lines: list[str]) -> None:
+def _emit_equatable_tail(name: str, hash_lines: list[str], lines: list[str]) -> None:
+    lines.append(f"    public override readonly bool Equals(object? obj) => obj is {name} other && Equals(other);")
+    lines.extend(hash_lines)
     lines += [
-        f"    public override readonly bool Equals(object? obj) => obj is {name} other && Equals(other);",
-        "    public override readonly int GetHashCode() => 0;",
         f"    public static bool operator ==({name} left, {name} right) => left.Equals(right);",
         f"    public static bool operator !=({name} left, {name} right) => !left.Equals(right);",
     ]
@@ -909,10 +958,12 @@ def _emit_struct_or_message(
         f"    public const int MaxBytes = {max_bytes(d.max_bits)};",
         "",
     ]
+    nested_names = {_buf_name(f.name) for f in d.named_fields if f.type is not None and f.type.array_kind != "none"}
     _emit_inline_buffers(
         [(f.name, f.type) for f in d.named_fields if f.type is not None],
         cur_pkg,
         lines,
+        nested_names,
     )
     if strict_order:
         for f in d.fields:
@@ -921,7 +972,9 @@ def _emit_struct_or_message(
                 lines.append(f"    // {cmt}")
             else:
                 assert f.type is not None
-                lines.append(f"    public {_field_cs_type(f.type, f.name, cur_pkg)} {_pascal(f.name)}; // {cmt}")
+                lines.append(
+                    f"    public {_field_cs_type(f.type, f.name, cur_pkg, nested_names=nested_names)} {_pascal(f.name)}; // {cmt}"
+                )
     else:
         for f in d.fields:
             if f.kind != "field":
@@ -932,7 +985,9 @@ def _emit_struct_or_message(
         )
         for f in emit_fields:
             assert f.type is not None
-            lines.append(f"    public {_field_cs_type(f.type, f.name, cur_pkg)} {_pascal(f.name)}; // {format_field_comment(f)}")
+            lines.append(
+                f"    public {_field_cs_type(f.type, f.name, cur_pkg, nested_names=nested_names)} {_pascal(f.name)}; // {format_field_comment(f)}"
+            )
     lines.append("")
 
     # IsZero
@@ -1115,17 +1170,26 @@ def _emit_struct_or_message(
     # IEquatable<T>
     if not d.named_fields:
         lines.append(f"    public readonly bool Equals({cs_name} other) => true;")
+        hash_lines = ["    public override readonly int GetHashCode() => 0;"]
     else:
-        eq_expr = " && ".join(f"{_pascal(f.name)} == other.{_pascal(f.name)}" for f in d.named_fields)
+        eq_expr = " && ".join(
+            _field_eq_cs(f.type, _pascal(f.name), f"other.{_pascal(f.name)}")
+            for f in d.named_fields
+            if f.type is not None
+        )
         lines.append(f"    public readonly bool Equals({cs_name} other) => {eq_expr};")
-    _emit_equatable_tail(cs_name, lines)
+        adds = " ".join(f"_hc.Add({_pascal(f.name)});" for f in d.named_fields)
+        hash_lines = [
+            f"    public override readonly int GetHashCode() {{ var _hc = new global::System.HashCode(); {adds} return _hc.ToHashCode(); }}"
+        ]
+    _emit_equatable_tail(cs_name, hash_lines, lines)
     lines += ["}", ""]
 
 
 def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
     _check_cs_members(
         d,
-        [(v.name, v.type.array_kind != "none") for v in d.variants if v.type is not None],
+        [(v.name, v.type is not None and v.type.array_kind != "none") for v in d.variants],
     )
     tag_t = _uint_cs(max(d.tag_bits, 1))
     cs_name = _pascal(d.name)
@@ -1146,7 +1210,12 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
         lines.append(f"        {_pascal(v.name)} = {idx},")
     lines += ["    }", ""]
 
-    _emit_inline_buffers([(v.name, v.type) for v in payload_variants if v.type is not None], cur_pkg, lines)
+    nested_names = {"Tag", "Variants"} | {
+        _buf_name(v.name) for v in payload_variants if v.type is not None and v.type.array_kind != "none"
+    }
+    _emit_inline_buffers(
+        [(v.name, v.type) for v in payload_variants if v.type is not None], cur_pkg, lines, nested_names
+    )
 
     if has_payload:
         lines += [
@@ -1156,31 +1225,43 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
         ]
         for v in payload_variants:
             assert v.type is not None
-            lines.append(f"        [FieldOffset(0)] public {_field_cs_type(v.type, v.name, cur_pkg)} {_pascal(v.name)};")
+            lines.append(
+                f"        [FieldOffset(0)] public {_field_cs_type(v.type, v.name, cur_pkg, nested_names=nested_names)} {_pascal(v.name)};"
+            )
         lines += [
             "    }",
             "",
             "    private Variants _v;",
+            "    private Tag _kind;",
+            "    public Tag Kind",
+            "    {",
+            "        readonly get => _kind;",
+            "        set { if (_kind != value) { _v = default; _kind = value; } }",
+            "    }",
         ]
-    lines.append("    public Tag Kind;")
+    else:
+        lines.append("    public Tag Kind;")
     if has_payload:
         lines.append("")
         for v in payload_variants:
             assert v.type is not None
             pv = _pascal(v.name)
-            lines.append(f"    [UnscopedRef] public ref {_field_cs_type(v.type, v.name, cur_pkg)} {pv} => ref _v.{pv};")
+            lines.append(
+                f"    [UnscopedRef] public ref {_field_cs_type(v.type, v.name, cur_pkg, nested_names=nested_names)} {pv} => ref _v.{pv};"
+            )
     lines.append("")
 
     # Factory methods
+    kind_field = "_kind" if has_payload else "Kind"
     for v in d.variants:
         pv = _pascal(v.name)
         if v.type is None:
-            lines.append(f"    public static {cs_name} From{pv}() => new() {{ Kind = Tag.{pv} }};")
+            lines.append(f"    public static {cs_name} From{pv}() => new() {{ {kind_field} = Tag.{pv} }};")
         else:
-            ft = _field_cs_type(v.type, v.name, cur_pkg)
+            ft = _field_cs_type(v.type, v.name, cur_pkg, nested_names=nested_names)
             lines.append(
                 f"    public static {cs_name} From{pv}({ft} value) "
-                f"{{ {cs_name} _u = default; _u.Kind = Tag.{pv}; _u._v.{pv} = value; return _u; }}"
+                f"{{ {cs_name} _u = default; _u._kind = Tag.{pv}; _u._v.{pv} = value; return _u; }}"
             )
     lines.append("")
 
@@ -1224,9 +1305,9 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
     if d.tag_bits > 0:
         lines.append(f"        if ((_err = r.ReadUBits({d.tag_bits}, out ulong _tag)) != BistroError.Ok) return _err;")
         lines.append(f"        if (_tag >= {len(d.variants)}UL) return BistroError.InvalidTag;")
-        lines.append("        value.Kind = (Tag)_tag;")
+        lines.append(f"        value.{kind_field} = (Tag)_tag;")
     else:
-        lines.append("        value.Kind = (Tag)0;")
+        lines.append(f"        value.{kind_field} = (Tag)0;")
     lines.append("        switch (value.Kind) {")
     for v in d.variants:
         pv = _pascal(v.name)
@@ -1252,14 +1333,64 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
         if v.type is None:
             lines.append(f"            Tag.{pv} => true,")
         else:
-            lines.append(f"            Tag.{pv} => _v.{pv} == other._v.{pv},")
+            lines.append(f"            Tag.{pv} => {_field_eq_cs(v.type, f'_v.{pv}', f'other._v.{pv}')},")
     lines += [
         "            _ => false,",
         "        };",
         "    }",
     ]
-    _emit_equatable_tail(cs_name, lines)
+    if not has_payload:
+        uhash = ["    public override readonly int GetHashCode() => Kind.GetHashCode();"]
+    else:
+        uhash = [
+            "    public override readonly int GetHashCode()",
+            "    {",
+            "        var _hc = new global::System.HashCode();",
+            "        _hc.Add(Kind);",
+            "        switch (Kind) {",
+        ]
+        for v in payload_variants:
+            pv = _pascal(v.name)
+            uhash.append(f"            case Tag.{pv}: _hc.Add(_v.{pv}); break;")
+        uhash += [
+            "        }",
+            "        return _hc.ToHashCode();",
+            "    }",
+        ]
+    _emit_equatable_tail(cs_name, uhash, lines)
     lines += ["}", ""]
+
+
+def _validate_cs_unit(unit: CompiledUnit) -> None:
+    pkg_types: dict[str, set[str]] = {}
+    pkg_consts: dict[str, set[str]] = {}
+    for sf in unit.files.values():
+        _ns_cs(sf.package, sf.package_loc)
+        tset = pkg_types.setdefault(sf.package, {"BistroSchema"})
+        cset = pkg_consts.setdefault(sf.package, {"SchemaHash"})
+        stem_cls = f"{_pascal_checked(sf.path.stem, 'schema filename', sf.package_loc)}BistroSchema"
+        tset.add(stem_cls)
+        for c in sf.consts:
+            cname = _pascal_checked(c.name, f"const {c.fqn}", c.loc)
+            if cname in cset:
+                raise BistroError(f"C# PascalCase const collision on {cname!r} in {c.fqn}", c.loc)
+            cset.add(cname)
+        for d in sf.decls:
+            cs_name = _pascal_checked(d.name, f"type {d.fqn}", d.loc)
+            if cs_name in tset:
+                raise BistroError(f"C# PascalCase type collision on {cs_name!r} in {d.fqn}", d.loc)
+            tset.add(cs_name)
+            if isinstance(d, (EnumDecl, FlagsDecl)):
+                ext_name = f"{cs_name}Ext"
+                if ext_name in tset:
+                    raise BistroError(f"C# helper class collision on {ext_name!r} in {d.fqn}", d.loc)
+                tset.add(ext_name)
+                seen_items: set[str] = set()
+                for it in d.items:
+                    iname = _pascal_checked(it.name, f"item in {d.fqn}", it.loc)
+                    if iname in seen_items:
+                        raise BistroError(f"C# PascalCase item collision on {iname!r} in {d.fqn}", it.loc)
+                    seen_items.add(iname)
 
 
 def _emit_file(unit: CompiledUnit, sf: SchemaFile, decl_align: dict[str, int], strict_order: bool) -> str:
@@ -1279,17 +1410,27 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, decl_align: dict[str, int], s
         f"namespace {_ns_cs(sf.package, sf.package_loc)};",
         "",
     ]
+    if sf.path == unit.root.path:
+        stem_cls = f"{_pascal(sf.path.stem)}BistroSchema"
+        lines += [
+            f"public static class {stem_cls}",
+            "{",
+            f"    public const uint SchemaHash = 0x{unit.schema_hash:08X}u;",
+            "}",
+            "",
+        ]
     if sf.path == unit.root.path or sf.consts:
         lines += [
             "public static partial class BistroSchema",
             "{",
         ]
         if sf.path == unit.root.path:
-            lines.append(f"    public const uint SchemaHash = 0x{unit.schema_hash:08X}u;")
+            lines += [
+                "#if !BISTRO_OMIT_UNIT_SCHEMA_HASH",
+                f"    public const uint SchemaHash = 0x{unit.schema_hash:08X}u;",
+                "#endif",
+            ]
         for c in sf.consts:
-            cname = _pascal(c.name)
-            if cname == "SchemaHash" or cname in _CS_KEYWORDS:
-                raise BistroError(f"C# const name collision on {cname!r} in {c.fqn}", c.loc)
             lines.append(_emit_const_cs(c))
         lines += [
             "}",
@@ -1343,12 +1484,21 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, decl_align: dict[str, int], s
     return "\n".join(lines)
 
 
-def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = False) -> list[Path]:
+def generate(unit: CompiledUnit, out_dir: Path, *, strict_order: bool = True) -> list[Path]:
+    _validate_cs_unit(unit)
     decl_align = _compute_decl_alignments(unit)
     written: list[Path] = []
+    seen_out: dict[str, Path] = {}
     for sf in unit.files.values():
         rel = sf.rel_path or Path(sf.path.name)
         out_path = out_dir / rel.with_name(f"{_pascal(rel.stem)}.Bistro.g.cs")
+        out_key = out_path.as_posix().lower()
+        if out_key in seen_out and seen_out[out_key] != sf.path:
+            raise BistroError(
+                f"C# output filename collision on {out_path.name!r} ({sf.path.name} vs {seen_out[out_key].name})",
+                sf.package_loc,
+            )
+        seen_out[out_key] = sf.path
         write_if_changed(out_path, _emit_file(unit, sf, decl_align, strict_order))
         written.append(out_path)
     return written
