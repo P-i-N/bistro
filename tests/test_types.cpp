@@ -178,14 +178,51 @@ constexpr bool test_union_of_and_match()
 	return rb == 7;
 }
 
+constexpr bool test_string()
+{
+	static_assert( std::is_standard_layout_v<string<16>> );
+
+	string<6> s{};
+	if ( !s.empty() || s.size() != 0 || s.view() != "" )
+		return false;
+
+	if ( !s.assign( "hi!" ) || s.view() != "hi!" )
+		return false;
+	if ( s.assign( "1234567" ) )
+		return false;
+
+	// Truncate on UTF-8 codepoint boundary: "ab€" is 5 bytes (2 + 3), "ab€x" -> cap 4 truncates before '€' to "ab"
+	string<4> t{};
+	t.assign_truncated( "ab\xE2\x82\xACx" );
+	if ( t.view() != "ab" || t.size() != 2 )
+		return false;
+
+	// "€" is 3 bytes: cap 2 truncates to empty ""
+	string<2> empty_utf8{};
+	empty_utf8.assign_truncated( "\xE2\x82\xAC" );
+	if ( !empty_utf8.empty() )
+		return false;
+
+	// repeated::assign_truncated
+	repeated<uint8_t, 3> rep{};
+	constexpr std::array<uint8_t, 5> src{ 10, 20, 30, 40, 50 };
+	rep.assign_truncated( src );
+	if ( rep.size() != 3 || rep[0] != 10 || rep[2] != 30 )
+		return false;
+
+	s.clear();
+	return s.empty();
+}
+
 static_assert( test_optional() );
 static_assert( test_repeated() );
 static_assert( test_bytes() );
 static_assert( test_union_of_and_match() );
+static_assert( test_string() );
 
 } // namespace
 
 int main()
 {
-	return ( test_optional() && test_repeated() && test_bytes() && test_union_of_and_match() ) ? 0 : 1;
+	return ( test_optional() && test_repeated() && test_bytes() && test_union_of_and_match() && test_string() ) ? 0 : 1;
 }

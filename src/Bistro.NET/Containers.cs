@@ -1,7 +1,10 @@
 using System;
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Unicode;
 
 namespace Bistro;
 
@@ -82,6 +85,13 @@ public struct BistroRepeated<T, TBuf> : IEquatable<BistroRepeated<T, TBuf>>
         return true;
     }
 
+    public void SetTruncated(ReadOnlySpan<T> items)
+    {
+        int n = items.Length <= Capacity ? items.Length : Capacity;
+        items.Slice(0, n).CopyTo(AsWritableSpan());
+        _count = (byte)n;
+    }
+
     public void Clear() => _count = 0;
 
     public readonly bool Equals(BistroRepeated<T, TBuf> other)
@@ -130,6 +140,8 @@ public struct BistroBytes<TBuf> : IEquatable<BistroBytes<TBuf>>
 
     public bool TrySet(ReadOnlySpan<byte> data) => _inner.TrySet(data);
 
+    public void SetTruncated(ReadOnlySpan<byte> data) => _inner.SetTruncated(data);
+
     public void Clear() => _inner.Clear();
 
     public readonly bool Equals(BistroBytes<TBuf> other) => _inner.Equals(other._inner);
@@ -140,4 +152,65 @@ public struct BistroBytes<TBuf> : IEquatable<BistroBytes<TBuf>>
 
     public static bool operator ==(BistroBytes<TBuf> left, BistroBytes<TBuf> right) => left.Equals(right);
     public static bool operator !=(BistroBytes<TBuf> left, BistroBytes<TBuf> right) => !left.Equals(right);
+}
+
+/// Fixed-capacity UTF-8 / ASCII string backed by an <see cref="InlineArrayAttribute"/> byte buffer.
+/// Wraps <see cref="BistroRepeated{Byte, TBuf}"/> with zero heap allocations during encode/decode.
+public struct BistroString<TBuf> : IEquatable<BistroString<TBuf>>
+    where TBuf : struct
+{
+    private BistroRepeated<byte, TBuf> _inner;
+
+    public static int Capacity => Unsafe.SizeOf<TBuf>();
+
+    public int Count
+    {
+        readonly get => _inner.Count;
+        set => _inner.Count = value;
+    }
+
+    [UnscopedRef]
+    public ref byte this[int index] => ref _inner[index];
+
+    [UnscopedRef]
+    public Span<byte> AsSpan() => _inner.AsSpan();
+
+    [UnscopedRef]
+    public readonly ReadOnlySpan<byte> AsReadOnlySpan() => _inner.AsReadOnlySpan();
+
+    [UnscopedRef]
+    public Span<byte> AsWritableSpan() => _inner.AsWritableSpan();
+
+    public bool TrySetUtf8(ReadOnlySpan<byte> utf8) => _inner.TrySet(utf8);
+
+    public bool TrySet(ReadOnlySpan<char> text)
+    {
+        var status = Utf8.FromUtf16(text, _inner.AsWritableSpan(), out _, out int written, replaceInvalidSequences: false);
+        if (status != OperationStatus.Done)
+            return false;
+        _inner.Count = written;
+        return true;
+    }
+
+    public bool TrySetTruncated(ReadOnlySpan<char> text)
+    {
+        var status = Utf8.FromUtf16(text, _inner.AsWritableSpan(), out _, out int written, replaceInvalidSequences: false);
+        if (status == OperationStatus.InvalidData)
+            return false;
+        _inner.Count = written;
+        return true;
+    }
+
+    public void Clear() => _inner.Clear();
+
+    public override readonly string ToString() => Encoding.UTF8.GetString(AsReadOnlySpan());
+
+    public readonly bool Equals(BistroString<TBuf> other) => _inner.Equals(other._inner);
+
+    public override readonly bool Equals(object? obj) => obj is BistroString<TBuf> other && Equals(other);
+
+    public override readonly int GetHashCode() => _inner.GetHashCode();
+
+    public static bool operator ==(BistroString<TBuf> left, BistroString<TBuf> right) => left.Equals(right);
+    public static bool operator !=(BistroString<TBuf> left, BistroString<TBuf> right) => !left.Equals(right);
 }

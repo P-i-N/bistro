@@ -5,53 +5,78 @@
 ## 1. Grammar (`.bistro`)
 
 ```ebnf
-file         = "syntax" "=" "\"bistro1\"" ";"
-               "package" ident { "." ident } ";"
-               { "import" string ";" }
-               { decl } ;
+file          = "syntax" "=" "\"bistro1\"" ";"
+                "package" ident { "." ident } ";"
+                { "import" string ";" }
+                { decl } ;
 
-decl         = const_decl | enum_decl | struct_decl | message_decl | union_decl ;
-const_decl   = "const" ident "=" [ "-" ] uint ";" ;
-enum_decl    = "enum" ident ":" enum_type "{" { ident "=" [ "-" ] uint ";" } "}" ;
-enum_type    = ubits_type | sbits_type
-             | "uint8" | "uint16" | "uint32" | "uint64"
-             | "int8"  | "int16"  | "int32"  | "int64" ;
-struct_decl  = "struct" ident "{" { field } "}" ;
-message_decl = "message" ident "{" { field } "}" ;
-union_decl   = "union" ident "{" { ( type ident | ident ) ";" } "}" ;
+decl          = const_decl | enum_decl | flags_decl | struct_decl | message_decl | union_decl ;
+const_decl    = "const" ident "=" [ "-" ] uint ";" ;
+enum_decl     = "enum" ident ":" enum_type "{" { ident "=" [ "-" ] uint ";" } "}" ;
+enum_type     = ubits_type | sbits_type
+              | "uint8" | "uint16" | "uint32" | "uint64"
+              | "int8"  | "int16"  | "int32"  | "int64" ;
+flags_decl    = "flags" ident ":" flags_type "{" { ident "=" uint ";" } "}" ;
+flags_type    = ubits_type | "uint8" ;
 
-field        = [ "optional" ] type ident ";" ;
-type         = base_type [ "[" ( bound | ".." bound ) "]" ] ;
-bound        = uint | qual_ident ;
-base_type    = "bool" | ubits_type | sbits_type
-             | "uint8" | "uint16" | "uint32" | "uint64"
-             | "int8"  | "int16"  | "int32"  | "int64"
-             | "float16" | "float" | "double"
-             | unorm_type | snorm_type
-             | "bytes" | qual_ident ;
+struct_decl   = "struct" ident "{" { struct_member } "}" ;
+message_decl  = "message" ident "{" { struct_member } "}" ;
+struct_member = reserved_decl | align_decl | field ;
+reserved_decl = "reserved" uint ";" ;
+align_decl    = "align" uint ";" ;
 
-ubits_type   = "ubits1" .. "ubits64" ;
-sbits_type   = "sbits2" .. "sbits64" ;
-unorm_type   = "unorm2" .. "unorm24" ;
-snorm_type   = "snorm2" .. "snorm24" ;
+field         = { field_mod } base_type ident [ array_suffix ] ";" ;
+field_mod     = "optional" | "sparse" | "clamped" | "truncated" ;
+
+union_decl    = "union" ident "{" { union_variant } "}" ;
+union_variant = ident ";" | { union_mod } base_type ident [ array_suffix ] ";" ;
+union_mod     = "optional" | "clamped" | "truncated" ;
+
+array_suffix  = "[" ( bound | ".." bound ) "]" ;
+bound         = uint | qual_ident ;
+number        = [ "-" ] ( float | uint ) ;
+int_arg       = [ "-" ] uint | qual_ident ;
+
+base_type     = "bool" | ubits_type | sbits_type
+              | "uint8" | "uint16" | "uint32" | "uint64"
+              | "int8"  | "int16"  | "int32"  | "int64"
+              | "float16" | "float" | "double"
+              | int_range_type | qnorm_type | fixed_type
+              | "bytes" | "string" | "ascii" | qual_ident ;
+
+ubits_type     = "ubits1" .. "ubits64" ;
+sbits_type     = "sbits2" .. "sbits64" ;
+int_range_type = "int" "<" int_arg "," int_arg ">" ;
+qnorm_type     = ( "qnorm2" .. "qnorm24" ) "<" number "," number ">" ;
+fixed_type     = "fixed" "<" number "," number "," number ">" ;
 ```
 
 **Static Rules:**
 * Declaration order is wire order (no field numbers). Comments: `//` and `/* ... */`.
 * No cyclic types (`MaxBits` is always finite) and no cyclic imports. Imports are non-transitive (referenced types and `const` bounds must be declared in the current file or a direct `import`).
-* `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..254`.
+* `const`: compile-time 64-bit integer constant (`[-2^63, 2^64 - 1]`); usable as an array bound when in `1..254`, or as an `int<min, max>` bound.
 * `uint8` / `int8` are exact aliases for fixed 8-bit `ubits8` / `sbits8`.
-* `bytes[N]` and `bytes[..Max]` require a fixed or bounded length and are wire-identical to `ubits8[N]` and `ubits8[..Max]`.
+* `bytes`, `string`, and `ascii` require `[N]` or `[..Max]` (`1 <= N, Max <= 254`). `bytes` is wire-identical to `ubits8` arrays.
 * `enum`: explicit integer underlying type (`ubits1..ubits64`, `sbits2..sbits64`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`); `>= 1` enumerators; unique values within the underlying type's range (negative values allowed for signed types); MUST define an enumerator with value `0`.
-* `struct`: max **32 fields**. `message`: max **32 fields**. `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
-* `optional T` is allowed on any type except nested `optional`. Array bounds `1 <= N, Max <= 254`; array element types MUST have `MaxBits >= 1`.
+* `flags`: explicit unsigned underlying type (`ubits1..ubits64`, `uint8`); `>= 1` entries; unique names; unique bit indices in `0 .. W - 1`. `valid_mask = sum(1 << idx)`.
+* `int<min, max>`: `min < max`; `W = ceil(log2(max - min + 1))` MUST satisfy `1 <= W <= 64`. If `min < 0`, `max <= 2^63 - 1`; if `min >= 0`, `max <= 2^64 - 1`.
+* `qnormW<min, max>`: `W` in `2..24`; `f32(min) < f32(max)` (both finite).
+* `fixed<min, max, step>`: `step > 0`, `min < max`; using exact decimal arithmetic, `steps = (max - min) / step` MUST be an exact integer with `1 <= steps <= 2^24 - 1`; `W = ceil(log2(steps + 1))` in `1..24`.
+* `reserved N;`: `1 <= N <= 64`. `align A;`: `A` in `{2, 4, 8, 16, 32, 64}`. Allowed anywhere in `struct` and `message`; emit no host struct fields.
+* `struct` / `message`: max **32 named fields** and max **64 total members** (including `reserved`/`align`). `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
+* Modifiers (`optional`, `sparse`, `clamped`, `truncated`) may appear in any order without duplicates:
+  * `optional` and `sparse` are mutually exclusive.
+  * `sparse` is allowed only on `struct`/`message` fields with `can_be_zero == true` and `zero_bits >= 2`.
+  * `clamped` is allowed only on `ubitsW`, `sbitsW`, `int<min, max>`, `qnormW<min, max>`, `fixed<min, max, step>`, `ascii` (and arrays/`optional`/`sparse` thereof).
+  * `truncated` is allowed only on bounded `[..Max]` fields (arrays, `bytes`, `string`, `ascii`, including `optional`/`sparse`/`clamped`).
+* Array bounds `1 <= N, Max <= 254`; array element types MUST have `MaxBits >= 1`.
 * **Packet size cap:** Every `struct`, `message`, and `union` MUST satisfy `MaxBytes <= 254` (`MaxBits <= 2032`), ensuring every encoded payload fits in a 1-byte `uint8_t` length prefix and a single 254-byte COBS block (`<= 256` framed wire bytes including code byte and `0x00` delimiter).
 
 ---
 
 ## 2. Bitstream & Framing
 
-* **Bit order:** LSB-first within bytes (bit 0 = `0x01`, bit 7 = `0x80`); multi-bit values packed LSB-first. No byte alignment between fields or nested types.
+* **Bit order:** LSB-first within bytes (bit 0 = `0x01`, bit 7 = `0x80`); multi-bit values packed LSB-first. No byte alignment between fields or nested types unless explicit `reserved` / `align` members are used.
 * **End padding:** Encoder pads the final partial byte with `0` bits. Decoder **MUST reject** non-zero padding (`InvalidPadding`).
 * **Trailing bytes:** Decoder consumes `ceil(bits_read / 8)` bytes and returns `bytes_read` (extra trailing bytes are allowed for framing/streaming).
 
@@ -62,86 +87,111 @@ snorm_type   = "snorm2" .. "snorm24" ;
 | Type | Bits | Encoding |
 | :--- | :--- | :--- |
 | `bool` | 1 | `0` = false, `1` = true |
-| `ubitsW` / `uint8` | `W` / 8 | Unsigned `[0, 2^W - 1]`, LSB-first; out of range on encode → `OutOfRange` |
-| `sbitsW` / `int8` | `W` / 8 | Two's complement `[-2^(W-1), 2^(W-1) - 1]`, LSB-first, sign-extended on decode; out of range on encode → `OutOfRange` |
-| `uint16` / `uint32` / `uint64` | 9..17 / 9..35 / 9..71 | **Prefix varint** (§3.1) |
-| `int16` / `int32` / `int64` | 9..17 / 9..35 / 9..71 | **ZigZag** `((v << 1) ^ (v >> (W - 1)))` → **Prefix varint** (§3.1) |
+| `ubitsW` / `uint8` | `W` / 8 | Unsigned `[0, 2^W - 1]`, LSB-first; out of range on encode → `OutOfRange` (or clamp if `clamped`) |
+| `sbitsW` / `int8` | `W` / 8 | Two's complement `[-2^(W-1), 2^(W-1) - 1]`, LSB-first, sign-extended on decode; out of range on encode → `OutOfRange` (or clamp if `clamped`) |
+| `int<min, max>` | `ceil(log2(max - min + 1))` | Unsigned offset `v - min` in `W` bits; decode rejects `raw > max - min` → `OutOfRange` (§3.2) |
+| `uint16` / `uint32` / `uint64` | 8..18 / 8..36 / 8..72 | **Bounded LEB128** (§3.1) |
+| `int16` / `int32` / `int64` | 8..18 / 8..36 / 8..72 | **ZigZag** `((v << 1) ^ (v >> (W - 1)))` → **Bounded LEB128** (§3.1) |
 | `float16` / `float` / `double` | 16 / 32 / 64 | IEEE 754 binary16/32/64 raw bits, LSB-first |
-| `unormW` | `W` | `[0.0, 1.0]` quantized as `ubitsW` (§3.2) |
-| `snormW` | `W` | `[-1.0, 1.0]` quantized as `sbitsW` (§3.2) |
-| `enum : T` | Same as `T` | Encoded as its underlying integer type `T` (`ubitsW`/`sbitsW` fixed, `uint8`/`int8` fixed 8-bit, `uint16..64`/`int16..64` prefix varint); undefined value on encode → `OutOfRange`, on decode → `InvalidEnum` |
-| `T[N]` / `bytes[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
-| `T[..Max]` / `bytes[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` |
+| `qnormW<min, max>` | `W` (`2..24`) | Normalized `[min, max]` quantized to `W` bits (§3.3) |
+| `fixed<min, max, step>` | `ceil(log2(steps + 1))` | Linearly quantized `[min, max]` with exact `step` (§3.4) |
+| `enum : T` | Same as `T` | Encoded as its underlying integer type `T`; undefined value on encode → `OutOfRange`, on decode → `InvalidEnum` |
+| `flags : ubitsW` | `W` | Unsigned bitmask `ubitsW`; undefined bits `(raw & ~valid_mask) != 0` on encode or decode → `OutOfRange` |
+| `bytes` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Identical to `ubits8` arrays |
+| `string` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Valid UTF-8 bytes; invalid UTF-8 → `OutOfRange`; `truncated` cuts on UTF-8 codepoint boundary (`<= Max` bytes) |
+| `ascii` (`[N]` / `[..Max]`) | `7 * N` / `len_bits + 7 * len` | Printable ASCII `0x20..0x7E` as `ubits7` per char (§3.5) |
+| `T[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
+| `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` (`truncated` clamps `len` to `Max` on encode) |
 | `optional T` | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
-| `struct` | `sum(bits(field_i))` | **0 header bits**; fields inline in declaration order |
+| `sparse T` | `1` or `1 + bits(T)` | `0` (zero), or `1` + encoded `T` (bounded `[..Max]` with `Max >= 2` uses `len - 1` in `ceil(log2(Max))` bits) |
+| `reserved N` | `N` | `N` zero bits; non-zero on decode → `InvalidPadding` |
+| `align A` | `0 .. A - 1` | `(A - (bit_pos & (A - 1))) & (A - 1)` zero bits relative to packet start; non-zero on decode → `InvalidPadding` |
+| `struct` | `sum(bits(member_i))` | **0 header bits**; members inline in declaration order |
 | `union` (`K` variants) | `ceil(log2(K)) + bits(V_i)` | Tag `0..K-1` (0 bits if `K == 1`) + active payload; tag `>= K` → `InvalidTag` |
-| `message` | See §4 | **1-bit header** + zero-suppression mask |
+| `message` | See §4 | **1-bit header** + zero-suppression mask (omitted if `M == 0`) |
 
-### 3.1 Prefix Varint (`uint16`, `uint32`, `uint64`)
-For a `B`-byte varint (`B` in `{2, 4, 8}`), choose the smallest byte count `n = k + 1` in `[1, B]` that holds `u`:
-1. Write **`k` one-bits** (`1`), followed by a **`0` bit if `k < B - 1`** (written in order into the LSB-first stream; total prefix = `min(k + 1, B - 1)` bits).
-2. Write the lowest **`8 * n` bits** of `u` (LSB-first).
+### 3.1 Bounded LEB128 (`uint16`, `uint32`, `uint64`)
+For a `W`-bit unsigned value (`W` in `{16, 32, 64}`), `max_chunks = ceil(W / 7)` (`3` for `16b`, `5` for `32b`, `9` for `64b`) and `rem_bits = W - 7 * (max_chunks - 1)` (`2` for `16b`, `4` for `32b`, `8` for `64b`):
+1. For `chunk = 0 .. max_chunks - 2`:
+   * If `u < 128`: write 8 bits `(u & 0x7F)` (MSB `0`) and stop.
+   * Else: write 8 bits `((u & 0x7F) | 0x80)` (MSB `1`), set `u >>= 7`, and continue.
+2. At `chunk = max_chunks - 1`: write the remaining `rem_bits` bits of `u` directly (**no continuation bit**).
 
-| Type | Byte count `n` | Prefix (stream order) | Total bits | Range (`uint` / `int` ZigZag) |
-| :--- | :--- | :--- | :--- | :--- |
-| `uint16` / `int16` | 1 / 2 | `0` / `1` | **9** / **17** | `0..255` (`-128..127`) / full 16-bit |
-| `uint32` / `int32` | 1 / 2 / 3 / 4 | `0` / `10` / `110` / `111` | **9** / **18** / **27** / **35** | 1B / 2B / 3B / 4B |
-| `uint64` / `int64` | 1..7 / 8 | `0`..`1111110` / `1111111` | **9**..**63** / **71** | 1B..7B / 8B |
+| Type | `max_chunks` | Chunk bit sizes | Total bits |
+| :--- | :--- | :--- | :--- |
+| `uint16` / `int16` | 3 | `8` / `8` / `2` | **8** / **16** / **18** |
+| `uint32` / `int32` | 5 | `8` / `8` / `8` / `8` / `4` | **8** / **16** / **24** / **32** / **36** |
+| `uint64` / `int64` | 9 | `8` × 8 + `8` | **8** .. **72** |
 
-**Canonical check:** On decode, if `k > 0` and `u < (1 << (8 * k))`, return `InvalidVarint`.
+**Canonical check:** On decode, if `chunk > 0` and the final chunk's data bits are `0`, return `InvalidVarint`.
 
-### 3.2 Normalized Floats (`unorm2..24`, `snorm2..24`)
-Rounding uses **round half away from zero** for exact cross-language determinism:
-* **`unormW`** (`M = 2^W - 1`, exact in `float`):
-  * Encode: reject `NaN`, `< 0.0`, or `> 1.0` (`OutOfRange`); else `q = floor(x * M + 0.5)` as `ubitsW`.
-  * Decode: `x = q / M`.
-* **`snormW`** (`M = 2^(W-1) - 1`, exact in `float`; exact `-1.0`, `0.0`, `+1.0`):
-  * Encode: reject `NaN`, `< -1.0`, or `> 1.0` (`OutOfRange`); else `q = sign(x) * floor(|x| * M + 0.5)` as `sbitsW` in `[-M, +M]`.
-  * Decode: reject `q == -2^(W-1)` (`OutOfRange`); else `x = q / M`.
+### 3.2 Constrained Integers (`int<min, max>`)
+Let `span = max - min` and `W = ceil(log2(span + 1))`.
+* **Encode:** If `v < min` or `v > max`: clamp to `[min, max]` if `clamped`, else return `OutOfRange`. Write `uint64(v - min)` in `W` bits.
+* **Decode:** Read `W` bits as `raw`. If `raw > span`, return `OutOfRange`; else `v = min + raw`.
+
+### 3.3 Quantized Normalized Floats (`qnorm2..24<min, max>`)
+Let `min_f = f32(min)`, `max_f = f32(max)`, `min_d = double(min_f)`, `max_d = double(max_f)`. Reject `NaN` with `OutOfRange` (even when `clamped`). Otherwise, if `x < min_f` or `x > max_f`: clamp to `[min_f, max_f]` if `clamped`, else return `OutOfRange`.
+* **Symmetric (`min_f == -max_f`):** `M = 2^(W-1) - 1`.
+  * Encode: `qa = floor((|double(x)| / max_d) * M + 0.5)` (clamped to `M`), `q = (x < 0) ? -qa : qa` written as `sbitsW`.
+  * Decode: reject `q == -2^(W-1)` (`OutOfRange`). Return `+0.0f` for `q == 0`, `max_f` for `q == M`, `-max_f` for `q == -M`, else `float((double(q) / double(M)) * max_d)`.
+* **Asymmetric (`min_f != -max_f`):** `M = 2^W - 1`.
+  * Encode: `q = floor(((double(x) - min_d) / (max_d - min_d)) * M + 0.5)` (clamped to `M`) written as `ubitsW`.
+  * Decode: return `min_f` for `q == 0`, `max_f` for `q == M`, else `float(min_d + (double(q) / double(M)) * (max_d - min_d))`.
+
+### 3.4 Linearly Scaled Fixed-Point (`fixed<min, max, step>`)
+Let `steps = (max - min) / step` (exact integer in `1 .. 2^24 - 1`) and `W = ceil(log2(steps + 1))`. Let `min_d = double(min)`, `max_d = double(max)`, `step_d = double(step)`, `min_f = f32(min_d)`, `max_f = f32(max_d)`, and `has_exact_zero = (min <= 0 <= max) && ((-min) % step == 0)`.
+* **Encode:** Reject `NaN` (`OutOfRange`). Clamp or reject out-of-`[min_f, max_f]`. `q = floor((double(x) - min_d) / step_d + 0.5)` (clamped to `steps`) written in `W` bits.
+* **Decode:** Read `W` bits as `q`; if `q > steps` return `OutOfRange`. Return `min_f` for `q == 0`, `max_f` for `q == steps`, `+0.0f` when `has_exact_zero && q == (-min) / step`, else `float(min_d + double(q) * step_d)`.
+
+### 3.5 Printable ASCII (`ascii`)
+* **Encode:** Iterate Unicode codepoints of the UTF-8 string (and truncate codepoint count to `Max` if `truncated` on `[..Max]`). For each codepoint `cp`: if `0x20 <= cp <= 0x7E`, write 7 bits `cp`; else if `clamped`, write 7 bits `0x3F` (`'?'`); else return `OutOfRange`. (Invalid UTF-8 on encode returns `OutOfRange`.)
+* **Decode:** Read `len` 7-bit values; if any value is `< 0x20` or `> 0x7E`, return `OutOfRange`.
 
 ---
 
 ## 4. `message` Zero-Suppression
 
-A field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other fields are **non-maskable** — specifically:
-1. Any field whose Mode `0` zero encoding is `0` or `1` bit (`bool`, `ubits1`, `enum : ubits1`, `optional T`, `T[..1]`, `bytes[..1]`, 0/1-bit `struct` / `message` / `T[N]`), or
-2. Any field that cannot be zero (a non-optional `union`, or an `enum` / `struct` / `message` / `T[N]` that cannot be zero).
+A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other members (`reserved`, `align`, `bool`, `ubits1`, `enum : ubits1`, `optional T`, `sparse T`, `T[..1]`, `bytes[..1]`, `string[..1]`, `ascii[..1]`, 0/1-bit `struct`/`message`/`T[N]`, or non-zeroable types) are **non-maskable**.
 
 *(If `M == 0`, omit the 1-bit header; wire-identical to `struct`.)*
 
 **Zero definition:**
-* Integers / enums: `== 0`.
+* `ubitsW`, `sbitsW`, varints, `enum`, `flags`: `== 0` (after clamping if `clamped`).
+* `int<min, max>`: `min <= 0 <= max` and value (after clamping if `clamped`) `== 0`.
 * `float16` / `float` / `double`: `== +0.0` or `-0.0` *(suppressed `-0.0` decodes as `+0.0`)*.
-* `unormW` / `snormW`: in-range value whose quantized wire integer `q == 0` *(suppressed near-zero values decode as `+0.0`; out-of-range / `NaN` values are **not** zero so `encode` rejects them with `OutOfRange`)*.
-* `T[..Max]` / `bytes[..Max]`: `len == 0`.
+* `qnormW<min, max>` / `fixed<min, max, step>`: `min <= 0 <= max`, non-NaN, and quantized integer `q == q_zero` (after clamping if `clamped`) *(suppressed near-zero values decode as `+0.0`)*.
+* `T[..Max]` / `bytes[..Max]` / `string[..Max]` / `ascii[..Max]`: `len == 0`.
+* `string[N]`: all `N` bytes are `0x00`. *(Fixed `ascii[N]` cannot be zero because `0x00` is non-printable.)*
 * `T[N]` / `bytes[N]` / `struct` / `message`: all elements/fields are zero (recursively).
 * `optional T`: absent (`nullopt` / `null`). *(`Some(0)` and `Some([])` are **not** zero.)*
 
 **Wire Modes (when `M > 0`):**
-* **Mode `0` (Full):** `0` bit + all fields encoded normally (§3).
+* **Mode `0` (Full):** `0` bit + all members encoded normally (§3).
 * **Mode `1` (Masked):**
-  * When `M == 1`: `1` bit + **0 mask bits** (`mask` is implicitly `0`: the single maskable field is zero/omitted; only non-maskable fields are written inline).
-  * When `M >= 2`: `1` bit + `M`-bit mask (bit `i` = `1` iff maskable field `i` is non-zero), then fields in order:
-    * **Non-maskable field:** written inline (§3).
+  * When `M == 1`: `1` bit + **0 mask bits** (`mask` is implicitly `0`: the single maskable field is zero/omitted; non-maskable members written inline).
+  * When `M >= 2`: `1` bit + `M`-bit mask (bit `i` = `1` iff maskable field `i` is non-zero), then members in order:
+    * **Non-maskable member:** written inline (§3).
     * **Mask bit `0`:** omitted; decoded as zero.
     * **Mask bit `1`:**
-      * **Bounded `T[..Max]` / `bytes[..Max]` (`Max >= 2`):** write `len - 1` in `ceil(log2(Max))` bits, then `len` elements; `len > Max` → `InvalidLength`.
+      * **Bounded `[..Max]` (`Max >= 2`):** write `len - 1` in `ceil(log2(Max))` bits, then `len` elements; `len > Max` → `InvalidLength`.
       * **All other maskable types:** written normally (§3).
 
-**Selection & Bound:** Encoder emits Mode `1` iff `bits_masked < bits_full` (equivalently `mask == 0` when `M == 1`, or `saved_bits > M` when `M >= 2`), else Mode `0`. `MaxBits` = worst-case Mode `0`; `MaxBytes = ceil(MaxBits / 8)`.
+**Selection & Permissive Decode:** Encoder **MUST** emit Mode `1` iff the exact encoded bit length of Mode `1` is strictly less than Mode `0` (measuring exact stream bit positions when `align` is present). To minimize decoder Flash footprint, decoders accept any well-formed Mode `0`, Mode `1`, or `sparse` stream without rejecting redundant mask bits or suboptimal mode selection. `MaxBits` = worst-case Mode `0`; `MaxBytes = ceil(MaxBits / 8)`.
 
 ---
 
 ## 5. Canonical Schema Fingerprint (`SchemaHash`)
 
 1. Collect the target type set and sort lexicographically by fully qualified name (`pkg.Type`):
-   * **Unit `SchemaHash`** (`kSchemaHash` / `BistroSchema.SchemaHash` / module `SCHEMA_HASH`): all types declared in the compiled root unit + imports.
-   * **Per-Type `SchemaHash`** (`bistro::traits<T>::schema_hash` / `T.SchemaHash` / `T.SCHEMA_HASH`): `T` plus all types transitively reachable from `T`.
-2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, `const` aliases, imports, or top-level order; preserving member names, order, kinds, widths, resolved bounds, and sorted enum values):
+   * **Unit `SchemaHash`**: all types declared in the compiled root unit + imports.
+   * **Per-Type `SchemaHash`**: `T` plus all types transitively reachable from `T`.
+2. Emit canonical UTF-8 descriptors (independent of whitespace, comments, `const` aliases, imports, top-level order, `clamped`, and `truncated`):
    * `E:<fqn>:<uW|sW|vu16|vu32|vu64|vs16|vs32|vs64>:<name>=<val>,...;`
-   * `S:<fqn>:<name>:<type_sig>,...;`
-   * `M:<fqn>:<name>:<type_sig>,...;`
+   * `F:<fqn>:u<W>:<name>=<bit>,...;`
+   * `S:<fqn>:<member>,...;` and `M:<fqn>:<member>,...;` where each `<member>` is `<name>:<type_sig>`, `_res:<N>`, or `_aln:<A>`
    * `U:<fqn>:<name>:<type_sig|unit>,...;`
+   * `<type_sig>` includes `r(<min>,<max>)`, `qn<W>(<min_f32_hex8>,<max_f32_hex8>)`, `fx(<min_dec>,<max_dec>,<step_dec>)`, `str`, `asc`, `F(<fqn>)`, and `~` prefix for `sparse`.
 3. Hash with **FNV-1a 32-bit** (offset `0x811C9DC5`, prime `0x01000193`).
 
 ---
@@ -155,11 +205,14 @@ A field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero re
 | `bool` | `bool` | `bool` | `bool` | `boolean` |
 | `ubits1..64` / `uint8..64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | `byte` / `ushort` / `uint` / `ulong` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
 | `sbits2..64` / `int8..64` | `int8_t` / `int16_t` / `int32_t` / `int64_t` | `sbyte` / `short` / `int` / `long` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
+| `int<min, max>` | Smallest matching `uint*_t` / `int*_t` | Smallest matching `byte`..`ulong` / `sbyte`..`long` | `int` | `number` (`<=53b`) / `bigint` (`>53b`) |
 | `float16` / `float` / `double` | `bistro::float16` / `float` / `double` | `Half` / `float` / `double` | `float` | `number` |
-| `unorm2..24` / `snorm2..24` | `float` | `float` | `float` | `number` |
-| `T[N]` / `T[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` | `Array<T>` |
-| `bytes[N]` / `bytes[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` | `Uint8Array` |
-| `optional T` / `union` | `bistro::optional<T>` / `struct : bistro::union_of<Tag, T...>` | `T?` / overlapped tagged `struct` | `T \| None` / `@dataclass` | `T \| null` / tagged `class` |
+| `qnormW<min, max>` / `fixed<min, max, step>` | `float` | `float` | `float` | `number` |
+| `flags : ubitsW` | `enum class` + bitwise ops | `[Flags] enum` | `enum.IntFlag` | Frozen bitmask constants (`number` / `bigint`) |
+| `T ident[N]` / `T ident[..Max]` | `std::array<T, N>` / `bistro::repeated<T, Max>` | `[InlineArray(N)]` / `BistroRepeated<T, Buf>` | `list[T]` | `Array<T>` |
+| `bytes ident[N]` / `bytes ident[..Max]` | `std::array<uint8_t, N>` / `bistro::bytes<Max>` | `[InlineArray(N)]` / `BistroBytes<Buf>` | `bytes` | `Uint8Array` |
+| `string`/`ascii` (`[N]` / `[..Max]`) | `std::array<char, N>` / `bistro::string<Max>` | `[InlineArray(N)]` / `BistroString<Buf>` | `str` | `string` |
+| `optional T` / `sparse T` / `union` | `bistro::optional<T>` / `T` / `struct : bistro::union_of<Tag, T...>` | `T?` / `T` / overlapped tagged `struct` | `T \| None` / `T` / `@dataclass` | `T \| null` / `T` / tagged `class` |
 | Codec style | Plain aggregates + compact `constexpr` ROM tables + per-type feature-pruned interpreter, `std::expected`, `std::span`, no heap/RTTI/exceptions | `struct : IBistroCodec<T>, IEquatable<T>`, `Span<byte>`, zero-alloc | `encode()` / `decode()` | `encode()` / `encodeInto()` / `decode()` |
 
 ---
@@ -177,27 +230,39 @@ enum Mode : ubits3 {
   OTA = 4; RESET = 5; DIAGNOSTICS = 6;
 }
 
+flags StatusFlags : ubits8 {
+  CHARGING = 0;
+  LOW_BATTERY = 1;
+  FAULT = 2;
+  CALIBRATED = 7;
+}
+
 struct ImuVec {
-  snorm10 x;
-  snorm10 y;
-  snorm10 z;
+  qnorm10<-1.0, 1.0> x;
+  qnorm10<-1.0, 1.0> y;
+  qnorm10<-1.0, 1.0> z;
 }
 
 message NodeCommand {
   ubits6 seq;
   bool ack_required;
   Mode mode;
+  reserved 2;
   uint8 arg;
+  align 8;
 }
 
 message TelemetryFrame {
   uint8 frame_id;
   optional ImuVec accel;
-  unorm4 battery;
-  float16 temp_c;
-  ubits16 status_flags; // bit 0: charging, ...
+  clamped qnorm4<0.0, 1.0> battery;
+  clamped fixed<-40.0, 85.0, 0.1> temp_c;
+  StatusFlags status_flags;
+  sparse uint32 error_code;
   uint32 uptime_s;
-  ubits4[..MAX_RSSI_HIST] rssi_hist;
+  truncated ubits4 rssi_hist[..MAX_RSSI_HIST];
+  clamped truncated ascii label[..16];
+  string note[..24];
 }
 
 union Packet {

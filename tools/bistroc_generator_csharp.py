@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import struct
 from pathlib import Path
 
 from bistroc import (
@@ -10,14 +12,18 @@ from bistroc import (
     ConstDecl,
     Decl,
     EnumDecl,
+    FlagsDecl,
     MessageDecl,
     SchemaFile,
     StructDecl,
     TypeRef,
     UnionDecl,
     VARINT_BYTES,
+    format_field_comment,
+    int_range_host_spec,
     max_bytes,
     parse_fixed_prim,
+    parse_qnorm_prim,
     write_if_changed,
 )
 
@@ -117,7 +123,19 @@ def _enum_cs_type(d: EnumDecl) -> str:
 def _cs_int_lit(val: int, is_signed: bool) -> str:
     if not is_signed and val > (1 << 63) - 1:
         return f"{val}UL"
+    if is_signed and val == -(1 << 63):
+        return "long.MinValue"
     return str(val)
+
+
+def _cs_f32_expr(val: float) -> str:
+    bits = struct.unpack("<I", struct.pack("<f", val))[0]
+    return f"BitConverter.UInt32BitsToSingle(0x{bits:08X}u)"
+
+
+def _cs_f64_expr(val: float) -> str:
+    bits = struct.unpack("<Q", struct.pack("<d", val))[0]
+    return f"BitConverter.UInt64BitsToDouble(0x{bits:016X}UL)"
 
 
 def _emit_const_cs(c: ConstDecl) -> str:
@@ -128,7 +146,7 @@ def _emit_const_cs(c: ConstDecl) -> str:
     if 0 <= v <= 0xFFFFFFFF:
         return f"    public const uint {pname} = {v}u;"
     if v < 0:
-        return f"    public const long {pname} = {v}L;"
+        return f"    public const long {pname} = {_cs_int_lit(v, True)};"
     return f"    public const ulong {pname} = {v}UL;"
 
 
@@ -138,11 +156,11 @@ def _base_cs_type(t: TypeRef, cur_pkg: str) -> str:
     b = t.base
     if b == "bool":
         return "bool"
-    if b == "bytes":
+    if b in ("bytes", "string", "ascii"):
         return "byte"
     if b == "float16":
         return "Half"
-    if b == "float":
+    if b in ("float", "fixed") or parse_qnorm_prim(b) is not None:
         return "float"
     if b == "double":
         return "double"
@@ -158,15 +176,14 @@ def _base_cs_type(t: TypeRef, cur_pkg: str) -> str:
         return "int"
     if b == "int64":
         return "long"
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        is_s, nbytes = int_range_host_spec(t.range_min, t.range_max)
+        return _sint_cs(nbytes * 8) if is_s else _uint_cs(nbytes * 8)
     fp = parse_fixed_prim(b)
     if fp:
         kind, w = fp
-        if kind == "ubits":
-            return _uint_cs(w)
-        if kind == "sbits":
-            return _sint_cs(w)
-        if kind in ("unorm", "snorm"):
-            return "float"
+        return _uint_cs(w) if kind == "ubits" else _sint_cs(w)
     raise AssertionError(f"Unhandled C# base type: {b}")
 
 
@@ -174,28 +191,28 @@ def _base_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.resolved is not None:
         return decl_align[t.resolved.fqn]
     b = t.base
-    if b in ("bool", "bytes"):
+    if b in ("bool", "bytes", "string", "ascii"):
         return 1
     if b == "float16":
         return 2
-    if b == "float":
+    if b in ("float", "fixed") or parse_qnorm_prim(b) is not None:
         return 4
     if b == "double":
         return 8
     if b in VARINT_BYTES:
         return VARINT_BYTES[b]
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        _, nbytes = int_range_host_spec(t.range_min, t.range_max)
+        return nbytes
     fp = parse_fixed_prim(b)
     if fp:
-        kind, w = fp
-        if kind in ("ubits", "sbits"):
-            return _uint_bytes(w)
-        if kind in ("unorm", "snorm"):
-            return 4
+        return _uint_bytes(fp[1])
     raise AssertionError(f"Unhandled C# base alignment: {b}")
 
 
 def _field_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
-    if t.base == "bytes":
+    if t.base in ("bytes", "string", "ascii"):
         return 1
     return _base_cs_align(t, decl_align)
 
@@ -203,10 +220,13 @@ def _field_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 def _compute_decl_alignments(unit: CompiledUnit) -> dict[str, int]:
     decl_align: dict[str, int] = {}
     for d in unit.topo_order:
-        if isinstance(d, EnumDecl):
+        if isinstance(d, (EnumDecl, FlagsDecl)):
             decl_align[d.fqn] = _uint_bytes(d.width)
         elif isinstance(d, (StructDecl, MessageDecl)):
-            decl_align[d.fqn] = max((_field_cs_align(f.type, decl_align) for f in d.fields), default=1)
+            decl_align[d.fqn] = max(
+                (_field_cs_align(f.type, decl_align) for f in d.named_fields if f.type is not None),
+                default=1,
+            )
         elif isinstance(d, UnionDecl):
             decl_align[d.fqn] = max(
                 (_field_cs_align(v.type, decl_align) for v in d.variants if v.type is not None),
@@ -222,6 +242,8 @@ def _buf_name(field_name: str) -> str:
 def _field_cs_type(t: TypeRef, field_name: str, cur_pkg: str) -> str:
     if t.base == "bytes":
         inner = _buf_name(field_name) if t.array_kind == "fixed" else f"BistroBytes<{_buf_name(field_name)}>"
+    elif t.base in ("string", "ascii"):
+        inner = _buf_name(field_name) if t.array_kind == "fixed" else f"BistroString<{_buf_name(field_name)}>"
     elif t.array_kind == "fixed":
         inner = _buf_name(field_name)
     elif t.array_kind == "bounded":
@@ -231,9 +253,31 @@ def _field_cs_type(t: TypeRef, field_name: str, cur_pkg: str) -> str:
     return f"{inner}?" if t.optional else inner
 
 
+def _qnorm_args_cs(t: TypeRef) -> str:
+    max_q = (1 << (t.qnorm_width - 1)) - 1 if t.qnorm_symmetric else (1 << t.qnorm_width) - 1
+    span_d = t.qnorm_max if t.qnorm_symmetric else (t.qnorm_max - t.qnorm_min)
+    sym = "true" if t.qnorm_symmetric else "false"
+    return (
+        f"{t.qnorm_width}, {_cs_f64_expr(t.qnorm_min)}, {_cs_f64_expr(span_d)}, "
+        f"{_cs_f32_expr(t.qnorm_min)}, {_cs_f32_expr(t.qnorm_max)}, {max_q}u, {sym}"
+    )
+
+
+def _fixed_args_cs(t: TypeRef) -> tuple[str, str, str, str]:
+    min_f = struct.unpack("<f", struct.pack("<f", t.fixed_min))[0]
+    max_f = struct.unpack("<f", struct.pack("<f", t.fixed_max))[0]
+    return (
+        f"{_cs_f64_expr(t.fixed_min)}, {_cs_f64_expr(t.fixed_step)}, "
+        f"{_cs_f32_expr(min_f)}, {_cs_f32_expr(max_f)}",
+        f"{t.fixed_steps}u",
+        "true" if t.fixed_exact_zero else "false",
+        f"{t.fixed_q_zero}u",
+    )
+
+
 def _is_zero_base(t: TypeRef, expr: str) -> str:
     if t.resolved is not None:
-        if isinstance(t.resolved, EnumDecl):
+        if isinstance(t.resolved, (EnumDecl, FlagsDecl)):
             return f"({expr} == 0)"
         if isinstance(t.resolved, UnionDecl):
             return "false"
@@ -243,17 +287,32 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
         return f"!{expr}"
     if b == "float16":
         return f"({expr} == Half.Zero)"
-    fp = parse_fixed_prim(b)
-    if fp:
-        kind, w = fp
-        if kind == "unorm":
-            return f"BitCodec.IsZeroUNorm({expr}, {w})"
-        if kind == "snorm":
-            return f"BitCodec.IsZeroSNorm({expr}, {w})"
+    if b == "ascii":
+        return "false"
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        if not (t.range_min <= 0 <= t.range_max):
+            return "false"
+        if t.clamped and t.range_signed:
+            return f"(Math.Clamp((long){expr}, {_cs_int_lit(t.range_min, True)}L, {_cs_int_lit(t.range_max, True)}L) == 0L)"
+        return f"({expr} == 0)"
+    if parse_qnorm_prim(b) is not None:
+        cbz = "true" if (t.qnorm_min <= 0.0 <= t.qnorm_max) else "false"
+        cl = "true" if t.clamped else "false"
+        return f"BitCodec.IsZeroQNorm({expr}, {_qnorm_args_cs(t)}, {t.qnorm_q_zero}u, {cbz}, {cl})"
+    if b == "fixed":
+        f_args, steps_u, _, qz_u = _fixed_args_cs(t)
+        cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
+        cl = "true" if t.clamped else "false"
+        return f"BitCodec.IsZeroFixed({expr}, {f_args}, {steps_u}, {qz_u}, {cbz}, {cl})"
     return f"({expr} == 0)"
 
 
 def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], ind: str) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        _emit_is_zero_var(inner, expr, var_name, lines, ind)
+        return
     if t.optional:
         lines.append(f"{ind}bool {var_name} = !{expr}.HasValue;")
         return
@@ -261,6 +320,9 @@ def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], in
         lines.append(f"{ind}bool {var_name} = {expr}.Count == 0;")
         return
     if t.array_kind == "fixed":
+        if t.base == "ascii":
+            lines.append(f"{ind}bool {var_name} = false;")
+            return
         assert t.array_size is not None
         lines += [
             f"{ind}bool {var_name} = true;",
@@ -272,7 +334,7 @@ def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], in
     lines.append(f"{ind}bool {var_name} = {_is_zero_base(t, expr)};")
 
 
-def _measure_base(t: TypeRef, expr: str) -> str:
+def _measure_base(t: TypeRef, expr: str, bit_pos_var: str) -> str:
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
             if t.resolved.is_varint:
@@ -281,7 +343,9 @@ def _measure_base(t: TypeRef, expr: str) -> str:
                     return f"BitCodec.MeasureVarSInt((long){expr}, {nb})"
                 return f"BitCodec.MeasureVarUInt((ulong){expr}, {nb})"
             return str(t.resolved.width)
-        return f"{expr}.MeasureBits()"
+        if isinstance(t.resolved, FlagsDecl):
+            return str(t.resolved.width)
+        return f"{expr}.MeasureBits({bit_pos_var})"
     b = t.base
     if b == "bool":
         return "1"
@@ -291,6 +355,12 @@ def _measure_base(t: TypeRef, expr: str) -> str:
         return "32"
     if b == "double":
         return "64"
+    if b == "int":
+        return str(t.range_width)
+    if b == "fixed":
+        return str(t.fixed_width)
+    if parse_qnorm_prim(b) is not None:
+        return str(t.qnorm_width)
     if b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         if b.startswith("u"):
@@ -307,53 +377,96 @@ def _bounded_len_exprs(t: TypeRef, masked_var: str | None) -> tuple[str, str]:
     l1 = t.length_bits(True)
     if masked_var is None:
         return str(l0), "0"
+    if masked_var == "true":
+        return str(l1), "1"
     lb_expr = str(l0) if l0 == l1 else f"({masked_var} ? {l1} : {l0})"
     off_expr = f"({masked_var} ? 1 : 0)"
     return lb_expr, off_expr
 
 
 def _emit_measure_field(
-    t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, acc: str
+    t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str, uid: int = 0
 ) -> None:
-    if t.optional:
-        lines.append(f"{ind}{acc} += 1;")
-        lines.append(f"{ind}if ({expr}.HasValue) {{")
-        lines.append(f"{ind}    var _v = {expr}.GetValueOrDefault();")
-        inner = TypeRef(
-            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
-        )
-        _emit_measure_field(inner, "_v", None, lines, ind + "    ", acc)
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        zv = f"_sz{uid}"
+        lines.append(f"{ind}{pos_var} += 1;")
+        _emit_is_zero_var(inner, expr, zv, lines, ind)
+        lines.append(f"{ind}if (!{zv}) {{")
+        _emit_measure_field(inner, expr, "true", lines, ind + "    ", pos_var, uid + 1)
         lines.append(f"{ind}}}")
         return
 
-    if t.base == "bytes":
+    if t.optional:
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if ({expr}.HasValue) {{")
+        lines.append(f"{ind}    var _v = {expr}.GetValueOrDefault();")
+        inner = dataclasses.replace(t, optional=False)
+        _emit_measure_field(inner, "_v", None, lines, ind + "    ", pos_var, uid + 1)
+        lines.append(f"{ind}}}")
+        return
+
+    if t.base in ("bytes", "string"):
         assert t.array_size is not None
         if t.array_kind == "fixed":
-            lines.append(f"{ind}{acc} += {t.array_size * 8};")
+            lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
         else:
             lb_expr, _ = _bounded_len_exprs(t, masked_var)
-            lines.append(f"{ind}{acc} += {lb_expr} + {expr}.Count * 8;")
+            if t.base == "string" and t.truncated:
+                lines += [
+                    f"{ind}{{",
+                    f"{ind}    var _sp = {expr}.AsReadOnlySpan();",
+                    f"{ind}    int _n = _sp.Length;",
+                    f"{ind}    if (_n > {t.array_size}) {{ int _cut = {t.array_size}; while (_cut > 0 && (_sp[_cut] & 0xC0) == 0x80) _cut--; _n = _cut; }}",
+                    f"{ind}    {pos_var} += {lb_expr} + _n * 8;",
+                    f"{ind}}}",
+                ]
+            else:
+                lines.append(f"{ind}{pos_var} += {lb_expr} + {expr}.Count * 8;")
+        return
+
+    if t.base == "ascii":
+        assert t.array_size is not None
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}{pos_var} += {t.array_size * 7};")
+        else:
+            lb_expr, _ = _bounded_len_exprs(t, masked_var)
+            lines += [
+                f"{ind}{{",
+                f"{ind}    int _cps = BitCodec.TryCountUtf8Codepoints({expr}.AsReadOnlySpan(), out int _c) ? _c : {expr}.Count;",
+            ]
+            if t.truncated:
+                lines.append(f"{ind}    if (_cps > {t.array_size}) _cps = {t.array_size};")
+            lines += [
+                f"{ind}    {pos_var} += {lb_expr} + _cps * 7;",
+                f"{ind}}}",
+            ]
         return
 
     if t.array_kind == "bounded":
         assert t.array_size is not None
         lb_expr, _ = _bounded_len_exprs(t, masked_var)
-        lines.append(f"{ind}{acc} += {lb_expr};")
+        lines.append(f"{ind}{pos_var} += {lb_expr};")
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
-        lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {acc} += {_measure_base(t, '_sp[_i]')};")
+        if t.truncated:
+            lines.append(f"{ind}    int _lim = _sp.Length <= {t.array_size} ? _sp.Length : {t.array_size};")
+            lines.append(f"{ind}    for (int _i = 0; _i < _lim; _i++) {pos_var} += {_measure_base(t, '_sp[_i]', pos_var)};")
+        else:
+            lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {pos_var} += {_measure_base(t, '_sp[_i]', pos_var)};")
         lines.append(f"{ind}}}")
         return
 
     if t.array_kind == "fixed":
         assert t.array_size is not None
-        lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {acc} += {_measure_base(t, f'{expr}[_i]')};")
+        lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {pos_var} += {_measure_base(t, f'{expr}[_i]', pos_var)};")
         return
 
-    lines.append(f"{ind}{acc} += {_measure_base(t, expr)};")
+    lines.append(f"{ind}{pos_var} += {_measure_base(t, expr, pos_var)};")
 
 
 def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind: str) -> None:
+    cl = "true" if t.clamped else "false"
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
             fn = f"{_fqn_cs(t.resolved, cur_pkg)}Ext.IsValid"
@@ -368,6 +481,10 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
                 lines.append(f"{ind}if ((_err = w.WriteSBits((long){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
             else:
                 lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
+        elif isinstance(t.resolved, FlagsDecl):
+            fn = f"{_fqn_cs(t.resolved, cur_pkg)}Ext.IsValid"
+            lines.append(f"{ind}if (!{fn}({expr})) return BistroError.OutOfRange;")
+            lines.append(f"{ind}if ((_err = w.WriteUBits((ulong){expr}, {t.resolved.width})) != BistroError.Ok) return _err;")
         else:
             lines.append(f"{ind}if ((_err = {expr}.WriteTo(ref w)) != BistroError.Ok) return _err;")
         return
@@ -380,6 +497,25 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
         lines.append(f"{ind}if ((_err = w.WriteFloat32({expr})) != BistroError.Ok) return _err;")
     elif b == "double":
         lines.append(f"{ind}if ((_err = w.WriteFloat64({expr})) != BistroError.Ok) return _err;")
+    elif b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        if t.range_signed:
+            lines.append(
+                f"{ind}if ((_err = w.WriteRangeS((long){expr}, {_cs_int_lit(t.range_min, True)}L, "
+                f"{_cs_int_lit(t.range_max, True)}L, {t.range_width}, {cl})) != BistroError.Ok) return _err;"
+            )
+        else:
+            lines.append(
+                f"{ind}if ((_err = w.WriteRangeU((ulong){expr}, {t.range_min}UL, "
+                f"{t.range_max}UL, {t.range_width}, {cl})) != BistroError.Ok) return _err;"
+            )
+    elif parse_qnorm_prim(b) is not None:
+        lines.append(f"{ind}if ((_err = w.WriteQNorm({expr}, {_qnorm_args_cs(t)}, {cl})) != BistroError.Ok) return _err;")
+    elif b == "fixed":
+        f_args, steps_u, _, _ = _fixed_args_cs(t)
+        lines.append(
+            f"{ind}if ((_err = w.WriteFixed({expr}, {t.fixed_width}, {f_args}, {steps_u}, {cl})) != BistroError.Ok) return _err;"
+        )
     elif b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         if b.startswith("u"):
@@ -391,26 +527,30 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
         assert fp is not None
         kind, w = fp
         if kind == "ubits":
-            lines.append(f"{ind}if ((_err = w.WriteUBits({expr}, {w})) != BistroError.Ok) return _err;")
-        elif kind == "sbits":
-            lines.append(f"{ind}if ((_err = w.WriteSBits({expr}, {w})) != BistroError.Ok) return _err;")
-        elif kind == "unorm":
-            lines.append(f"{ind}if ((_err = w.WriteUNorm({expr}, {w})) != BistroError.Ok) return _err;")
-        elif kind == "snorm":
-            lines.append(f"{ind}if ((_err = w.WriteSNorm({expr}, {w})) != BistroError.Ok) return _err;")
+            lines.append(f"{ind}if ((_err = w.WriteUBits({expr}, {w}, {cl})) != BistroError.Ok) return _err;")
+        else:
+            lines.append(f"{ind}if ((_err = w.WriteSBits({expr}, {w}, {cl})) != BistroError.Ok) return _err;")
 
 
 def _emit_write_field(
-    t: TypeRef, expr: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str
+    t: TypeRef, expr: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str, uid: int = 0
 ) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        zv = f"_sz{uid}"
+        _emit_is_zero_var(inner, expr, zv, lines, ind)
+        lines.append(f"{ind}if ((_err = w.WriteBool(!{zv})) != BistroError.Ok) return _err;")
+        lines.append(f"{ind}if (!{zv}) {{")
+        _emit_write_field(inner, expr, "true", cur_pkg, lines, ind + "    ", uid + 1)
+        lines.append(f"{ind}}}")
+        return
+
     if t.optional:
         lines.append(f"{ind}if ((_err = w.WriteBool({expr}.HasValue)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}if ({expr}.HasValue) {{")
         lines.append(f"{ind}    var _v = {expr}.GetValueOrDefault();")
-        inner = TypeRef(
-            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
-        )
-        _emit_write_field(inner, "_v", None, cur_pkg, lines, ind + "    ")
+        inner = dataclasses.replace(t, optional=False)
+        _emit_write_field(inner, "_v", None, cur_pkg, lines, ind + "    ", uid + 1)
         lines.append(f"{ind}}}")
         return
 
@@ -422,8 +562,38 @@ def _emit_write_field(
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
+            sl = f".Slice(0, Math.Min({expr}.Count, {t.array_size}))" if t.truncated else ""
             lines.append(
-                f"{ind}if ((_err = w.WriteBytes({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = w.WriteBytes({expr}.AsReadOnlySpan(){sl}, {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
+            )
+        return
+
+    if t.base == "string":
+        assert t.array_size is not None
+        tr = "true" if t.truncated else "false"
+        if t.array_kind == "fixed":
+            lines.append(
+                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, 0, {t.array_size}, false)) != BistroError.Ok) return _err;"
+            )
+        else:
+            lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
+            lines.append(
+                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, {tr})) != BistroError.Ok) return _err;"
+            )
+        return
+
+    if t.base == "ascii":
+        assert t.array_size is not None
+        cl = "true" if t.clamped else "false"
+        tr = "true" if t.truncated else "false"
+        if t.array_kind == "fixed":
+            lines.append(
+                f"{ind}if ((_err = w.WriteAsciiString({expr}.AsReadOnlySpan(), {t.array_size}, 0, {t.array_size}, true, {cl}, false)) != BistroError.Ok) return _err;"
+            )
+        else:
+            lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
+            lines.append(
+                f"{ind}if ((_err = w.WriteAsciiString({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, false, {cl}, {tr})) != BistroError.Ok) return _err;"
             )
         return
 
@@ -432,6 +602,8 @@ def _emit_write_field(
         lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
+        if t.truncated:
+            lines.append(f"{ind}    if (_sp.Length > {t.array_size}) _sp = _sp.Slice(0, {t.array_size});")
         lines.append(f"{ind}    int _off = {off_expr};")
         lines.append(f"{ind}    int _lb = {lb_expr};")
         lines.append(f"{ind}    if (_sp.Length < _off || _sp.Length > {t.array_size}) return BistroError.OutOfRange;")
@@ -470,6 +642,12 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
             lines.append(f"{ind}    {target} = ({fqn})_ev;")
             lines.append(f"{ind}    if (!{fqn}Ext.IsValid({target})) return BistroError.InvalidEnum;")
             lines.append(f"{ind}}}")
+        elif isinstance(t.resolved, FlagsDecl):
+            lines.append(f"{ind}{{")
+            lines.append(f"{ind}    if ((_err = r.ReadUBits({t.resolved.width}, out ulong _fv)) != BistroError.Ok) return _err;")
+            lines.append(f"{ind}    {target} = ({fqn})_fv;")
+            lines.append(f"{ind}    if (!{fqn}Ext.IsValid({target})) return BistroError.OutOfRange;")
+            lines.append(f"{ind}}}")
         else:
             lines.append(f"{ind}if ((_err = {fqn}.ReadFrom(ref r, out {target})) != BistroError.Ok) return _err;")
         return
@@ -482,6 +660,29 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
         lines.append(f"{ind}if ((_err = r.ReadFloat32(out {target})) != BistroError.Ok) return _err;")
     elif b == "double":
         lines.append(f"{ind}if ((_err = r.ReadFloat64(out {target})) != BistroError.Ok) return _err;")
+    elif b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        ct = _base_cs_type(t, cur_pkg)
+        span = t.range_max - t.range_min
+        lines.append(f"{ind}{{")
+        if t.range_signed:
+            lines.append(
+                f"{ind}    if ((_err = r.ReadRangeS({_cs_int_lit(t.range_min, True)}L, {span}UL, {t.range_width}, out long _rv)) != BistroError.Ok) return _err;"
+            )
+            lines.append(f"{ind}    {target} = ({ct})_rv;")
+        else:
+            lines.append(
+                f"{ind}    if ((_err = r.ReadRangeU({t.range_min}UL, {span}UL, {t.range_width}, out ulong _rv)) != BistroError.Ok) return _err;"
+            )
+            lines.append(f"{ind}    {target} = ({ct})_rv;")
+        lines.append(f"{ind}}}")
+    elif parse_qnorm_prim(b) is not None:
+        lines.append(f"{ind}if ((_err = r.ReadQNorm({_qnorm_args_cs(t)}, out {target})) != BistroError.Ok) return _err;")
+    elif b == "fixed":
+        f_args, steps_u, ex_z, qz_u = _fixed_args_cs(t)
+        lines.append(
+            f"{ind}if ((_err = r.ReadFixed({f_args}, {t.fixed_width}, {steps_u}, {ex_z}, {qz_u}, out {target})) != BistroError.Ok) return _err;"
+        )
     elif b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         ct = _base_cs_type(t, cur_pkg)
@@ -503,24 +704,28 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
             lines.append(f"{ind}    if ((_err = r.ReadUBits({w}, out ulong _u)) != BistroError.Ok) return _err;")
             lines.append(f"{ind}    {target} = ({ct})_u;")
             lines.append(f"{ind}}}")
-        elif kind == "sbits":
+        else:
             lines.append(f"{ind}{{")
             lines.append(f"{ind}    if ((_err = r.ReadSBits({w}, out long _s)) != BistroError.Ok) return _err;")
             lines.append(f"{ind}    {target} = ({ct})_s;")
             lines.append(f"{ind}}}")
-        elif kind == "unorm":
-            lines.append(f"{ind}if ((_err = r.ReadUNorm({w}, out {target})) != BistroError.Ok) return _err;")
-        elif kind == "snorm":
-            lines.append(f"{ind}if ((_err = r.ReadSNorm({w}, out {target})) != BistroError.Ok) return _err;")
 
 
 def _emit_read_field(
     t: TypeRef, field_name: str, target: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str
 ) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        lines.append(f"{ind}{{")
+        lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _nz)) != BistroError.Ok) return _err;")
+        lines.append(f"{ind}    if (_nz) {{")
+        _emit_read_field(inner, field_name, target, "true", cur_pkg, lines, ind + "        ")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}}}")
+        return
+
     if t.optional:
-        inner = TypeRef(
-            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
-        )
+        inner = dataclasses.replace(t, optional=False)
         inner_t = _field_cs_type(inner, field_name, cur_pkg)
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _has)) != BistroError.Ok) return _err;")
@@ -532,17 +737,19 @@ def _emit_read_field(
         lines.append(f"{ind}}}")
         return
 
-    if t.base == "bytes":
+    if t.base in ("bytes", "string", "ascii"):
         assert t.array_size is not None
+        fn_map = {"bytes": "ReadBytes", "string": "ReadUtf8String", "ascii": "ReadAsciiString"}
+        fn = fn_map[t.base]
         if t.array_kind == "fixed":
             lines.append(
-                f"{ind}if ((_err = r.ReadBytes({target}.AsSpan(), {t.array_size}, 0, {t.array_size}, out _)) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = r.{fn}({target}.AsSpan(), {t.array_size}, 0, {t.array_size}, out _)) != BistroError.Ok) return _err;"
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
             lines += [
                 f"{ind}{{",
-                f"{ind}    if ((_err = r.ReadBytes({target}.AsWritableSpan(), {t.array_size}, {lb_expr}, {off_expr}, out int _bcnt)) != BistroError.Ok) return _err;",
+                f"{ind}    if ((_err = r.{fn}({target}.AsWritableSpan(), {t.array_size}, {lb_expr}, {off_expr}, out int _bcnt)) != BistroError.Ok) return _err;",
                 f"{ind}    {target}.Count = _bcnt;",
                 f"{ind}}}",
             ]
@@ -644,6 +851,37 @@ def _emit_equatable_tail(name: str, lines: list[str]) -> None:
     ]
 
 
+def _emit_measure_member(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str, uid: int) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}{pos_var} += {f.reserved_bits};")
+    elif f.kind == "align":
+        mask = f.align_bits - 1
+        lines.append(f"{ind}{pos_var} += ({f.align_bits} - ({pos_var} & {mask})) & {mask};")
+    else:
+        assert f.type is not None
+        _emit_measure_field(f.type, _pascal(f.name), masked_var, lines, ind, pos_var, uid)
+
+
+def _emit_write_member(f, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str, uid: int) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}if ((_err = w.WriteReserved({f.reserved_bits})) != BistroError.Ok) return _err;")
+    elif f.kind == "align":
+        lines.append(f"{ind}if ((_err = w.WriteAlign({f.align_bits})) != BistroError.Ok) return _err;")
+    else:
+        assert f.type is not None
+        _emit_write_field(f.type, _pascal(f.name), masked_var, cur_pkg, lines, ind, uid)
+
+
+def _emit_read_member(f, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}if ((_err = r.ReadReserved({f.reserved_bits})) != BistroError.Ok) return _err;")
+    elif f.kind == "align":
+        lines.append(f"{ind}if ((_err = r.ReadAlign({f.align_bits})) != BistroError.Ok) return _err;")
+    else:
+        assert f.type is not None
+        _emit_read_field(f.type, f.name, f"value.{_pascal(f.name)}", masked_var, cur_pkg, lines, ind)
+
+
 def _emit_struct_or_message(
     d: StructDecl | MessageDecl,
     cur_pkg: str,
@@ -651,7 +889,10 @@ def _emit_struct_or_message(
     strict_order: bool,
     lines: list[str],
 ) -> None:
-    _check_cs_members(d, [(f.name, f.type.array_kind != "none") for f in d.fields])
+    _check_cs_members(
+        d,
+        [(f.name, f.type.array_kind != "none") for f in d.named_fields if f.type is not None],
+    )
     is_msg = isinstance(d, MessageDecl) and d.mask_bits > 0
     cs_name = _pascal(d.name)
     lines += [
@@ -662,24 +903,41 @@ def _emit_struct_or_message(
         f"    public const int MaxBytes = {max_bytes(d.max_bits)};",
         "",
     ]
-    _emit_inline_buffers([(f.name, f.type) for f in d.fields], cur_pkg, lines)
-    emit_fields = (
-        d.fields
-        if strict_order
-        else sorted(d.fields, key=lambda f: -_field_cs_align(f.type, decl_align))
+    _emit_inline_buffers(
+        [(f.name, f.type) for f in d.named_fields if f.type is not None],
+        cur_pkg,
+        lines,
     )
-    for f in emit_fields:
-        lines.append(f"    public {_field_cs_type(f.type, f.name, cur_pkg)} {_pascal(f.name)};")
+    if strict_order:
+        for f in d.fields:
+            cmt = format_field_comment(f)
+            if f.kind != "field":
+                lines.append(f"    // {cmt}")
+            else:
+                assert f.type is not None
+                lines.append(f"    public {_field_cs_type(f.type, f.name, cur_pkg)} {_pascal(f.name)}; // {cmt}")
+    else:
+        for f in d.fields:
+            if f.kind != "field":
+                lines.append(f"    // {format_field_comment(f)}")
+        emit_fields = sorted(
+            d.named_fields,
+            key=lambda f: -_field_cs_align(f.type, decl_align),  # type: ignore[arg-type]
+        )
+        for f in emit_fields:
+            assert f.type is not None
+            lines.append(f"    public {_field_cs_type(f.type, f.name, cur_pkg)} {_pascal(f.name)}; // {format_field_comment(f)}")
     lines.append("")
 
     # IsZero
     if not d.can_be_zero:
         lines.append("    internal readonly bool IsZero() => false;")
-    elif not d.fields:
+    elif not d.named_fields:
         lines.append("    internal readonly bool IsZero() => true;")
     else:
         lines += ["    internal readonly bool IsZero()", "    {"]
-        for idx, f in enumerate(d.fields):
+        for idx, f in enumerate(d.named_fields):
+            assert f.type is not None
             zv = f"_z{idx}"
             _emit_is_zero_var(f.type, _pascal(f.name), zv, lines, "        ")
             lines.append(f"        if (!{zv}) return false;")
@@ -688,83 +946,128 @@ def _emit_struct_or_message(
 
     # SelectMode & MeasureBits
     if not is_msg:
-        lines += ["    internal readonly int MeasureBits()", "    {", "        int _bits = 0;"]
-        for f in d.fields:
-            _emit_measure_field(f.type, _pascal(f.name), None, lines, "        ", "_bits")
-        lines += ["        return _bits;", "    }", ""]
+        lines += [
+            "    internal readonly int MeasureBits(int _bitPos = 0)",
+            "    {",
+            "        int _start = _bitPos;",
+        ]
+        for idx, f in enumerate(d.fields):
+            _emit_measure_member(f, None, lines, "        ", "_bitPos", idx * 16)
+        lines += ["        return _bitPos - _start;", "    }", ""]
     else:
         assert isinstance(d, MessageDecl)
         mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
+        if d.has_align:
+            lines += [
+                "    private readonly int MeasureEndBit(int _bitPos, bool _masked, uint _mask)",
+                "    {",
+                f"        _bitPos += 1 + (_masked ? {mask_wire} : 0);",
+            ]
+            for idx, f in enumerate(d.fields):
+                if not f.maskable:
+                    _emit_measure_member(f, None, lines, "        ", "_bitPos", idx * 16)
+                else:
+                    assert f.mask_index is not None
+                    lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
+                    _emit_measure_member(f, "_masked", lines, "            ", "_bitPos", idx * 16)
+                    lines.append("        }")
+            lines += ["        return _bitPos;", "    }", ""]
+
         lines += [
-            "    private readonly void SelectMode(out bool useMasked, out uint mask)",
+            "    private readonly void SelectMode(int _startBitPos, out bool useMasked, out uint mask)",
             "    {",
             "        mask = 0;",
         ]
-        if d.mask_bits > 1:
-            lines.append("        int _saved = 0;")
-        for idx, f in enumerate(d.fields):
-            if not f.maskable:
-                continue
-            assert f.mask_index is not None
-            pf = _pascal(f.name)
-            zv = f"_zf{idx}"
-            _emit_is_zero_var(f.type, pf, zv, lines, "        ")
+        if d.has_align:
+            for idx, f in enumerate(d.fields):
+                if not f.maskable:
+                    continue
+                assert f.mask_index is not None and f.type is not None
+                zv = f"_zf{idx}"
+                _emit_is_zero_var(f.type, _pascal(f.name), zv, lines, "        ")
+                lines.append(f"        if (!{zv}) mask |= 1u << {f.mask_index};")
             if d.mask_bits == 1:
-                lines.append(f"        if (!{zv}) mask = 1u;")
+                lines += [
+                    "        if (mask != 0u) { useMasked = false; return; }",
+                    "        useMasked = MeasureEndBit(_startBitPos, true, 0u) < MeasureEndBit(_startBitPos, false, uint.MaxValue);",
+                ]
             else:
-                lines.append(f"        if ({zv}) {{")
-                lines.append(f"            _saved += {f.zero_bits};")
-                lines.append("        } else {")
-                lines.append(f"            mask |= 1u << {f.mask_index};")
-                if f.masked_nonzero_savings:
-                    lines.append(f"            _saved += {f.masked_nonzero_savings};")
-                lines.append("        }")
-        if d.mask_bits == 1:
-            lines.append("        useMasked = mask == 0;")
+                lines += [
+                    "        useMasked = MeasureEndBit(_startBitPos, true, mask) < MeasureEndBit(_startBitPos, false, uint.MaxValue);",
+                ]
         else:
-            lines.append(f"        useMasked = _saved > {d.mask_bits};")
-        lines += [
-            "    }",
-            "",
-            "    internal readonly int MeasureBits()",
-            "    {",
-            "        SelectMode(out bool _masked, out uint _mask);",
-            f"        int _bits = 1 + (_masked ? {mask_wire} : 0);",
-            "        if (!_masked) _mask = uint.MaxValue;",
-        ]
-        for f in d.fields:
-            pf = _pascal(f.name)
-            if not f.maskable:
-                _emit_measure_field(f.type, pf, None, lines, "        ", "_bits")
+            if d.mask_bits > 1:
+                lines.append("        int _saved = 0;")
+            for idx, f in enumerate(d.fields):
+                if not f.maskable:
+                    continue
+                assert f.mask_index is not None and f.type is not None
+                pf = _pascal(f.name)
+                zv = f"_zf{idx}"
+                _emit_is_zero_var(f.type, pf, zv, lines, "        ")
+                if d.mask_bits == 1:
+                    lines.append(f"        if (!{zv}) mask = 1u;")
+                else:
+                    lines.append(f"        if ({zv}) {{")
+                    lines.append(f"            _saved += {f.zero_bits};")
+                    lines.append("        } else {")
+                    lines.append(f"            mask |= 1u << {f.mask_index};")
+                    if f.masked_nonzero_savings:
+                        lines.append(f"            _saved += {f.masked_nonzero_savings};")
+                    lines.append("        }")
+            if d.mask_bits == 1:
+                lines.append("        useMasked = mask == 0;")
             else:
-                assert f.mask_index is not None
-                lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
-                _emit_measure_field(f.type, pf, "_masked", lines, "            ", "_bits")
-                lines.append("        }")
-        lines += ["        return _bits;", "    }", ""]
+                lines.append(f"        useMasked = _saved > {d.mask_bits};")
+        lines += ["    }", ""]
+
+        lines += [
+            "    internal readonly int MeasureBits(int _bitPos = 0)",
+            "    {",
+            "        SelectMode(_bitPos, out bool _masked, out uint _mask);",
+        ]
+        if d.has_align:
+            lines += [
+                "        if (!_masked) _mask = uint.MaxValue;",
+                "        return MeasureEndBit(_bitPos, _masked, _mask) - _bitPos;",
+            ]
+        else:
+            lines += [
+                f"        int _bits = 1 + (_masked ? {mask_wire} : 0);",
+                "        if (!_masked) _mask = uint.MaxValue;",
+            ]
+            for idx, f in enumerate(d.fields):
+                if not f.maskable:
+                    _emit_measure_member(f, None, lines, "        ", "_bits", idx * 16)
+                else:
+                    assert f.mask_index is not None
+                    lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
+                    _emit_measure_member(f, "_masked", lines, "            ", "_bits", idx * 16)
+                    lines.append("        }")
+            lines.append("        return _bits;")
+        lines += ["    }", ""]
 
     # WriteTo (single pass)
     lines += ["    internal readonly BistroError WriteTo(ref BitWriter w)", "    {", "        BistroError _err = BistroError.Ok;"]
     if not is_msg:
-        for f in d.fields:
-            _emit_write_field(f.type, _pascal(f.name), None, cur_pkg, lines, "        ")
+        for idx, f in enumerate(d.fields):
+            _emit_write_member(f, None, cur_pkg, lines, "        ", idx * 16)
     else:
         assert isinstance(d, MessageDecl)
         lines += [
-            "        SelectMode(out bool _masked, out uint _mask);",
+            "        SelectMode(w.BitPosition, out bool _masked, out uint _mask);",
             "        if ((_err = w.WriteBool(_masked)) != BistroError.Ok) return _err;",
         ]
         if d.mask_bits > 1:
             lines.append(f"        if (_masked && (_err = w.WriteUBits(_mask, {d.mask_bits})) != BistroError.Ok) return _err;")
         lines.append("        if (!_masked) _mask = uint.MaxValue;")
-        for f in d.fields:
-            pf = _pascal(f.name)
+        for idx, f in enumerate(d.fields):
             if not f.maskable:
-                _emit_write_field(f.type, pf, None, cur_pkg, lines, "        ")
+                _emit_write_member(f, None, cur_pkg, lines, "        ", idx * 16)
             else:
                 assert f.mask_index is not None
                 lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
-                _emit_write_field(f.type, pf, "_masked", cur_pkg, lines, "            ")
+                _emit_write_member(f, "_masked", cur_pkg, lines, "            ", idx * 16)
                 lines.append("        }")
     lines += ["        return _err;", "    }", ""]
 
@@ -777,7 +1080,7 @@ def _emit_struct_or_message(
     ]
     if not is_msg:
         for f in d.fields:
-            _emit_read_field(f.type, f.name, f"value.{_pascal(f.name)}", None, cur_pkg, lines, "        ")
+            _emit_read_member(f, None, cur_pkg, lines, "        ")
     else:
         assert isinstance(d, MessageDecl)
         lines += [
@@ -791,13 +1094,12 @@ def _emit_struct_or_message(
                 f"        if (_masked) {{ if ((_err = r.ReadUBits({d.mask_bits}, out ulong _rm)) != BistroError.Ok) return _err; _mask = (uint)_rm; }}"
             )
         for f in d.fields:
-            pf = _pascal(f.name)
             if not f.maskable:
-                _emit_read_field(f.type, f.name, f"value.{pf}", None, cur_pkg, lines, "        ")
+                _emit_read_member(f, None, cur_pkg, lines, "        ")
             else:
                 assert f.mask_index is not None
                 lines.append(f"        if ((_mask & (1u << {f.mask_index})) != 0) {{")
-                _emit_read_field(f.type, f.name, f"value.{pf}", "_masked", cur_pkg, lines, "            ")
+                _emit_read_member(f, "_masked", cur_pkg, lines, "            ")
                 lines.append("        }")
     lines += ["        return _err;", "    }", ""]
 
@@ -805,10 +1107,10 @@ def _emit_struct_or_message(
     lines.append("")
 
     # IEquatable<T>
-    if not d.fields:
+    if not d.named_fields:
         lines.append(f"    public readonly bool Equals({cs_name} other) => true;")
     else:
-        eq_expr = " && ".join(f"{_pascal(f.name)} == other.{_pascal(f.name)}" for f in d.fields)
+        eq_expr = " && ".join(f"{_pascal(f.name)} == other.{_pascal(f.name)}" for f in d.named_fields)
         lines.append(f"    public readonly bool Equals({cs_name} other) => {eq_expr};")
     _emit_equatable_tail(cs_name, lines)
     lines += ["}", ""]
@@ -877,14 +1179,20 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
     lines.append("")
 
     # MeasureBits
-    lines += ["    internal readonly int MeasureBits()", "    {", f"        int _bits = {d.tag_bits};", "        switch (Kind) {"]
-    for v in d.variants:
+    lines += [
+        "    internal readonly int MeasureBits(int _bitPos = 0)",
+        "    {",
+        "        int _start = _bitPos;",
+        f"        _bitPos += {d.tag_bits};",
+        "        switch (Kind) {",
+    ]
+    for idx, v in enumerate(d.variants):
         pv = _pascal(v.name)
         lines.append(f"            case Tag.{pv}:")
         if v.type is not None:
-            _emit_measure_field(v.type, f"_v.{pv}", None, lines, "                ", "_bits")
+            _emit_measure_field(v.type, f"_v.{pv}", None, lines, "                ", "_bitPos", idx * 16)
         lines.append("                break;")
-    lines += ["        }", "        return _bits;", "    }", ""]
+    lines += ["        }", "        return _bitPos - _start;", "    }", ""]
 
     # WriteTo
     lines += ["    internal readonly BistroError WriteTo(ref BitWriter w)", "    {", "        BistroError _err = BistroError.Ok;"]
@@ -892,11 +1200,11 @@ def _emit_union(d: UnionDecl, cur_pkg: str, lines: list[str]) -> None:
         lines.append(f"        if ((uint)Kind >= {len(d.variants)}u) return BistroError.OutOfRange;")
         lines.append(f"        if ((_err = w.WriteUBits((ulong)Kind, {d.tag_bits})) != BistroError.Ok) return _err;")
     lines.append("        switch (Kind) {")
-    for v in d.variants:
+    for idx, v in enumerate(d.variants):
         pv = _pascal(v.name)
         lines.append(f"            case Tag.{pv}:")
         if v.type is not None:
-            _emit_write_field(v.type, f"_v.{pv}", None, cur_pkg, lines, "                ")
+            _emit_write_field(v.type, f"_v.{pv}", None, cur_pkg, lines, "                ", idx * 16)
         lines.append("                break;")
     lines += ["            default: return BistroError.OutOfRange;", "        }", "        return _err;", "    }", ""]
 
@@ -999,6 +1307,25 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, decl_align: dict[str, int], s
                 "{",
                 f"    public const uint SchemaHash = 0x{d.schema_hash:08X}u;",
                 f"    public static bool IsValid({cs_name} v) => v is {cond};",
+                "}",
+                "",
+            ]
+        elif isinstance(d, FlagsDecl):
+            ut = _uint_cs(d.width)
+            cs_name = _pascal(d.name)
+            lines.append(f"// flags {d.name}: {d.width}b, valid_mask = 0x{d.valid_mask:X}")
+            lines.append("[Flags]")
+            lines.append(f"public enum {cs_name} : {ut}")
+            lines.append("{")
+            for it in d.items:
+                lines.append(f"    {_pascal(it.name)} = ({ut})(1UL << {it.bit}), // bit {it.bit}")
+            lines += ["}", ""]
+            lines += [
+                f"public static class {cs_name}Ext",
+                "{",
+                f"    public const uint SchemaHash = 0x{d.schema_hash:08X}u;",
+                f"    public const ulong ValidMask = 0x{d.valid_mask:X}UL;",
+                f"    public static bool IsValid({cs_name} v) => ((ulong)v & ~ValidMask) == 0UL;",
                 "}",
                 "",
             ]

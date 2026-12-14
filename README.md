@@ -6,8 +6,8 @@ Write one `.bistro` schema. Compile it with a single zero-dependency Python scri
 
 * **2.6x–3.7x smaller than Protobuf** (and 9x–31x smaller than minified JSON) on real command and telemetry packets.
 * **Compile-time bit & byte bounds (`MaxBits <= 2032` / `MaxBytes <= 254`)** for every type — fits a 1-byte length prefix or a single 254-byte COBS block (`<= 256` B framed), with exact stack buffers and zero heap activity.
-* **Adaptive zero-suppression** — `message` (`<= 32` fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter.
-* **Strict canonical wire format** — rejects out-of-range values on encode and non-zero end padding, invalid enums, invalid tags, invalid lengths, and non-canonical varints on decode.
+* **Adaptive zero-suppression** — `message` (`<= 32` named fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter (stream-position-aware when `align` is present); individual fields can also opt into 1-bit `sparse` zero flags.
+* **Strict wire validation** — rejects out-of-range values on encode (unless `clamped` or `truncated`) and non-zero padding/reserved/align bits, invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8/ASCII, and overlong varints on decode.
 * **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.5 KB Flash for a single command (`encode` + `decode`, ~0.8 KB single-direction) on Arm Cortex-M4F / Cortex-M0+.
 
 See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** directly in your browser.
@@ -46,11 +46,11 @@ BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evol
 | :--- | :--- | :--- |
 | **Schema matching** | Per-field tags, wire types, and unknown-field skipping on every message. | **Matching schemas on both ends** (no field numbers or wire tags). Verified out-of-band via a deterministic 32-bit `SchemaHash` over the canonical AST. |
 | **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
-| **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter). |
-| **Numeric types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Arbitrary fixed bit-widths (`ubits1..64`, `sbits2..64`), normalized floats (`unorm2..24`, `snorm2..24`), `float16`, and **prefix varints** (`uint16`: 9/17b, `uint32`: 9..35b, `uint64`: 9..71b). |
-| **Bounds & buffers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, fixed (`T[N]`, `bytes[N]`), and bounded (`T[..Max]`, `bytes[..Max]`) lengths (`1..254`) live in `.bistro`, giving exact `MaxBits` / `MaxBytes <= 254` for every type. |
+| **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter), plus **`sparse`** 1-bit zero flags. |
+| **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii`. |
+| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A`, and field modifiers `optional`, `sparse`, `clamped`, `truncated` (`MaxBits <= 2032`). |
 | **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
-| **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict canonical wire format:** rejects out-of-range values on encode and rejects non-zero padding, invalid enums, tags, lengths, and non-canonical varints on decode. |
+| **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
 
 ---
 
@@ -70,10 +70,17 @@ enum Mode : ubits3 {
   OTA = 4; RESET = 5; DIAGNOSTICS = 6;
 }
 
+flags StatusFlags : uint8 {
+  CHARGING = 0;
+  LOW_BATT = 1;
+  GPS_LOCK = 2;
+  FAULT = 3;
+}
+
 struct ImuVec {
-  snorm10 x;
-  snorm10 y;
-  snorm10 z;
+  qnorm10<-1.0, 1.0> x;
+  qnorm10<-1.0, 1.0> y;
+  qnorm10<-1.0, 1.0> z;
 }
 
 message NodeCommand {
@@ -86,11 +93,12 @@ message NodeCommand {
 message TelemetryFrame {
   uint8 frame_id;
   optional ImuVec accel;
-  unorm4 battery;
-  float16 temp_c;
-  ubits16 status_flags; // bit 0: charging, ...
+  qnorm4<0.0, 1.0> battery;
+  fixed<-40.0, 85.0, 0.25> temp_c;
+  StatusFlags status;
   uint32 uptime_s;
-  ubits4[..MAX_RSSI_HIST] rssi_hist;
+  truncated ubits4 rssi_hist[..MAX_RSSI_HIST];
+  clamped ascii label[..12];
 }
 
 union Packet {
@@ -122,22 +130,23 @@ In `NodeCommand`, `seq` (6b), `mode` (3b), and `arg` (8b) are maskable (`M = 3`)
 
 ![Adaptive zero-suppression bit layout for NodeCommand](docs/bit_layout.svg)
 
-### Prefix varints & containers
+### Bounded LEB128 varints & containers
 
 ```text
-Prefix varint (uint32 / int32, B = 4 bytes, 9..35 bits; signed uses ZigZag):
-  1 byte  (0..255 / -128..127):     [ 0     ][   8 value bits   ]                   =  9 bits
-  2 bytes (256..65535):             [ 1 0   ][       16 value bits       ]          = 18 bits
-  3 bytes (65536..16777215):        [ 1 1 0 ][         24 value bits          ]     = 27 bits
-  4 bytes (16777216..4294967295):   [ 1 1 1 ][           32 value bits        ]     = 35 bits
+Bounded LEB128 (uint32 / int32, 4 max data chunks + 4-bit tail, 8..36 bits; signed uses ZigZag):
+  1 chunk  (0..127 / -64..63):        [ 0 | 7b ]                                      =  8 bits
+  2 chunks (128..16383):              [ 1 | 7b ][ 0 | 7b ]                            = 16 bits
+  3 chunks (16384..2097151):          [ 1 | 7b ][ 1 | 7b ][ 0 | 7b ]                  = 24 bits
+  4 chunks (2097152..268435455):      [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 0 | 7b ]        = 32 bits
+  5 chunks (268435456..4294967295):   [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 4b ]  = 36 bits
 
-optional T (non-maskable, always inline):
-  None: [ 0 ]
-  Some: [ 1 ][ encoded T ... ]
+optional T / sparse T (1-bit inline flag):
+  None / sparse zero: [ 0 ]
+  Some / non-zero:    [ 1 ][ encoded T ... ]   (sparse bounded inner uses len-1)
 
-Bounded array ubits4[..16] (17 possible lengths 0..16):
+Bounded array ubits4 rssi_hist[..16] (17 possible lengths 0..16):
   Mode 0 / struct / optional:       [ len   (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 ]
-  Mode 1 (mask bit = 1, Max >= 2):  [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 ]   (saves 1 bit)
+  Mode 1 / sparse (mask = 1):       [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 ]   (saves 1 bit)
 
 union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
   Heartbeat (unit):  [ 00 ][ 000000 pad ]                                           -> 2 bits  [ 0x00 ]
@@ -151,7 +160,7 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
 
 ### C++23 (`src/bistro/`)
 
-Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact 6-byte `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.5 KB Flash for a single command `encode` + `decode`, or ~0.8 KB single-direction on Arm Cortex-M4F / Cortex-M0+; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` reorders struct fields by descending alignment to eliminate RAM padding without affecting wire order; pass `--strict-order` to keep `.bistro` field order.
+Header-only, zero heap, no exceptions, no RTTI, no static constructors (`-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wsign-conversion`). Uses a compact 8-byte `constexpr` ROM-table interpreter with automatic per-type feature pruning (~1.5 KB Flash for a single command `encode` + `decode`, or ~0.8 KB single-direction on Arm Cortex-M4F / Cortex-M0+; define `BISTRO_FEATURES` to share one engine instantiation across many types). By default, `bistroc` reorders struct fields by descending alignment to eliminate RAM padding without affecting wire order; pass `--strict-order` to keep `.bistro` field order.
 
 ```cpp
 #include "sensor_node.bistro.hpp"

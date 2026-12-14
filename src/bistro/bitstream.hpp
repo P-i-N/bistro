@@ -13,12 +13,14 @@ namespace bistro {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-/// LSB-first bitstream writer into a fixed caller-owned byte span.
+/// LSB-first bitstream writer into a caller-owned byte span.
 /// Uses a 32-bit accumulator for compact code on 32-bit embedded targets and pads
 /// the final partial byte with zero bits in `finish()`.
 struct bit_writer
 {
 	constexpr explicit bit_writer( std::span<uint8_t> out ) noexcept : _out( out ) {}
+
+	[[nodiscard]] constexpr size_t bit_pos() const noexcept { return _pos * 8u + _acc_bits; }
 
 	/// Writes the lowest `count` bits (`0..32`) of `value`, LSB-first.
 	BISTRO_SIZE_NOINLINE [[nodiscard]] constexpr bool write_bits32( uint32_t value, uint8_t count ) noexcept
@@ -129,46 +131,47 @@ struct bit_writer
 
 	[[nodiscard]] constexpr std::expected<void, error> write_varuint( uint64_t value, size_t max_bytes ) noexcept
 	{
-		if ( max_bytes < 8 && ( value >> ( 8u * max_bytes ) ) != 0 )
+		if ( max_bytes != 2u && max_bytes != 4u && max_bytes != 8u )
+			return std::unexpected( error::OUT_OF_RANGE );
+		if ( max_bytes < 8u && ( value >> ( 8u * max_bytes ) ) != 0 )
 			return std::unexpected( error::OUT_OF_RANGE );
 
-		const uint8_t k = detail::varuint_k( value );
-		const auto pbits = static_cast<uint8_t>( ( k + 1u < max_bytes ) ? ( k + 1u ) : ( max_bytes - 1u ) );
-		if ( !write_bits32( ( 1u << k ) - 1u, pbits ) )
-			return std::unexpected( error::BUFFER_TOO_SMALL );
-		if ( !write_bits( value, 8u * ( k + 1u ) ) )
+		const size_t mc = detail::leb128_max_chunks( max_bytes );
+		for ( size_t c = 0; c + 1u < mc; ++c )
+		{
+			if ( value < 0x80u )
+			{
+				if ( !write_bits32( static_cast<uint32_t>( value ), 8u ) )
+					return std::unexpected( error::BUFFER_TOO_SMALL );
+				return {};
+			}
+			if ( !write_bits32( static_cast<uint32_t>( ( value & 0x7Fu ) | 0x80u ), 8u ) )
+				return std::unexpected( error::BUFFER_TOO_SMALL );
+			value >>= 7u;
+		}
+		if ( !write_bits32( static_cast<uint32_t>( value ), detail::leb128_rem_bits( max_bytes ) ) )
 			return std::unexpected( error::BUFFER_TOO_SMALL );
 		return {};
 	}
 
-	[[nodiscard]] constexpr std::expected<void, error> write_unorm( float value, size_t width ) noexcept
+	[[nodiscard]] constexpr std::expected<void, error> write_reserved( uint8_t n ) noexcept
 	{
-		if ( width < 2 || width > 24 )
+		if ( n > 64u )
 			return std::unexpected( error::OUT_OF_RANGE );
-		uint32_t bits = std::bit_cast<uint32_t>( value );
-		if ( bits == 0x80000000u )
-			bits = 0;
-		const int32_t q = detail::quantize_unorm_u( bits, static_cast<uint8_t>( width ) );
-		if ( q < 0 )
-			return std::unexpected( error::OUT_OF_RANGE );
-		if ( !write_bits32( static_cast<uint32_t>( q ), static_cast<uint8_t>( width ) ) )
+		if ( n == 0u )
+			return {};
+		if ( !write_bits( 0, n ) )
 			return std::unexpected( error::BUFFER_TOO_SMALL );
 		return {};
 	}
 
-	[[nodiscard]] constexpr std::expected<void, error> write_snorm( float value, size_t width ) noexcept
+	[[nodiscard]] constexpr std::expected<void, error> write_align( uint8_t a ) noexcept
 	{
-		if ( width < 2 || width > 24 )
+		if ( a < 2u || a > 64u || !std::has_single_bit( a ) )
 			return std::unexpected( error::OUT_OF_RANGE );
-		const uint32_t bits = std::bit_cast<uint32_t>( value );
-		int32_t q = detail::quantize_unorm_u( bits & 0x7FFFFFFFu, static_cast<uint8_t>( width - 1u ) );
-		if ( q < 0 )
-			return std::unexpected( error::OUT_OF_RANGE );
-		if ( ( bits >> 31 ) != 0 )
-			q = -q;
-		if ( !write_bits32( static_cast<uint32_t>( q ), static_cast<uint8_t>( width ) ) )
-			return std::unexpected( error::BUFFER_TOO_SMALL );
-		return {};
+		const size_t mask = static_cast<size_t>( a ) - 1u;
+		const auto pad = static_cast<uint8_t>( ( a - ( bit_pos() & mask ) ) & mask );
+		return write_reserved( pad );
 	}
 
 	/// Flushes any trailing partial byte with zero padding and returns bytes written.
@@ -230,6 +233,8 @@ struct bit_reader
 {
 	constexpr explicit bit_reader( std::span<const uint8_t> in ) noexcept : _in( in ) {}
 
+	[[nodiscard]] constexpr size_t bit_pos() const noexcept { return _byte_pos * 8u - _acc_bits; }
+
 	/// Reads `count` bits (`0..32`), LSB-first.
 	BISTRO_SIZE_NOINLINE [[nodiscard]] constexpr std::expected<uint32_t, error> read_bits32( uint8_t count ) noexcept
 	{
@@ -274,26 +279,6 @@ struct bit_reader
 		if ( !hi )
 			return std::unexpected( hi.error() );
 		return static_cast<uint64_t>( *lo ) | ( static_cast<uint64_t>( *hi ) << 32 );
-	}
-
-	/// Reads the unary prefix of a `max_bytes`-byte prefix varint (`max_bytes` in `{2, 4, 8}`)
-	/// and returns `k` (`0..max_bytes - 1`) in `O(1)`.
-	[[nodiscard]] constexpr std::expected<uint8_t, error> read_varuint_k( uint8_t max_bytes ) noexcept
-	{
-		const auto max_p = static_cast<uint8_t>( max_bytes - 1u );
-		if ( _acc_bits < max_p && _byte_pos < _in.size() )
-		{
-			_acc |= static_cast<uint32_t>( _in[_byte_pos++] ) << _acc_bits;
-			_acc_bits = static_cast<uint8_t>( _acc_bits + 8u );
-		}
-		const uint32_t low = _acc & ( ( uint32_t{ 1 } << max_p ) - 1u );
-		const auto k = static_cast<uint8_t>( std::countr_one( low ) );
-		const auto consume = static_cast<uint8_t>( ( k < max_p ) ? ( k + 1u ) : max_p );
-		if ( _acc_bits < consume )
-			return std::unexpected( error::UNEXPECTED_EOF );
-		_acc >>= consume;
-		_acc_bits = static_cast<uint8_t>( _acc_bits - consume );
-		return k;
 	}
 
 	/// Bulk-reads a contiguous byte span, using `memcpy` when byte-aligned.
@@ -372,44 +357,55 @@ struct bit_reader
 
 	[[nodiscard]] constexpr std::expected<uint64_t, error> read_varuint( size_t max_bytes ) noexcept
 	{
-		const auto k = read_varuint_k( static_cast<uint8_t>( max_bytes ) );
-		if ( !k )
-			return std::unexpected( k.error() );
-		const auto val = read_bits( 8u * ( *k + 1u ) );
-		if ( !val )
-			return std::unexpected( val.error() );
-		if ( *k > 0 && *val < ( uint64_t{ 1 } << ( 8u * *k ) ) )
+		if ( max_bytes != 2u && max_bytes != 4u && max_bytes != 8u )
+			return std::unexpected( error::OUT_OF_RANGE );
+		const size_t mc = detail::leb128_max_chunks( max_bytes );
+		uint64_t out = 0;
+		uint8_t shift = 0;
+		for ( size_t c = 0; c + 1u < mc; ++c )
+		{
+			const auto b = read_bits32( 8u );
+			if ( !b )
+				return std::unexpected( b.error() );
+			out |= static_cast<uint64_t>( *b & 0x7Fu ) << shift;
+			if ( ( *b & 0x80u ) == 0u )
+			{
+				if ( c > 0u && ( *b & 0x7Fu ) == 0u )
+					return std::unexpected( error::INVALID_VARINT );
+				return out;
+			}
+			shift = static_cast<uint8_t>( shift + 7u );
+		}
+		const auto b = read_bits32( detail::leb128_rem_bits( max_bytes ) );
+		if ( !b )
+			return std::unexpected( b.error() );
+		if ( *b == 0u )
 			return std::unexpected( error::INVALID_VARINT );
-		return *val;
+		out |= static_cast<uint64_t>( *b ) << shift;
+		return out;
 	}
 
-	[[nodiscard]] constexpr std::expected<float, error> read_unorm( size_t width ) noexcept
+	[[nodiscard]] constexpr std::expected<void, error> read_reserved( uint8_t n ) noexcept
 	{
-		if ( width < 2 || width > 24 )
+		if ( n > 64u )
 			return std::unexpected( error::OUT_OF_RANGE );
-		const auto raw = read_bits32( static_cast<uint8_t>( width ) );
-		if ( !raw )
-			return std::unexpected( raw.error() );
-		const uint32_t m = ( uint32_t{ 1 } << width ) - 1u;
-		return static_cast<float>( *raw ) / static_cast<float>( m );
+		if ( n == 0u )
+			return {};
+		const auto v = read_bits( n );
+		if ( !v )
+			return std::unexpected( v.error() );
+		if ( *v != 0u )
+			return std::unexpected( error::INVALID_PADDING );
+		return {};
 	}
 
-	[[nodiscard]] constexpr std::expected<float, error> read_snorm( size_t width ) noexcept
+	[[nodiscard]] constexpr std::expected<void, error> read_align( uint8_t a ) noexcept
 	{
-		if ( width < 2 || width > 24 )
+		if ( a < 2u || a > 64u || !std::has_single_bit( a ) )
 			return std::unexpected( error::OUT_OF_RANGE );
-		const auto res = read_bits32( static_cast<uint8_t>( width ) );
-		if ( !res )
-			return std::unexpected( res.error() );
-		uint32_t raw = *res;
-		if ( ( raw & ( uint32_t{ 1 } << ( width - 1u ) ) ) != 0 )
-			raw |= ~( ( uint32_t{ 1 } << width ) - 1u );
-		const auto q = static_cast<int32_t>( raw );
-		const int32_t forbidden = -( int32_t{ 1 } << ( width - 1u ) );
-		if ( q == forbidden )
-			return std::unexpected( error::OUT_OF_RANGE );
-		const uint32_t m = ( uint32_t{ 1 } << ( width - 1u ) ) - 1u;
-		return static_cast<float>( q ) / static_cast<float>( m );
+		const size_t mask = static_cast<size_t>( a ) - 1u;
+		const auto pad = static_cast<uint8_t>( ( a - ( bit_pos() & mask ) ) & mask );
+		return read_reserved( pad );
 	}
 
 	/// Checks that remaining padding bits in the final partial byte are zero and returns bytes read.

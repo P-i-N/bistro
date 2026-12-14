@@ -27,8 +27,11 @@ static_assert( bistro::traits<WeaponStatus>::mask_bits == 6 );
 static_assert( bistro::traits<UnmaskedMessage>::mask_bits == 0 );
 static_assert( bistro::traits<NonZeroMessage>::mask_bits == 1 );
 // Per-type feature pruning: BootloaderCommand & AccelVec do not pull in unused 64-bit / float paths
-static_assert( ( bistro::traits<BootloaderCommand>::own_features & ( bistro::FEAT_BITS64 | bistro::FEAT_UNORM ) ) == 0 );
-static_assert( bistro::traits<AccelVec>::own_features == bistro::FEAT_SNORM );
+static_assert( ( bistro::traits<BootloaderCommand>::own_features & ( bistro::FEAT_BITS64 | bistro::FEAT_QNORM ) ) == 0 );
+static_assert( bistro::traits<AccelVec>::own_features == bistro::FEAT_QNORM );
+static_assert( ( bistro::traits<AlignMessage>::own_features & bistro::FEAT_PAD_ALIGN ) != 0 );
+static_assert( bistro::traits<AlignMessage>::desc.has_align() );
+static_assert( !bistro::traits<BootloaderCommand>::desc.has_align() );
 
 bool test_bootloader_golden_bytes()
 {
@@ -82,7 +85,7 @@ bool test_weapon_status_and_quantized_zero()
 	WeaponStatus tx{
 		.accel = std::nullopt,
 		.battery = 1.0f,
-		.flags = 0,
+		.status_flags = 0,
 		.last_shot_delta = 255,
 		.shot_counter = 12,
 		.ammo = 30,
@@ -95,7 +98,7 @@ bool test_weapon_status_and_quantized_zero()
 		return false;
 
 	WeaponStatus rx{};
-	rx.flags = 0xFFFFu;
+	rx.status_flags = 0xFFFFu;
 	rx.accel = AccelVec{ 1.0f, -1.0f, 0.0f };
 	const auto read = bistro::decode( std::span<const uint8_t>( wire ).first( *written ), rx );
 	if ( !read || *read != *written || !( rx == tx ) )
@@ -263,8 +266,8 @@ bool test_kitchen_sink_compound_and_errors()
 	tx.f64 = -42.5;
 	tx.u5 = 1.0f;
 	tx.s5 = -1.0f;
-	tx.u24 = 0.5f;
-	tx.s24 = -0.5f;
+	tx.u24 = 5.0f;
+	tx.s24 = -2.5f;
 	tx.raw = { { 0xDEu, 0xADu, 0xBEu, 0xEFu } };
 	tx.mac = { 0x11u, 0x22u, 0x33u, 0x44u };
 	tx.fixed_arr = { 1, 2, 3, 7 };
@@ -357,13 +360,305 @@ bool test_kitchen_sink_compound_and_errors()
 	return true;
 }
 
+bool test_range_fixed_and_qnorm()
+{
+	RangeFixedStruct tx{};
+	tx.offset_u = 17;
+	tx.offset_s = -3;
+	tx.neg_only = -42;
+	tx.temp_c = 23.5f;
+	tx.level = 15.5f;
+	tx.ratio = 0.5f;
+	tx.sym = 0.0f;
+	RangeFixedStruct min_ok{};
+	min_ok.offset_u = 10;
+	min_ok.neg_only = -100;
+	min_ok.level = 10.0f;
+	if ( bistro::encoded_bits( min_ok ) != 4u + 4u + 7u + 9u + 5u + 8u + 8u )
+		return false;
+
+	std::array<uint8_t, bistro::traits<RangeFixedStruct>::max_bytes> wire{};
+	const auto w = bistro::encode( tx, wire );
+	if ( !w || *w != bistro::encoded_size( tx ) )
+		return false;
+
+	RangeFixedStruct rx{};
+	const auto r = bistro::decode( std::span<const uint8_t>( wire ).first( *w ), rx );
+	if ( !r || *r != *w )
+		return false;
+	if ( rx.offset_u != 17 || rx.offset_s != -3 || rx.neg_only != -42 || rx.temp_c != 23.5f ||
+	     rx.level != 15.5f || rx.sym != 0.0f )
+		return false;
+
+	// -0.0f symmetric qnorm encodes cleanly as exact 0
+	tx.sym = -0.0f;
+	const auto wn0 = bistro::encode( tx, wire );
+	if ( !wn0 )
+		return false;
+	RangeFixedStruct rx2{};
+	const auto rn0 = bistro::decode( std::span<const uint8_t>( wire ).first( *wn0 ), rx2 );
+	if ( !rn0 || std::bit_cast<uint32_t>( rx2.sym ) != 0u )
+		return false;
+
+	// Out-of-range int<min, max>, fixed NaN, qnorm NaN / bounds -> OUT_OF_RANGE
+	{
+		RangeFixedStruct bad = tx;
+		bad.offset_u = 9;
+		if ( bistro::encode( bad, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+		bad = tx;
+		bad.neg_only = -9;
+		if ( bistro::encode( bad, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+		bad = tx;
+		bad.temp_c = std::numeric_limits<float>::quiet_NaN();
+		if ( bistro::encode( bad, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+		bad = tx;
+		bad.sym = 2.5f;
+		if ( bistro::encode( bad, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+	}
+
+	// Forbidden -2^(W-1) code on symmetric qnorm8<-2.0, 2.0> must return OUT_OF_RANGE
+	{
+		RangeFixedStruct zero_ok{};
+		zero_ok.offset_u = 10;
+		zero_ok.neg_only = -100;
+		zero_ok.level = 10.0f;
+		std::array<uint8_t, bistro::traits<RangeFixedStruct>::max_bytes> bad_wire{};
+		const auto wz = bistro::encode( zero_ok, bad_wire );
+		if ( !wz )
+			return false;
+		// Last field `sym` occupies bits 37..44 (last 8 bits before 3 padding bits). Put 0x80 at bits 37..44.
+		const size_t total_bits = bistro::encoded_bits( zero_ok );
+		const size_t sym_off = total_bits - 8u;
+		for ( size_t i = 0; i < 8; ++i )
+		{
+			const size_t bp = sym_off + i;
+			bad_wire[bp / 8u] &= static_cast<uint8_t>( ~( 1u << ( bp % 8u ) ) );
+			if ( i == 7u )
+				bad_wire[bp / 8u] |= static_cast<uint8_t>( 1u << ( bp % 8u ) );
+		}
+		RangeFixedStruct out{};
+		const auto res = bistro::decode( std::span<const uint8_t>( bad_wire ).first( *wz ), out );
+		if ( res.has_value() || res.error() != bistro::error::OUT_OF_RANGE )
+			return false;
+	}
+
+	return true;
+}
+
+bool test_flags_text_clamped_truncated_sparse()
+{
+	TextAndClamped tx{};
+	tx.sensor_flags = SensorFlags::ACTIVE | SensorFlags::ERROR;
+	tx.tag_fixed = { 'A', 'B', 'C', 'D' };
+	static_cast<void>( tx.label.assign( "caf\xC3\xA9" ) );
+	tx.trunc_str.assign_truncated( "abcd\xE2\x82\xAC" ); // 4 + 3 = 7 -> "abcd"
+	if ( tx.trunc_str.view() != "abcd" )
+		return false;
+
+	tx.code_fixed = { 'N', 'O', 'D', '1' };
+	static_cast<void>( tx.short_asc.assign( "ok!" ) );
+	static_cast<void>( tx.safe_asc.assign( "caf\xC3\xA9\n" ) ); // 'é' -> '?', '\n' -> '?'
+	tx.safe_trunc_asc.assign_truncated( "a\nb\tc!" ); // truncated to 5 bytes "a\nb\tc" -> "a?b?c" on encode
+	tx.c_u4 = 99u;      // clamps to 15
+	tx.c_s4 = -99;      // clamps to -8
+	tx.c_range = 3;     // clamps to 10
+	tx.c_qnorm = 2.0f;  // clamps to 1.0f
+	tx.c_fixed = 15.0f; // clamps to 10.0f
+	tx.trunc_arr = { { 1, 2, 3 } };
+	tx.trunc_bytes = { { 0xAAu, 0xBBu, 0xCCu } };
+	tx.sparse_u32 = 0x123456u;
+	tx.sparse_arr = { { 1, 2 } };
+	tx.sparse_struct = AccelVec{ -0.5f, 0.0f, 0.5f };
+
+	std::array<uint8_t, bistro::traits<TextAndClamped>::max_bytes> wire{};
+	const auto w = bistro::encode( tx, wire );
+	if ( !w || *w != bistro::encoded_size( tx ) )
+		return false;
+
+	TextAndClamped rx{};
+	const auto r = bistro::decode( std::span<const uint8_t>( wire ).first( *w ), rx );
+	if ( !r || *r != *w )
+		return false;
+	if ( rx.sensor_flags != ( SensorFlags::ACTIVE | SensorFlags::ERROR ) )
+		return false;
+	if ( rx.label.view() != "caf\xC3\xA9" || rx.trunc_str.view() != "abcd" )
+		return false;
+	if ( rx.short_asc.view() != "ok!" || rx.safe_asc.view() != "caf??" || rx.safe_trunc_asc.view() != "a?b?c" )
+		return false;
+	if ( rx.c_u4 != 15u || rx.c_s4 != -8 || rx.c_range != 10u || rx.c_qnorm != 1.0f || rx.c_fixed != 10.0f )
+		return false;
+	if ( rx.sparse_u32 != 0x123456u || rx.sparse_arr.size() != 2 || rx.sparse_struct.x >= 0.0f || rx.sparse_struct.z <= 0.0f )
+		return false;
+
+	// Truncation on raw array / bytes / trunc_str exceeding Max on encode
+	{
+		TextAndClamped tr{};
+		tr.tag_fixed = { 'X', 'X', 'X', 'X' };
+		tr.code_fixed = { 'X', 'X', 'X', 'X' };
+		tr.c_range = 10u;
+		tr.trunc_str.assign_truncated( "12\xE2\x82\xACz" ); // cuts to "12€" (5 bytes <= 6)
+		// Also test trunc_str holding 6 bytes replaced with UTF-8 cut via manual array
+		const std::array<uint8_t, 5> src_arr{ 10, 20, 30, 40, 50 };
+		tr.trunc_arr.assign_truncated( src_arr );
+		if ( tr.trunc_arr.size() != 3 || tr.trunc_arr[2] != 30 )
+			return false;
+	}
+
+	// Sparse all-zero check
+	{
+		TextAndClamped sp{};
+		sp.tag_fixed = { '\0', '\0', '\0', '\0' };
+		sp.code_fixed = { ' ', ' ', ' ', ' ' };
+		sp.c_range = 10u;
+		sp.c_u4 = 0u;
+		sp.sparse_u32 = 0u;
+		const auto ws = bistro::encode( sp, wire );
+		if ( !ws )
+			return false;
+		TextAndClamped sprx{};
+		sprx.sparse_u32 = 999u;
+		if ( !bistro::decode( std::span<const uint8_t>( wire ).first( *ws ), sprx ) || sprx.sparse_u32 != 0u )
+			return false;
+	}
+
+	// Flags invalid bit on encode -> OUT_OF_RANGE
+	{
+		TextAndClamped bf{};
+		bf.sensor_flags = static_cast<SensorFlags>( 1u << 2 ); // bit 2 undefined
+		if ( bistro::encode( bf, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+	}
+
+	// Invalid UTF-8 in bounded string -> OUT_OF_RANGE
+	{
+		TextAndClamped bu{};
+		bu.tag_fixed = { 'A', 'B', 'C', 'D' };
+		bu.code_fixed = { 'A', 'B', 'C', 'D' };
+		static_cast<void>( bu.label.assign( "\xFF\xFE" ) );
+		if ( bistro::encode( bu, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+	}
+
+	// Non-printable ASCII without clamped -> OUT_OF_RANGE
+	{
+		TextAndClamped ba{};
+		ba.tag_fixed = { 'A', 'B', 'C', 'D' };
+		ba.code_fixed = { 'A', 'B', 'C', 'D' };
+		static_cast<void>( ba.short_asc.assign( "hi\n" ) );
+		if ( bistro::encode( ba, wire ).error() != bistro::error::OUT_OF_RANGE )
+			return false;
+	}
+
+	return true;
+}
+
+bool test_reserved_align_and_permissive_decode()
+{
+	// AlignStruct: head(3b) + reserved 2 (2b) + align 8 (3b) + aligned_byte(8b) = 16b (2B)
+	{
+		AlignStruct as{};
+		as.head = 0b101u;
+		as.aligned_byte = 0xC3u;
+		if ( bistro::encoded_bits( as ) != 16 || bistro::encoded_size( as ) != 2 )
+			return false;
+		std::array<uint8_t, 4> wire{};
+		const auto w = bistro::encode( as, wire );
+		if ( !w || *w != 2 || wire[0] != 0x05u || wire[1] != 0xC3u )
+			return false;
+		AlignStruct rx{};
+		const auto r = bistro::decode( std::span<const uint8_t>( wire ).first( *w ), rx );
+		if ( !r || *r != 2 || !( rx == as ) )
+			return false;
+
+		// Non-zero reserved bit (bit 3) -> INVALID_PADDING
+		std::array<uint8_t, 2> bad_res{ 0x0Du, 0xC3u };
+		if ( bistro::decode( bad_res, rx ).error() != bistro::error::INVALID_PADDING )
+			return false;
+
+		// Non-zero align bit (bit 7) -> INVALID_PADDING
+		std::array<uint8_t, 2> bad_aln{ 0x85u, 0xC3u };
+		if ( bistro::decode( bad_aln, rx ).error() != bistro::error::INVALID_PADDING )
+			return false;
+	}
+
+	// AlignMessage bit_pos-aware Mode 0 vs Mode 1 selection:
+	// Case A: a==0, aligned_val!=0, tail!=0 -> Mode 0 = 40b (hdr 1 + b 1 + a 8 = 10 -> align16 pads 6 -> 16 + 16 + 3 + 5 = 40),
+	// Mode 1 = 40b (hdr 1 + mask 3 + b 1 = 5 -> align16 pads 11 -> 16 + 16 + 3 + 5 = 40). Not strictly shorter -> Mode 0!
+	{
+		AlignMessage am{};
+		am.b = true;
+		am.a = 0;
+		am.aligned_val = 0x1234u;
+		am.tail = 17;
+		if ( bistro::encoded_bits( am ) != 40 )
+			return false;
+		std::array<uint8_t, bistro::traits<AlignMessage>::max_bytes> wire{};
+		const auto w = bistro::encode( am, wire );
+		if ( !w || *w != 5 || ( wire[0] & 1u ) != 0u ) // Must pick Mode 0!
+			return false;
+		AlignMessage rx{};
+		const auto r = bistro::decode( std::span<const uint8_t>( wire ).first( *w ), rx );
+		if ( !r || *r != 5 || !( rx == am ) )
+			return false;
+	}
+
+	// Case B: a==0, aligned_val==0, tail==0 -> Mode 1 is 19b (< 40b), picks Mode 1!
+	{
+		AlignMessage am{};
+		am.b = true;
+		std::array<uint8_t, bistro::traits<AlignMessage>::max_bytes> wire{};
+		if ( bistro::encoded_bits( am ) != 19 || bistro::encoded_size( am ) != 3 )
+			return false;
+		const auto w = bistro::encode( am, wire );
+		if ( !w || *w != 3 || ( wire[0] & 1u ) != 1u )
+			return false;
+		AlignMessage rx{};
+		rx.aligned_val = 999u;
+		rx.a = 7;
+		rx.tail = 3;
+		rx.b = false;
+		const auto r = bistro::decode( std::span<const uint8_t>( wire ).first( *w ), rx );
+		if ( !r || *r != 3 || !( rx == am ) )
+			return false;
+	}
+
+	// Permissive Mode 0 decode: BootloaderCommand with param==0 manually encoded in Mode 0 -> still decodes!
+	{
+		// Mode 0: hdr=0 (1b), request_id=5 (6b), failed=false (1b), cmd=VERSION(3) (3b), param=0 (8b) = 19b = 3B
+		bistro::bit_writer bw_buf_unused{ std::span<uint8_t>{} };
+		(void)bw_buf_unused;
+		std::array<uint8_t, 3> manual{};
+		bistro::bit_writer w( manual );
+		static_cast<void>( w.write_bits( 0u, 1 ) );  // hdr=0 (Mode 0)
+		static_cast<void>( w.write_ubits( 5u, 6 ) ); // request_id
+		static_cast<void>( w.write_bool( false ) );  // failed
+		static_cast<void>( w.write_ubits( 3u, 3 ) ); // Command::VERSION
+		static_cast<void>( w.write_ubits( 0u, 8 ) ); // param = 0
+		const auto fin = w.finish();
+		if ( !fin || *fin != 3 )
+			return false;
+		BootloaderCommand rx{};
+		const auto dec = bistro::decode( manual, rx );
+		if ( !dec || *dec != 3 || rx.request_id != 5 || rx.cmd != Command::VERSION || rx.param != 0 )
+			return false;
+	}
+
+	return true;
+}
+
 } // namespace
 
 int main()
 {
 	return ( test_bootloader_golden_bytes() && test_weapon_status_and_quantized_zero() &&
 	         test_unmasked_and_m1_messages() && test_union_packet_and_match() &&
-	         test_empty_and_single_variant() && test_kitchen_sink_compound_and_errors() )
+	         test_empty_and_single_variant() && test_kitchen_sink_compound_and_errors() &&
+	         test_range_fixed_and_qnorm() && test_flags_text_clamped_truncated_sparse() &&
+	         test_reserved_align_and_permissive_decode() )
 	         ? 0
 	         : 1;
 }

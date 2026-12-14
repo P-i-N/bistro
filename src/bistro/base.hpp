@@ -20,19 +20,19 @@ enum class error : uint8_t
 {
 	/// encode: the output span is too short.
 	BUFFER_TOO_SMALL,
-	/// encode/decode: a value is outside its bit-width, normalized range, enum set, or capacity.
+	/// encode/decode: a value is outside its bit-width, normalized range, enum set, flags mask, UTF-8/ASCII rules, or capacity.
 	OUT_OF_RANGE,
 	/// decode: the input span ends before all required bits are read.
 	UNEXPECTED_EOF,
-	/// decode: unused padding bits in the final byte are non-zero.
+	/// decode: unused padding, reserved, or alignment bits are non-zero.
 	INVALID_PADDING,
 	/// decode: an enum bit pattern is not a defined enumerator.
 	INVALID_ENUM,
 	/// decode: a union tag is outside `0..K - 1`.
 	INVALID_TAG,
-	/// decode: a bounded array or bytes length exceeds its maximum bound.
+	/// decode: a bounded array, bytes, string, or ascii length exceeds its maximum bound.
 	INVALID_LENGTH,
-	/// decode: a prefix varint is non-canonical (uses more bytes than required).
+	/// decode: a bounded LEB128 varint is non-canonical (final chunk is zero on multi-chunk encoding).
 	INVALID_VARINT,
 };
 
@@ -129,23 +129,96 @@ namespace detail {
 	return std::bit_cast<float>( sign | ( f_exp << 23 ) | ( frac << 13 ) );
 }
 
-/// Pure-integer IEEE-754 binary32 quantizer for `floor(x * (2^width - 1) + 0.5)` where `abs_bits`
-/// is the bit pattern of a non-negative `float` (`0x00000000..0x3F800000` for `[0.0f, 1.0f]`).
-/// Returns `-1` when `abs_bits > 0x3F800000u` (`> 1.0f`, `Inf`, `NaN`, or negative sign bit set).
-[[nodiscard]] constexpr int32_t quantize_unorm_u( uint32_t abs_bits, uint8_t width ) noexcept
+[[nodiscard]] constexpr bool is_f32_nan( float x ) noexcept
 {
-	if ( abs_bits > 0x3F800000u )
-		return -1;
-	const uint32_t m = ( uint32_t{ 1 } << width ) - 1u;
-	if ( abs_bits == 0x3F800000u )
-		return static_cast<int32_t>( m );
-	const uint32_t exp = abs_bits >> 23;
-	if ( exp <= 101u )
-		return 0; // < 2^-25 => product with (2^24 - 1) is < 0.5
-	const uint32_t sig = 0x800000u | ( abs_bits & 0x7FFFFFu );
-	const uint32_t shift = 150u - exp; // 24..48
-	const uint64_t prod = static_cast<uint64_t>( sig ) * m + ( uint64_t{ 1 } << ( shift - 1u ) );
-	return static_cast<int32_t>( prod >> shift );
+	return ( std::bit_cast<uint32_t>( x ) & 0x7FFFFFFFu ) > 0x7F800000u;
+}
+
+/// Decodes one UTF-8 codepoint starting at `p[i]` and advances `i`. Returns `false` on invalid UTF-8.
+[[nodiscard]] constexpr bool utf8_next_cp( const char* p, size_t len, size_t& i, uint32_t& cp ) noexcept
+{
+	if ( i >= len )
+		return false;
+	const auto b0 = static_cast<uint8_t>( p[i] );
+	if ( b0 <= 0x7Fu )
+	{
+		cp = b0;
+		++i;
+		return true;
+	}
+	if ( b0 >= 0xC2u && b0 <= 0xDFu )
+	{
+		if ( i + 1u >= len )
+			return false;
+		const auto b1 = static_cast<uint8_t>( p[i + 1u] );
+		if ( ( b1 & 0xC0u ) != 0x80u )
+			return false;
+		cp = ( static_cast<uint32_t>( b0 & 0x1Fu ) << 6u ) | static_cast<uint32_t>( b1 & 0x3Fu );
+		i += 2u;
+		return true;
+	}
+	if ( b0 >= 0xE0u && b0 <= 0xEFu )
+	{
+		if ( i + 2u >= len )
+			return false;
+		const auto b1 = static_cast<uint8_t>( p[i + 1u] );
+		const auto b2 = static_cast<uint8_t>( p[i + 2u] );
+		if ( ( b1 & 0xC0u ) != 0x80u || ( b2 & 0xC0u ) != 0x80u )
+			return false;
+		if ( b0 == 0xE0u && b1 < 0xA0u )
+			return false; // overlong
+		if ( b0 == 0xEDu && b1 >= 0xA0u )
+			return false; // UTF-16 surrogate
+		cp = ( static_cast<uint32_t>( b0 & 0x0Fu ) << 12u ) |
+		     ( static_cast<uint32_t>( b1 & 0x3Fu ) << 6u ) |
+		     static_cast<uint32_t>( b2 & 0x3Fu );
+		i += 3u;
+		return true;
+	}
+	if ( b0 >= 0xF0u && b0 <= 0xF4u )
+	{
+		if ( i + 3u >= len )
+			return false;
+		const auto b1 = static_cast<uint8_t>( p[i + 1u] );
+		const auto b2 = static_cast<uint8_t>( p[i + 2u] );
+		const auto b3 = static_cast<uint8_t>( p[i + 3u] );
+		if ( ( b1 & 0xC0u ) != 0x80u || ( b2 & 0xC0u ) != 0x80u || ( b3 & 0xC0u ) != 0x80u )
+			return false;
+		if ( b0 == 0xF0u && b1 < 0x90u )
+			return false; // overlong
+		if ( b0 == 0xF4u && b1 > 0x8Fu )
+			return false; // > U+10FFFF
+		cp = ( static_cast<uint32_t>( b0 & 0x07u ) << 18u ) |
+		     ( static_cast<uint32_t>( b1 & 0x3Fu ) << 12u ) |
+		     ( static_cast<uint32_t>( b2 & 0x3Fu ) << 6u ) |
+		     static_cast<uint32_t>( b3 & 0x3Fu );
+		i += 4u;
+		return true;
+	}
+	return false;
+}
+
+[[nodiscard]] constexpr bool utf8_valid( const char* p, size_t len ) noexcept
+{
+	size_t i = 0;
+	uint32_t cp = 0;
+	while ( i < len )
+	{
+		if ( !utf8_next_cp( p, len, i, cp ) )
+			return false;
+	}
+	return true;
+}
+
+/// Returns the largest byte prefix `<= max_bytes` on a UTF-8 codepoint boundary.
+[[nodiscard]] constexpr size_t utf8_truncate_len( const char* p, size_t len, size_t max_bytes ) noexcept
+{
+	if ( len <= max_bytes )
+		return len;
+	size_t cut = max_bytes;
+	while ( cut > 0u && ( static_cast<uint8_t>( p[cut] ) & 0xC0u ) == 0x80u )
+		--cut;
+	return cut;
 }
 
 } // namespace detail
@@ -244,6 +317,7 @@ template <typename T>
 inline constexpr size_t kMaxPacketBytes = 254u;
 inline constexpr size_t kMaxPacketBits  = kMaxPacketBytes * 8u;
 inline constexpr size_t kMaxFields      = 32u;
+inline constexpr size_t kMaxMembers     = 64u;
 inline constexpr size_t kMaxArrayBound  = 254u;
 
 /// Smallest unsigned integer type that holds counts `0..N` (`uint8_t` for BISTRO v1 bounds `1..254`).
@@ -258,20 +332,27 @@ using count_type_t = std::conditional_t<N <= 255, uint8_t, std::conditional_t<N 
 	return static_cast<size_t>( std::bit_width( n - 1 ) );
 }
 
-/// Returns `k` (`0..7`) where `n = k + 1` is the minimum byte width needed to represent `value`.
-[[nodiscard]] constexpr uint8_t varuint_k( uint64_t value ) noexcept
+[[nodiscard]] constexpr size_t leb128_max_chunks( size_t max_bytes ) noexcept
 {
-	return static_cast<uint8_t>( static_cast<unsigned>( std::bit_width( value | 1ULL ) - 1 ) >> 3u );
+	return max_bytes + 1u;
 }
 
-/// Returns the encoded bit count of a prefix varint (`max_bytes` in `{2, 4, 8}`).
-[[nodiscard]] constexpr size_t varuint_bits( uint64_t value, size_t max_bytes ) noexcept
+[[nodiscard]] constexpr uint8_t leb128_rem_bits( size_t max_bytes ) noexcept
 {
-	size_t k = varuint_k( value );
-	if ( k >= max_bytes )
-		k = max_bytes - 1u;
-	const size_t prefix = ( k + 1u < max_bytes ) ? ( k + 1u ) : ( max_bytes - 1u );
-	return prefix + 8u * ( k + 1u );
+	return static_cast<uint8_t>( max_bytes );
+}
+
+/// Returns the encoded bit count of a Bounded LEB128 varint (`max_bytes` in `{2, 4, 8}`).
+[[nodiscard]] constexpr size_t leb128_bits( uint64_t value, size_t max_bytes ) noexcept
+{
+	const size_t mc = leb128_max_chunks( max_bytes );
+	for ( size_t c = 0; c + 1u < mc; ++c )
+	{
+		if ( value < 0x80u )
+			return ( c + 1u ) * 8u;
+		value >>= 7u;
+	}
+	return ( mc - 1u ) * 8u + leb128_rem_bits( max_bytes );
 }
 
 [[nodiscard]] constexpr uint64_t zigzag_enc_raw( int64_t v, size_t byte_width ) noexcept

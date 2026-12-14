@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
+import struct
 from pathlib import Path
 
 from bistroc import (
@@ -11,14 +13,17 @@ from bistroc import (
     CompiledUnit,
     Decl,
     EnumDecl,
+    FlagsDecl,
     MessageDecl,
     SchemaFile,
     StructDecl,
     TypeRef,
     UnionDecl,
     VARINT_BYTES,
+    format_field_comment,
     max_bytes,
     parse_fixed_prim,
+    parse_qnorm_prim,
     write_if_changed,
 )
 
@@ -77,6 +82,10 @@ export class _BitWriter {
     this._buf = new Uint8Array(initialBytes > 0 ? initialBytes : 16);
     this._bytePos = 0;
     this._bitOff = 0;
+  }
+
+  get bitPos() {
+    return this._bytePos * 8 + this._bitOff;
   }
 
   _ensure(extraBytes) {
@@ -163,6 +172,10 @@ export class _BitReader {
     this._bitOff = 0;
   }
 
+  get bitPos() {
+    return this._bytePos * 8 + this._bitOff;
+  }
+
   readBits(count) {
     if (count === 0) return 0;
     if ((this._bytePos * 8 + this._bitOff) + count > this._nbytes * 8) {
@@ -235,6 +248,28 @@ export function _toBigIntExact(v, label) {
   throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `${label}: ${v}`);
 }
 
+export function _wReserved(w, n) {
+  if (n <= 32) w.writeBits(0, n);
+  else w.writeBitsBig(0n, n);
+}
+
+export function _rReserved(r, n) {
+  const v = n <= 32 ? BigInt(r.readBits(n)) : r.readBitsBig(n);
+  if (v !== 0n) throw new BistroCodecError(BistroErrorCode.INVALID_PADDING);
+}
+
+export function _wAlign(w, a) {
+  const mask = a - 1;
+  const pad = (a - (w.bitPos & mask)) & mask;
+  if (pad > 0) _wReserved(w, pad);
+}
+
+export function _rAlign(r, a) {
+  const mask = a - 1;
+  const pad = (a - (r.bitPos & mask)) & mask;
+  if (pad > 0) _rReserved(r, pad);
+}
+
 export function _wBool(w, v) {
   if (typeof v !== "boolean") {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `bool: ${v}`);
@@ -242,10 +277,17 @@ export function _wBool(w, v) {
   w.writeBits(v ? 1 : 0, 1);
 }
 
-export function _wUbits(w, v, bits) {
+export function _wUbits(w, v, bits, clamped = false) {
   const max = bits === 32 ? 0xFFFFFFFF : ((1 << bits) - 1);
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) {
+  if (typeof v !== "number" || !Number.isInteger(v)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+  }
+  if (v < 0) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    v = 0;
+  } else if (v > max) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    v = max;
   }
   w.writeBits(v >>> 0, bits);
 }
@@ -254,23 +296,35 @@ export function _rUbits(r, bits) {
   return r.readBits(bits);
 }
 
-export function _wUbitsSafe(w, v, bits) {
+export function _wUbitsSafe(w, v, bits, clamped = false) {
   const max = (1n << BigInt(bits)) - 1n;
-  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0 || BigInt(v) > max) {
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
   }
-  w.writeBitsBig(BigInt(v), bits);
+  let bi = BigInt(v);
+  if (bi < 0n) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    bi = 0n;
+  } else if (bi > max) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    bi = max;
+  }
+  w.writeBitsBig(bi, bits);
 }
 
 export function _rUbitsSafe(r, bits) {
   return Number(r.readBitsBig(bits));
 }
 
-export function _wUbitsBig(w, v, bits) {
-  const bi = _toBigIntExact(v, `ubits${bits}`);
+export function _wUbitsBig(w, v, bits, clamped = false) {
+  let bi = _toBigIntExact(v, `ubits${bits}`);
   const max = (1n << BigInt(bits)) - 1n;
-  if (bi < 0n || bi > max) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+  if (bi < 0n) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    bi = 0n;
+  } else if (bi > max) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ubits${bits}: ${v}`);
+    bi = max;
   }
   w.writeBitsBig(bi, bits);
 }
@@ -279,10 +333,17 @@ export function _rUbitsBig(r, bits) {
   return r.readBitsBig(bits);
 }
 
-export function _wSbits(w, v, bits) {
+export function _wSbits(w, v, bits, clamped = false) {
   const half = bits === 32 ? 2147483648 : (1 << (bits - 1));
-  if (typeof v !== "number" || !Number.isInteger(v) || v < -half || v >= half) {
+  if (typeof v !== "number" || !Number.isInteger(v)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+  }
+  if (v < -half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    v = -half;
+  } else if (v >= half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    v = half - 1;
   }
   const mask = bits === 32 ? 0xFFFFFFFF : ((1 << bits) - 1);
   w.writeBits((v & mask) >>> 0, bits);
@@ -295,15 +356,19 @@ export function _rSbits(r, bits) {
   return (raw << shift) >> shift;
 }
 
-export function _wSbitsSafe(w, v, bits) {
+export function _wSbitsSafe(w, v, bits, clamped = false) {
   const bw = BigInt(bits);
   const half = 1n << (bw - 1n);
   if (typeof v !== "number" || !Number.isSafeInteger(v)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
   }
-  const bi = BigInt(v);
-  if (bi < -half || bi >= half) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+  let bi = BigInt(v);
+  if (bi < -half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    bi = -half;
+  } else if (bi >= half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    bi = half - 1n;
   }
   w.writeBitsBig(bi & ((1n << bw) - 1n), bits);
 }
@@ -315,12 +380,16 @@ export function _rSbitsSafe(r, bits) {
   return Number((raw & sign) !== 0n ? raw - (1n << bw) : raw);
 }
 
-export function _wSbitsBig(w, v, bits) {
-  const bi = _toBigIntExact(v, `sbits${bits}`);
+export function _wSbitsBig(w, v, bits, clamped = false) {
+  let bi = _toBigIntExact(v, `sbits${bits}`);
   const bw = BigInt(bits);
   const half = 1n << (bw - 1n);
-  if (bi < -half || bi >= half) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+  if (bi < -half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    bi = -half;
+  } else if (bi >= half) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `sbits${bits}: ${v}`);
+    bi = half - 1n;
   }
   w.writeBitsBig(bi & ((1n << bw) - 1n), bits);
 }
@@ -332,36 +401,125 @@ export function _rSbitsBig(r, bits) {
   return (raw & sign) !== 0n ? raw - (1n << bw) : raw;
 }
 
+export function _isZeroRange(v, lo, hi, clamped) {
+  if (lo > 0 || hi < 0) return false;
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) return false;
+  if (clamped) {
+    if (v < lo) v = lo;
+    else if (v > hi) v = hi;
+  }
+  return v === 0;
+}
+
+export function _isZeroRangeBig(v, lo, hi, clamped) {
+  if (lo > 0n || hi < 0n) return false;
+  let bi;
+  try {
+    bi = _toBigIntExact(v, "range");
+  } catch {
+    return false;
+  }
+  if (clamped) {
+    if (bi < lo) bi = lo;
+    else if (bi > hi) bi = hi;
+  }
+  return bi === 0n;
+}
+
+export function _wRange(w, v, lo, hi, width, clamped) {
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}, ${hi}>: ${v}`);
+  }
+  if (v < lo) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}, ${hi}>: ${v}`);
+    v = lo;
+  } else if (v > hi) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}, ${hi}>: ${v}`);
+    v = hi;
+  }
+  const off = BigInt(v) - BigInt(lo);
+  if (width <= 32) w.writeBits(Number(off), width);
+  else w.writeBitsBig(off, width);
+}
+
+export function _rRange(r, lo, span, width) {
+  const raw = width <= 32 ? r.readBits(width) : Number(r.readBitsBig(width));
+  if (raw > span) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}>: raw=${raw}`);
+  }
+  return lo + raw;
+}
+
+export function _wRangeBig(w, v, lo, hi, width, clamped) {
+  let bi = _toBigIntExact(v, `int<${lo}, ${hi}>`);
+  if (bi < lo) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}, ${hi}>: ${v}`);
+    bi = lo;
+  } else if (bi > hi) {
+    if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}, ${hi}>: ${v}`);
+    bi = hi;
+  }
+  w.writeBitsBig(bi - lo, width);
+}
+
+export function _rRangeBig(r, lo, span, width, safeNum) {
+  const raw = r.readBitsBig(width);
+  if (raw > span) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `int<${lo}>: raw=${raw}`);
+  }
+  const val = lo + raw;
+  return safeNum ? Number(val) : val;
+}
+
+export function _leb128Bits(v, maxB) {
+  let u = typeof v === "bigint" ? v : BigInt(v);
+  for (let c = 0; c < maxB; c++) {
+    if (u < 0x80n) return (c + 1) * 8;
+    u >>= 7n;
+  }
+  return maxB * 9;
+}
+
 export function _wVarUInt(w, v, maxB) {
   const max = maxB === 2 ? 0xFFFF : 0xFFFFFFFF;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `uint${maxB * 8}: ${v}`);
   }
-  const u = v >>> 0;
-  let k = 0;
-  if (maxB === 2) {
-    if (u >= 0x100) k = 1;
-  } else {
-    if (u >= 0x1000000) k = 3;
-    else if (u >= 0x10000) k = 2;
-    else if (u >= 0x100) k = 1;
+  let u = v >>> 0;
+  const mc = maxB === 2 ? 3 : 5;
+  const rem = maxB === 2 ? 2 : 4;
+  for (let c = 0; c + 1 < mc; c++) {
+    if (u < 0x80) {
+      w.writeBits(u, 8);
+      return;
+    }
+    w.writeBits((u & 0x7F) | 0x80, 8);
+    u >>>= 7;
   }
-  const pbits = k + 1 < maxB ? k + 1 : maxB - 1;
-  w.writeBits((1 << k) - 1, pbits);
-  w.writeBits(u, 8 * (k + 1));
+  w.writeBits(u, rem);
 }
 
 export function _rVarUInt(r, maxB) {
-  let k = 0;
-  while (k < maxB - 1) {
-    if (r.readBits(1) === 0) break;
-    k++;
+  const mc = maxB === 2 ? 3 : 5;
+  const rem = maxB === 2 ? 2 : 4;
+  let u = 0;
+  let shift = 0;
+  for (let c = 0; c + 1 < mc; c++) {
+    const b = r.readBits(8);
+    u = (u | ((b & 0x7F) << shift)) >>> 0;
+    if ((b & 0x80) === 0) {
+      if (c > 0 && (b & 0x7F) === 0) {
+        throw new BistroCodecError(BistroErrorCode.INVALID_VARINT);
+      }
+      return u;
+    }
+    shift += 7;
   }
-  const u = r.readBits(8 * (k + 1));
-  if (k > 0 && u < (1 << (8 * k))) {
+  const last = r.readBits(rem);
+  if (last === 0) {
     throw new BistroCodecError(BistroErrorCode.INVALID_VARINT);
   }
-  return u;
+  return (u | (last << shift)) >>> 0;
 }
 
 export function _wVarSInt(w, v, maxB) {
@@ -381,28 +539,40 @@ export function _rVarSInt(r, maxB) {
 }
 
 export function _wVarUInt64(w, v) {
-  const u = _toBigIntExact(v, "uint64");
+  let u = _toBigIntExact(v, "uint64");
   if (u < 0n || u > 0xFFFFFFFFFFFFFFFFn) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `uint64: ${v}`);
   }
-  let k = 0;
-  while (k < 7 && u >= (1n << BigInt(8 * (k + 1)))) k++;
-  const pbits = k < 7 ? k + 1 : 7;
-  w.writeBits((1 << k) - 1, pbits);
-  w.writeBitsBig(u, 8 * (k + 1));
+  for (let c = 0; c < 8; c++) {
+    if (u < 0x80n) {
+      w.writeBits(Number(u), 8);
+      return;
+    }
+    w.writeBits(Number(u & 0x7Fn) | 0x80, 8);
+    u >>= 7n;
+  }
+  w.writeBits(Number(u), 8);
 }
 
 export function _rVarUInt64(r) {
-  let k = 0;
-  while (k < 7) {
-    if (r.readBits(1) === 0) break;
-    k++;
+  let u = 0n;
+  let shift = 0n;
+  for (let c = 0; c < 8; c++) {
+    const b = r.readBits(8);
+    u |= BigInt(b & 0x7F) << shift;
+    if ((b & 0x80) === 0) {
+      if (c > 0 && (b & 0x7F) === 0) {
+        throw new BistroCodecError(BistroErrorCode.INVALID_VARINT);
+      }
+      return u;
+    }
+    shift += 7n;
   }
-  const u = r.readBitsBig(8 * (k + 1));
-  if (k > 0 && u < (1n << BigInt(8 * k))) {
+  const last = r.readBits(8);
+  if (last === 0) {
     throw new BistroCodecError(BistroErrorCode.INVALID_VARINT);
   }
-  return u;
+  return u | (BigInt(last) << shift);
 }
 
 export function _wVarSInt64(w, v) {
@@ -526,68 +696,89 @@ export function _rF64(r) {
   return _fView.getFloat64(0, true);
 }
 
-function _quantizeUnormBits(absBits, width) {
-  if (absBits > 0x3F800000) return -1;
-  const m = (1 << width) - 1;
-  if (absBits === 0x3F800000) return m;
-  const exp = absBits >>> 23;
-  if (exp <= 101) return 0;
-  const sig = 0x800000 | (absBits & 0x7FFFFF);
-  const shift = BigInt(150 - exp);
-  const prod = BigInt(sig) * BigInt(m) + (1n << (shift - 1n));
-  return Number(prod >> shift);
-}
-
-export function _isZeroUnorm(v, bits) {
-  if (typeof v !== "number" || !Number.isFinite(v)) return false;
-  let fb = _f32ToBits(v);
-  if (fb === 0x80000000) fb = 0;
-  return _quantizeUnormBits(fb, bits) === 0;
-}
-
-export function _isZeroSnorm(v, bits) {
-  if (typeof v !== "number" || !Number.isFinite(v)) return false;
-  const fb = _f32ToBits(v);
-  return _quantizeUnormBits((fb & 0x7FFFFFFF) >>> 0, bits - 1) === 0;
-}
-
-export function _wUnorm(w, v, bits) {
-  if (typeof v !== "number" || !Number.isFinite(v)) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `unorm${bits}: ${v}`);
+function _quantizeQNorm(v, minD, spanD, minF, maxF, maxQ, sym, clamped) {
+  if (typeof v !== "number" || Number.isNaN(v)) return null;
+  let x = Math.fround(v);
+  if (x < minF || x > maxF) {
+    if (!clamped) return null;
+    x = x < minF ? minF : maxF;
   }
-  let fb = _f32ToBits(v);
-  if (fb === 0x80000000) fb = 0;
-  const q = _quantizeUnormBits(fb, bits);
-  if (q < 0) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `unorm${bits}: ${v}`);
+  if (sym) {
+    if (x === 0) return 0;
+    let qa = Math.floor((Math.abs(x) / spanD) * maxQ + 0.5);
+    if (qa > maxQ) qa = maxQ;
+    return x < 0 ? -qa : qa;
   }
-  w.writeBits(q >>> 0, bits);
+  const q = Math.floor(((x - minD) / spanD) * maxQ + 0.5);
+  return q > maxQ ? maxQ : q;
 }
 
-export function _rUnorm(r, bits) {
-  return Math.fround(r.readBits(bits) / ((1 << bits) - 1));
+export function _isZeroQNorm(v, minD, spanD, minF, maxF, maxQ, qZero, sym, cbz, clamped) {
+  if (!cbz) return false;
+  const q = _quantizeQNorm(v, minD, spanD, minF, maxF, maxQ, sym, clamped);
+  return q !== null && q === qZero;
 }
 
-export function _wSnorm(w, v, bits) {
-  if (typeof v !== "number" || !Number.isFinite(v)) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `snorm${bits}: ${v}`);
+export function _wQNorm(w, v, width, minD, spanD, minF, maxF, maxQ, sym, clamped) {
+  const q = _quantizeQNorm(v, minD, spanD, minF, maxF, maxQ, sym, clamped);
+  if (q === null) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `qnorm${width}: ${v}`);
   }
-  const fb = _f32ToBits(v);
-  let q = _quantizeUnormBits((fb & 0x7FFFFFFF) >>> 0, bits - 1);
-  if (q < 0) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `snorm${bits}: ${v}`);
-  }
-  if ((fb >>> 31) !== 0) q = -q;
-  const mask = (1 << bits) - 1;
-  w.writeBits((q & mask) >>> 0, bits);
+  const mask = (1 << width) - 1;
+  w.writeBits(sym ? ((q & mask) >>> 0) : (q >>> 0), width);
 }
 
-export function _rSnorm(r, bits) {
-  const q = _rSbits(r, bits);
-  if (q === -(1 << (bits - 1))) {
-    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `snorm${bits}: ${q}`);
+export function _rQNorm(r, width, minD, spanD, minF, maxF, maxQ, sym) {
+  if (sym) {
+    const q = _rSbits(r, width);
+    if (q === -(1 << (width - 1))) {
+      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `qnorm${width}: ${q}`);
+    }
+    if (q === 0) return 0;
+    if (q === maxQ) return maxF;
+    if (q === -maxQ) return minF;
+    return Math.fround((q / maxQ) * spanD);
   }
-  return Math.fround(q / ((1 << (bits - 1)) - 1));
+  const q = r.readBits(width);
+  if (q === 0) return minF;
+  if (q === maxQ) return maxF;
+  return Math.fround(minD + (q / maxQ) * spanD);
+}
+
+function _quantizeFixed(v, minD, stepD, minF, maxF, steps, clamped) {
+  if (typeof v !== "number" || Number.isNaN(v)) return null;
+  let x = Math.fround(v);
+  if (x < minF || x > maxF) {
+    if (!clamped) return null;
+    x = x < minF ? minF : maxF;
+  }
+  const q = Math.floor((x - minD) / stepD + 0.5);
+  return q > steps ? steps : q;
+}
+
+export function _isZeroFixed(v, minD, stepD, minF, maxF, steps, qZero, cbz, clamped) {
+  if (!cbz) return false;
+  const q = _quantizeFixed(v, minD, stepD, minF, maxF, steps, clamped);
+  return q !== null && q === qZero;
+}
+
+export function _wFixed(w, v, width, minD, stepD, minF, maxF, steps, clamped) {
+  const q = _quantizeFixed(v, minD, stepD, minF, maxF, steps, clamped);
+  if (q === null) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `fixed: ${v}`);
+  }
+  w.writeBits(q >>> 0, width);
+}
+
+export function _rFixed(r, width, minD, stepD, minF, maxF, steps, exactZero, qZero) {
+  const q = r.readBits(width);
+  if (q > steps) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `fixed: ${q}`);
+  }
+  if (q === 0) return minF;
+  if (q === steps) return maxF;
+  if (exactZero && q === qZero) return 0;
+  return Math.fround(minD + q * stepD);
 }
 
 const _enumCache = new WeakMap();
@@ -643,6 +834,23 @@ export function _rEnum(r, enumObj, kind, param) {
   return raw;
 }
 
+export function _wFlags(w, v, width, validMask, isBig) {
+  const bi = _toBigIntExact(v, "flags");
+  if (bi < 0n || (bi & ~validMask) !== 0n) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `flags: ${v}`);
+  }
+  if (width <= 32) w.writeBits(Number(bi), width);
+  else w.writeBitsBig(bi, width);
+}
+
+export function _rFlags(r, width, validMask, isBig) {
+  const raw = width <= 32 ? BigInt(r.readBits(width)) : r.readBitsBig(width);
+  if ((raw & ~validMask) !== 0n) {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `flags: ${raw}`);
+  }
+  return isBig ? raw : Number(raw);
+}
+
 export function _isZeroFixedBytes(v, size) {
   if (!(v instanceof Uint8Array) || v.length !== size) return false;
   for (let i = 0; i < size; i++) {
@@ -662,10 +870,11 @@ export function _rFixedBytes(r, size) {
   return r.readBytes(size);
 }
 
-export function _wBytes(w, v, cap, masked) {
+export function _wBytes(w, v, cap, masked, truncated = false) {
   if (!(v instanceof Uint8Array)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `bytes[..${cap}]`);
   }
+  if (truncated && v.length > cap) v = v.subarray(0, cap);
   const n = v.length;
   const min = masked ? 1 : 0;
   if (n < min || n > cap) {
@@ -687,6 +896,113 @@ export function _rBytes(r, cap, masked) {
     throw new BistroCodecError(BistroErrorCode.INVALID_LENGTH, `bytes[..${cap}]: len=${n}`);
   }
   return r.readBytes(n);
+}
+
+const _utf8Enc = new TextEncoder();
+const _utf8Dec = new TextDecoder("utf-8", { fatal: true });
+
+function _checkValidUnicodeStr(s) {
+  if (typeof s !== "string") {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "expected string");
+  }
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      if (i + 1 >= s.length) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "lone surrogate");
+      const lo = s.charCodeAt(i + 1);
+      if (lo < 0xDC00 || lo > 0xDFFF) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "lone surrogate");
+      i++;
+    } else if (c >= 0xDC00 && c <= 0xDFFF) {
+      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "lone surrogate");
+    }
+  }
+}
+
+export function _utf8BytesTrunc(s, cap, truncated) {
+  _checkValidUnicodeStr(s);
+  let b = _utf8Enc.encode(s);
+  if (truncated && b.length > cap) {
+    let cut = cap;
+    while (cut > 0 && (b[cut] & 0xC0) === 0x80) cut--;
+    b = b.subarray(0, cut);
+  }
+  return b;
+}
+
+export function _wString(w, v, cap, masked, isFixed, truncated) {
+  const b = _utf8BytesTrunc(v, cap, truncated && !isFixed);
+  const n = b.length;
+  if (isFixed) {
+    if (n !== cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `string[${cap}]: len=${n}`);
+    w.writeBytes(b);
+    return;
+  }
+  const min = masked ? 1 : 0;
+  if (n < min || n > cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `string[..${cap}]: len=${n}`);
+  const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
+  if (lb > 0) w.writeBits(n - min, lb);
+  w.writeBytes(b);
+}
+
+export function _rString(r, cap, masked, isFixed) {
+  const raw = isFixed ? r.readBytes(cap) : _rBytes(r, cap, masked);
+  try {
+    return _utf8Dec.decode(raw);
+  } catch {
+    throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "invalid UTF-8");
+  }
+}
+
+export function _countCodepoints(s) {
+  _checkValidUnicodeStr(s);
+  let c = 0;
+  for (let i = 0; i < s.length; i++) {
+    const u = s.charCodeAt(i);
+    if (u >= 0xD800 && u <= 0xDBFF) i++;
+    c++;
+  }
+  return c;
+}
+
+export function _wAscii(w, v, cap, masked, isFixed, clamped, truncated) {
+  _checkValidUnicodeStr(v);
+  const cps = Array.from(v);
+  let n = cps.length;
+  if (isFixed) {
+    if (n !== cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[${cap}]: len=${n}`);
+  } else {
+    if (truncated && n > cap) n = cap;
+    const min = masked ? 1 : 0;
+    if (n < min || n > cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[..${cap}]: len=${n}`);
+    const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
+    if (lb > 0) w.writeBits(n - min, lb);
+  }
+  for (let i = 0; i < n; i++) {
+    let cp = cps[i].codePointAt(0);
+    if (cp < 0x20 || cp > 0x7E) {
+      if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `non-printable ascii: ${cp}`);
+      cp = 0x3F;
+    }
+    w.writeBits(cp, 7);
+  }
+}
+
+export function _rAscii(r, cap, masked, isFixed) {
+  let n;
+  if (isFixed) {
+    n = cap;
+  } else {
+    const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
+    n = (lb > 0 ? r.readBits(lb) : 0) + (masked ? 1 : 0);
+    if (n > cap) throw new BistroCodecError(BistroErrorCode.INVALID_LENGTH, `ascii[..${cap}]: len=${n}`);
+  }
+  let out = "";
+  for (let i = 0; i < n; i++) {
+    const cp = r.readBits(7);
+    if (cp < 0x20 || cp > 0x7E) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `invalid ascii byte: ${cp}`);
+    out += String.fromCharCode(cp);
+  }
+  return out;
 }
 '''
 
@@ -716,9 +1032,12 @@ def _int_lit_js(val: int, force_bigint: bool = False) -> str:
 
 def _is_bigint_base(t: TypeRef) -> bool:
     if t.resolved is not None:
-        return isinstance(t.resolved, EnumDecl) and t.resolved.width > 53
+        return isinstance(t.resolved, (EnumDecl, FlagsDecl)) and t.resolved.width > 53
     if t.base in ("uint64", "int64"):
         return True
+    if t.base == "int":
+        assert t.range_min is not None and t.range_max is not None
+        return t.range_min < _JS_SAFE_INT_MIN or t.range_max > _JS_SAFE_INT_MAX
     fp = parse_fixed_prim(t.base)
     return fp is not None and fp[0] in ("ubits", "sbits") and fp[1] > 53
 
@@ -753,6 +1072,8 @@ def _base_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp
         if isinstance(t.resolved, EnumDecl):
             zero_item = next(it for it in t.resolved.items if it.value == 0)
             return f"{ref}.{zero_item.name}"
+        if isinstance(t.resolved, FlagsDecl):
+            return "0n" if t.resolved.width > 53 else "0"
         return f"new {ref}()"
     b = t.base
     if b == "bool":
@@ -769,6 +1090,11 @@ def _field_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], im
         if t.array_kind == "fixed":
             return f"new Uint8Array({t.array_size})"
         return "new Uint8Array(0)"
+    if t.base in ("string", "ascii"):
+        if t.array_kind == "fixed":
+            fill = " " if t.base == "ascii" else "\\0"
+            return f'"{fill}".repeat({t.array_size})'
+        return '""'
     if t.array_kind == "bounded":
         return "[]"
     if t.array_kind == "fixed":
@@ -777,9 +1103,22 @@ def _field_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], im
     return _base_default_js(t, sf, fbd, imp_alias)
 
 
+def _qnorm_args_js(t: TypeRef) -> str:
+    max_q = (1 << (t.qnorm_width - 1)) - 1 if t.qnorm_symmetric else (1 << t.qnorm_width) - 1
+    span_d = t.qnorm_max if t.qnorm_symmetric else (t.qnorm_max - t.qnorm_min)
+    sym = "true" if t.qnorm_symmetric else "false"
+    return f"{t.qnorm_min!r}, {span_d!r}, {t.qnorm_min!r}, {t.qnorm_max!r}, {max_q}, {sym}"
+
+
+def _fixed_args_js(t: TypeRef) -> str:
+    min_f = struct.unpack("<f", struct.pack("<f", t.fixed_min))[0]
+    max_f = struct.unpack("<f", struct.pack("<f", t.fixed_max))[0]
+    return f"{t.fixed_min!r}, {t.fixed_step!r}, {min_f!r}, {max_f!r}, {t.fixed_steps}"
+
+
 def _is_zero_base_js(t: TypeRef, expr: str) -> str:
     if t.resolved is not None:
-        if isinstance(t.resolved, EnumDecl):
+        if isinstance(t.resolved, (EnumDecl, FlagsDecl)):
             if t.resolved.width > 53:
                 return f"({expr} === 0n || {expr} === 0)"
             return f"({expr} === 0)"
@@ -789,29 +1128,50 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
     b = t.base
     if b == "bool":
         return f"({expr} === false)"
+    if b == "ascii":
+        return "false"
     if b == "float16":
         return f"_isZeroF16({expr})"
     if b in ("float", "double"):
         return f"(typeof {expr} === 'number' && {expr} === 0)"
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        cl = "true" if t.clamped else "false"
+        if _is_bigint_base(t) or t.range_width > 53:
+            return f"_isZeroRangeBig({expr}, {t.range_min}n, {t.range_max}n, {cl})"
+        return f"_isZeroRange({expr}, {t.range_min}, {t.range_max}, {cl})"
+    if parse_qnorm_prim(b) is not None:
+        cbz = "true" if (t.qnorm_min <= 0.0 <= t.qnorm_max) else "false"
+        cl = "true" if t.clamped else "false"
+        return f"_isZeroQNorm({expr}, {_qnorm_args_js(t).rsplit(', ', 1)[0]}, {t.qnorm_q_zero}, {'true' if t.qnorm_symmetric else 'false'}, {cbz}, {cl})"
+    if b == "fixed":
+        cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
+        cl = "true" if t.clamped else "false"
+        return f"_isZeroFixed({expr}, {_fixed_args_js(t)}, {t.fixed_q_zero}, {cbz}, {cl})"
     if _is_bigint_base(t):
         return f"({expr} === 0n || {expr} === 0)"
-    fp = parse_fixed_prim(b)
-    if fp:
-        kind, w = fp
-        if kind == "unorm":
-            return f"_isZeroUnorm({expr}, {w})"
-        if kind == "snorm":
-            return f"_isZeroSnorm({expr}, {w})"
     return f"({expr} === 0)"
 
 
 def _is_zero_field_js(t: TypeRef, expr: str) -> str:
+    if t.sparse:
+        return _is_zero_field_js(dataclasses.replace(t, sparse=False), expr)
     if t.optional:
         return f"({expr} === null || {expr} === undefined)"
     if t.base == "bytes":
         if t.array_kind == "fixed":
             return f"_isZeroFixedBytes({expr}, {t.array_size})"
         return f"({expr} instanceof Uint8Array && {expr}.length === 0)"
+    if t.base == "string":
+        if t.array_kind == "fixed":
+            return f"(typeof {expr} === 'string' && {expr} === '\\0'.repeat({t.array_size}))"
+        if t.truncated:
+            return f"(typeof {expr} === 'string' && _utf8BytesTrunc({expr}, {t.array_size}, true).length === 0)"
+        return f"(typeof {expr} === 'string' && {expr}.length === 0)"
+    if t.base == "ascii":
+        if t.array_kind == "fixed":
+            return "false"
+        return f"(typeof {expr} === 'string' && {expr}.length === 0)"
     if t.array_kind == "bounded":
         return f"(Array.isArray({expr}) && {expr}.length === 0)"
     if t.array_kind == "fixed":
@@ -822,17 +1182,133 @@ def _is_zero_field_js(t: TypeRef, expr: str) -> str:
 def _bounded_lb_js(t: TypeRef, masked_var: str | None) -> str:
     l0 = t.length_bits(False)
     l1 = t.length_bits(True)
-    if masked_var is None or l0 == l1:
+    if masked_var is None:
+        return str(l0)
+    if masked_var == "true":
+        return str(l1)
+    if l0 == l1:
         return str(l0)
     return f"({masked_var} ? {l1} : {l0})"
 
 
+def _measure_base_js(t: TypeRef, expr: str, bit_pos_var: str) -> str:
+    if t.resolved is not None:
+        if isinstance(t.resolved, EnumDecl):
+            if t.resolved.is_varint:
+                nb = VARINT_BYTES[t.resolved.base_type]
+                if t.resolved.is_signed:
+                    wbits = nb * 8
+                    if wbits == 64:
+                        return f"_leb128Bits(((BigInt({expr}) << 1n) ^ (BigInt({expr}) >> 63n)) & 0xFFFFFFFFFFFFFFFFn, 8)"
+                    mask = (1 << wbits) - 1
+                    return f"_leb128Bits((({expr} << 1) ^ ({expr} >> 31)) & {mask}, {nb})"
+                return f"_leb128Bits({expr}, {nb})"
+            return str(t.resolved.width)
+        if isinstance(t.resolved, FlagsDecl):
+            return str(t.resolved.width)
+        return f"{expr}._measureBits({bit_pos_var})"
+    b = t.base
+    if b == "bool":
+        return "1"
+    if b == "float16":
+        return "16"
+    if b == "float":
+        return "32"
+    if b == "double":
+        return "64"
+    if b == "int":
+        return str(t.range_width)
+    if b == "fixed":
+        return str(t.fixed_width)
+    if parse_qnorm_prim(b) is not None:
+        return str(t.qnorm_width)
+    if b in VARINT_BYTES:
+        nb = VARINT_BYTES[b]
+        if b.startswith("u"):
+            return f"_leb128Bits({expr}, {nb})"
+        wbits = nb * 8
+        if wbits == 64:
+            return f"_leb128Bits(((BigInt({expr}) << 1n) ^ (BigInt({expr}) >> 63n)) & 0xFFFFFFFFFFFFFFFFn, 8)"
+        mask = (1 << wbits) - 1
+        return f"_leb128Bits(((({expr} << 1) ^ ({expr} >> 31)) & {mask}) >>> 0, {nb})"
+    fp = parse_fixed_prim(b)
+    assert fp is not None
+    return str(fp[1])
+
+
+def _emit_measure_field_js(
+    t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str
+) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if (!({_is_zero_field_js(inner, expr)})) {{")
+        _emit_measure_field_js(inner, expr, "true", lines, ind + "  ", pos_var)
+        lines.append(f"{ind}}}")
+        return
+    if t.optional:
+        inner = dataclasses.replace(t, optional=False)
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if ({expr} !== null && {expr} !== undefined) {{")
+        _emit_measure_field_js(inner, expr, None, lines, ind + "  ", pos_var)
+        lines.append(f"{ind}}}")
+        return
+    if t.base == "bytes":
+        assert t.array_size is not None
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
+        else:
+            lb = _bounded_lb_js(t, masked_var)
+            n_expr = f"Math.min({expr}.length, {t.array_size})" if t.truncated else f"{expr}.length"
+            lines.append(f"{ind}{pos_var} += {lb} + {n_expr} * 8;")
+        return
+    if t.base == "string":
+        assert t.array_size is not None
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
+        else:
+            lb = _bounded_lb_js(t, masked_var)
+            tr = "true" if t.truncated else "false"
+            lines.append(f"{ind}{pos_var} += {lb} + _utf8BytesTrunc({expr}, {t.array_size}, {tr}).length * 8;")
+        return
+    if t.base == "ascii":
+        assert t.array_size is not None
+        if t.array_kind == "fixed":
+            lines.append(f"{ind}{pos_var} += {t.array_size * 7};")
+        else:
+            lb = _bounded_lb_js(t, masked_var)
+            n_expr = f"Math.min(_countCodepoints({expr}), {t.array_size})" if t.truncated else f"_countCodepoints({expr})"
+            lines.append(f"{ind}{pos_var} += {lb} + {n_expr} * 7;")
+        return
+    if t.array_kind == "bounded":
+        assert t.array_size is not None
+        lb = _bounded_lb_js(t, masked_var)
+        lines.append(f"{ind}{pos_var} += {lb};")
+        lim = f"Math.min({expr}.length, {t.array_size})" if t.truncated else f"{expr}.length"
+        lines.append(f"{ind}for (let _i = 0, _n = {lim}; _i < _n; _i++) {{")
+        lines.append(f"{ind}  const _e = {expr}[_i];")
+        lines.append(f"{ind}  {pos_var} += {_measure_base_js(t, '_e', pos_var)};")
+        lines.append(f"{ind}}}")
+        return
+    if t.array_kind == "fixed":
+        lines.append(f"{ind}for (let _i = 0; _i < {t.array_size}; _i++) {{")
+        lines.append(f"{ind}  const _e = {expr}[_i];")
+        lines.append(f"{ind}  {pos_var} += {_measure_base_js(t, '_e', pos_var)};")
+        lines.append(f"{ind}}}")
+        return
+    lines.append(f"{ind}{pos_var} += {_measure_base_js(t, expr, pos_var)};")
+
+
 def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str]) -> str:
+    cl = "true" if t.clamped else "false"
     if t.resolved is not None:
         ref = _ref_js(t.resolved, sf, fbd, imp_alias)
         if isinstance(t.resolved, EnumDecl):
             kind, param = _enum_wire_js(t.resolved)
             return f"_wEnum(w, {expr}, {ref}, {kind!r}, {param});"
+        if isinstance(t.resolved, FlagsDecl):
+            is_big = "true" if t.resolved.width > 53 else "false"
+            return f"_wFlags(w, {expr}, {t.resolved.width}, 0x{t.resolved.valid_mask:X}n, {is_big});"
         return f"if (!({expr} instanceof {ref})) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, '{t.resolved.name}'); {expr}._writeTo(w);"
     b = t.base
     if b == "bool":
@@ -843,6 +1319,15 @@ def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
         return f"_wF32(w, {expr});"
     if b == "double":
         return f"_wF64(w, {expr});"
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        if _is_bigint_base(t) or t.range_width > 53:
+            return f"_wRangeBig(w, {expr}, {t.range_min}n, {t.range_max}n, {t.range_width}, {cl});"
+        return f"_wRange(w, {expr}, {t.range_min}, {t.range_max}, {t.range_width}, {cl});"
+    if parse_qnorm_prim(b) is not None:
+        return f"_wQNorm(w, {expr}, {t.qnorm_width}, {_qnorm_args_js(t)}, {cl});"
+    if b == "fixed":
+        return f"_wFixed(w, {expr}, {t.fixed_width}, {_fixed_args_js(t)}, {cl});"
     if b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         if nb == 8:
@@ -855,19 +1340,15 @@ def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
     kind, w = fp
     if kind == "ubits":
         if w <= 32:
-            return f"_wUbits(w, {expr}, {w});"
+            return f"_wUbits(w, {expr}, {w}, {cl});"
         if w <= 53:
-            return f"_wUbitsSafe(w, {expr}, {w});"
-        return f"_wUbitsBig(w, {expr}, {w});"
-    if kind == "sbits":
-        if w <= 32:
-            return f"_wSbits(w, {expr}, {w});"
-        if w <= 53:
-            return f"_wSbitsSafe(w, {expr}, {w});"
-        return f"_wSbitsBig(w, {expr}, {w});"
-    if kind == "unorm":
-        return f"_wUnorm(w, {expr}, {w});"
-    return f"_wSnorm(w, {expr}, {w});"
+            return f"_wUbitsSafe(w, {expr}, {w}, {cl});"
+        return f"_wUbitsBig(w, {expr}, {w}, {cl});"
+    if w <= 32:
+        return f"_wSbits(w, {expr}, {w}, {cl});"
+    if w <= 53:
+        return f"_wSbitsSafe(w, {expr}, {w}, {cl});"
+    return f"_wSbitsBig(w, {expr}, {w}, {cl});"
 
 
 def _emit_write_field_js(
@@ -880,10 +1361,17 @@ def _emit_write_field_js(
     lines: list[str],
     ind: str,
 ) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        lines.append(f"{ind}if ({_is_zero_field_js(inner, expr)}) {{")
+        lines.append(f"{ind}  w.writeBits(0, 1);")
+        lines.append(f"{ind}}} else {{")
+        lines.append(f"{ind}  w.writeBits(1, 1);")
+        _emit_write_field_js(inner, expr, "true", sf, fbd, imp_alias, lines, ind + "  ")
+        lines.append(f"{ind}}}")
+        return
     if t.optional:
-        inner = TypeRef(
-            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
-        )
+        inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}if ({expr} !== null && {expr} !== undefined) {{")
         lines.append(f"{ind}  w.writeBits(1, 1);")
         _emit_write_field_js(inner, expr, None, sf, fbd, imp_alias, lines, ind + "  ")
@@ -896,16 +1384,33 @@ def _emit_write_field_js(
             lines.append(f"{ind}_wFixedBytes(w, {expr}, {t.array_size});")
         else:
             m_arg = masked_var if masked_var is not None else "false"
-            lines.append(f"{ind}_wBytes(w, {expr}, {t.array_size}, {m_arg});")
+            tr = "true" if t.truncated else "false"
+            lines.append(f"{ind}_wBytes(w, {expr}, {t.array_size}, {m_arg}, {tr});")
+        return
+    if t.base == "string":
+        is_fixed = "true" if t.array_kind == "fixed" else "false"
+        m_arg = masked_var if masked_var is not None else "false"
+        tr = "true" if t.truncated else "false"
+        lines.append(f"{ind}_wString(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {tr});")
+        return
+    if t.base == "ascii":
+        is_fixed = "true" if t.array_kind == "fixed" else "false"
+        m_arg = masked_var if masked_var is not None else "false"
+        cl = "true" if t.clamped else "false"
+        tr = "true" if t.truncated else "false"
+        lines.append(f"{ind}_wAscii(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {cl}, {tr});")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
         lb_e = _bounded_lb_js(t, masked_var)
-        off_e = f"({masked_var} ? 1 : 0)" if masked_var is not None else "0"
+        off_e = "1" if masked_var == "true" else (f"({masked_var} ? 1 : 0)" if masked_var is not None else "0")
         lines.append(f"{ind}{{")
         lines.append(f"{ind}  if (!Array.isArray({expr})) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);")
         lines.append(f"{ind}  const _off = {off_e};")
-        lines.append(f"{ind}  const _len = {expr}.length;")
+        if t.truncated:
+            lines.append(f"{ind}  const _len = {expr}.length > {t.array_size} ? {t.array_size} : {expr}.length;")
+        else:
+            lines.append(f"{ind}  const _len = {expr}.length;")
         lines.append(f"{ind}  if (_len < _off || _len > {t.array_size}) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);")
         lines.append(f"{ind}  const _lb = {lb_e};")
         lines.append(f"{ind}  if (_lb > 0) w.writeBits(_len - _off, _lb);")
@@ -933,6 +1438,9 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
         if isinstance(t.resolved, EnumDecl):
             kind, param = _enum_wire_js(t.resolved)
             return f"_rEnum(r, {ref}, {kind!r}, {param})"
+        if isinstance(t.resolved, FlagsDecl):
+            is_big = "true" if t.resolved.width > 53 else "false"
+            return f"_rFlags(r, {t.resolved.width}, 0x{t.resolved.valid_mask:X}n, {is_big})"
         return f"{ref}._readFrom(r)"
     b = t.base
     if b == "bool":
@@ -943,6 +1451,18 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
         return "_rF32(r)"
     if b == "double":
         return "_rF64(r)"
+    if b == "int":
+        assert t.range_min is not None and t.range_max is not None
+        span = t.range_max - t.range_min
+        if _is_bigint_base(t) or t.range_width > 53:
+            safe_num = "false" if _is_bigint_base(t) else "true"
+            return f"_rRangeBig(r, {t.range_min}n, {span}n, {t.range_width}, {safe_num})"
+        return f"_rRange(r, {t.range_min}, {span}, {t.range_width})"
+    if parse_qnorm_prim(b) is not None:
+        return f"_rQNorm(r, {t.qnorm_width}, {_qnorm_args_js(t)})"
+    if b == "fixed":
+        ex_z = "true" if t.fixed_exact_zero else "false"
+        return f"_rFixed(r, {t.fixed_width}, {_fixed_args_js(t)}, {ex_z}, {t.fixed_q_zero})"
     if b in VARINT_BYTES:
         nb = VARINT_BYTES[b]
         if nb == 8:
@@ -959,15 +1479,11 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
         if w <= 53:
             return f"_rUbitsSafe(r, {w})"
         return f"_rUbitsBig(r, {w})"
-    if kind == "sbits":
-        if w <= 32:
-            return f"_rSbits(r, {w})"
-        if w <= 53:
-            return f"_rSbitsSafe(r, {w})"
-        return f"_rSbitsBig(r, {w})"
-    if kind == "unorm":
-        return f"_rUnorm(r, {w})"
-    return f"_rSnorm(r, {w})"
+    if w <= 32:
+        return f"_rSbits(r, {w})"
+    if w <= 53:
+        return f"_rSbitsSafe(r, {w})"
+    return f"_rSbitsBig(r, {w})"
 
 
 def _emit_read_field_js(
@@ -980,10 +1496,16 @@ def _emit_read_field_js(
     lines: list[str],
     ind: str,
 ) -> None:
+    if t.sparse:
+        inner = dataclasses.replace(t, sparse=False)
+        lines.append(f"{ind}if (r.readBits(1) !== 0) {{")
+        _emit_read_field_js(inner, target, "true", sf, fbd, imp_alias, lines, ind + "  ")
+        lines.append(f"{ind}}} else {{")
+        lines.append(f"{ind}  {target} = {_field_default_js(inner, sf, fbd, imp_alias)};")
+        lines.append(f"{ind}}}")
+        return
     if t.optional:
-        inner = TypeRef(
-            base=t.base, array_kind=t.array_kind, array_size=t.array_size, optional=False, resolved=t.resolved
-        )
+        inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}if (r.readBits(1) !== 0) {{")
         _emit_read_field_js(inner, target, None, sf, fbd, imp_alias, lines, ind + "  ")
         lines.append(f"{ind}}} else {{")
@@ -997,10 +1519,16 @@ def _emit_read_field_js(
             m_arg = masked_var if masked_var is not None else "false"
             lines.append(f"{ind}{target} = _rBytes(r, {t.array_size}, {m_arg});")
         return
+    if t.base in ("string", "ascii"):
+        is_fixed = "true" if t.array_kind == "fixed" else "false"
+        m_arg = masked_var if masked_var is not None else "false"
+        fn = "_rString" if t.base == "string" else "_rAscii"
+        lines.append(f"{ind}{target} = {fn}(r, {t.array_size}, {m_arg}, {is_fixed});")
+        return
     if t.array_kind == "bounded":
         assert t.array_size is not None
         lb_e = _bounded_lb_js(t, masked_var)
-        off_e = f"({masked_var} ? 1 : 0)" if masked_var is not None else "0"
+        off_e = "1" if masked_var == "true" else (f"({masked_var} ? 1 : 0)" if masked_var is not None else "0")
         lines.append(f"{ind}{{")
         lines.append(f"{ind}  const _lb = {lb_e};")
         lines.append(f"{ind}  const _n = (_lb > 0 ? r.readBits(_lb) : 0) + {off_e};")
@@ -1020,6 +1548,37 @@ def _emit_read_field_js(
     lines.append(f"{ind}{target} = {_read_base_js(t, sf, fbd, imp_alias)};")
 
 
+def _emit_measure_member_js(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}{pos_var} += {f.reserved_bits};")
+    elif f.kind == "align":
+        mask = f.align_bits - 1
+        lines.append(f"{ind}{pos_var} += ({f.align_bits} - ({pos_var} & {mask})) & {mask};")
+    else:
+        assert f.type is not None
+        _emit_measure_field_js(f.type, f"this.{f.name}", masked_var, lines, ind, pos_var)
+
+
+def _emit_write_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}_wReserved(w, {f.reserved_bits});")
+    elif f.kind == "align":
+        lines.append(f"{ind}_wAlign(w, {f.align_bits});")
+    else:
+        assert f.type is not None
+        _emit_write_field_js(f.type, f"this.{f.name}", masked_var, sf, fbd, imp_alias, lines, ind)
+
+
+def _emit_read_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str) -> None:
+    if f.kind == "reserved":
+        lines.append(f"{ind}_rReserved(r, {f.reserved_bits});")
+    elif f.kind == "align":
+        lines.append(f"{ind}_rAlign(r, {f.align_bits});")
+    else:
+        assert f.type is not None
+        _emit_read_field_js(f.type, f"obj.{f.name}", masked_var, sf, fbd, imp_alias, lines, ind)
+
+
 def _validate_js_file(sf: SchemaFile) -> None:
     for c in sf.consts:
         _check_js_ident(c.name, "const name", c.loc)
@@ -1028,8 +1587,11 @@ def _validate_js_file(sf: SchemaFile) -> None:
         if isinstance(d, EnumDecl):
             for it in d.items:
                 _check_js_ident(it.name, f"enumerator in {d.fqn}", it.loc)
+        elif isinstance(d, FlagsDecl):
+            for it in d.items:
+                _check_js_ident(it.name, f"flag in {d.fqn}", it.loc)
         elif isinstance(d, (StructDecl, MessageDecl)):
-            for f in d.fields:
+            for f in d.named_fields:
                 _check_js_ident(f.name, f"field in {d.fqn}", f.loc, check_member=True)
         elif isinstance(d, UnionDecl):
             for v in d.variants:
@@ -1056,13 +1618,15 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
         "// Generated by bistroc (BISTRO v1). Do not edit.",
         "import {",
         "  BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
-        "  _isZeroF16, _isZeroFixedBytes, _isZeroSnorm, _isZeroUnorm,",
-        "  _rBytes, _rEnum, _rF16, _rF32, _rF64, _rFixedBytes,",
-        "  _rSbits, _rSbitsBig, _rSbitsSafe, _rSnorm, _rUbits, _rUbitsBig, _rUbitsSafe, _rUnorm,",
-        "  _rVarSInt, _rVarSInt64, _rVarUInt, _rVarUInt64,",
-        "  _wBool, _wBytes, _wEnum, _wF16, _wF32, _wF64, _wFixedBytes,",
-        "  _wSbits, _wSbitsBig, _wSbitsSafe, _wSnorm, _wUbits, _wUbitsBig, _wUbitsSafe, _wUnorm,",
-        "  _wVarSInt, _wVarSInt64, _wVarUInt, _wVarUInt64,",
+        "  _countCodepoints, _isZeroF16, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
+        "  _isZeroRange, _isZeroRangeBig, _leb128Bits,",
+        "  _rAlign, _rAscii, _rBytes, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
+        "  _rQNorm, _rRange, _rRangeBig, _rReserved, _rSbits, _rSbitsBig, _rSbitsSafe, _rString,",
+        "  _rUbits, _rUbitsBig, _rUbitsSafe, _rVarSInt, _rVarSInt64, _rVarUInt, _rVarUInt64,",
+        "  _utf8BytesTrunc,",
+        "  _wAlign, _wAscii, _wBool, _wBytes, _wEnum, _wF16, _wF32, _wF64, _wFixed, _wFixedBytes, _wFlags,",
+        "  _wQNorm, _wRange, _wRangeBig, _wReserved, _wSbits, _wSbitsBig, _wSbitsSafe, _wString,",
+        "  _wUbits, _wUbitsBig, _wUbitsSafe, _wVarSInt, _wVarSInt64, _wVarUInt, _wVarUInt64,",
         f'}} from "{rt_rel}";',
         f'export {{ BistroCodecError, BistroErrorCode }} from "{rt_rel}";',
     ]
@@ -1083,6 +1647,13 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
             for it in d.items:
                 lines.append(f"  {it.name}: {_int_lit_js(it.value, force_bi)},")
             lines += ["});", ""]
+        elif isinstance(d, FlagsDecl):
+            force_bi = d.width > 53
+            lines.append(f"// flags {d.name}: {d.width}b, valid_mask = 0x{d.valid_mask:X}")
+            lines.append(f"export const {d.name} = Object.freeze({{")
+            for it in d.items:
+                lines.append(f"  {it.name}: {_int_lit_js(1 << it.bit, force_bi)}, // bit {it.bit}")
+            lines += ["});", ""]
         elif isinstance(d, (StructDecl, MessageDecl)):
             is_msg = isinstance(d, MessageDecl) and d.mask_bits > 0
             lines += [
@@ -1094,67 +1665,146 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                 "  constructor(init = {}) {",
             ]
             for f in d.fields:
-                df = _field_default_js(f.type, sf, fbd, imp_alias)
-                lines.append(f"    this.{f.name} = init.{f.name} !== undefined ? init.{f.name} : {df};")
+                cmt = format_field_comment(f)
+                if f.kind != "field":
+                    lines.append(f"    // {cmt}")
+                else:
+                    assert f.type is not None
+                    df = _field_default_js(f.type, sf, fbd, imp_alias)
+                    lines.append(f"    this.{f.name} = init.{f.name} !== undefined ? init.{f.name} : {df}; // {cmt}")
             lines += ["  }", ""]
 
             # _isZero
             if not d.can_be_zero:
                 lines.append("  _isZero() { return false; }")
-            elif not d.fields:
+            elif not d.named_fields:
                 lines.append("  _isZero() { return true; }")
             else:
-                cond = " && ".join(_is_zero_field_js(f.type, f"this.{f.name}") for f in d.fields)
+                cond = " && ".join(
+                    _is_zero_field_js(f.type, f"this.{f.name}")  # type: ignore[arg-type]
+                    for f in d.named_fields
+                )
                 lines.append(f"  _isZero() {{ return {cond}; }}")
             lines.append("")
 
-            # _selectMode for maskable messages (M <= 32 -> 32-bit unsigned bitwise ops)
-            if is_msg:
-                assert isinstance(d, MessageDecl)
-                lines.append("  _selectMode() {")
-                lines.append("    let mask = 0;")
-                if d.mask_bits > 1:
-                    lines.append("    let saved = 0;")
+            # _measureBits & _selectMode
+            if not is_msg:
+                lines += [
+                    "  _measureBits(_bitPos = 0) {",
+                    "    const _start = _bitPos;",
+                ]
                 for f in d.fields:
-                    if not f.maskable:
-                        continue
-                    assert f.mask_index is not None
-                    zcond = _is_zero_field_js(f.type, f"this.{f.name}")
-                    if d.mask_bits == 1:
-                        lines.append(f"    if (!({zcond})) mask = 1;")
-                    else:
-                        lines.append(f"    if ({zcond}) {{")
-                        lines.append(f"      saved += {f.zero_bits};")
-                        lines.append("    } else {")
+                    _emit_measure_member_js(f, None, lines, "    ", "_bitPos")
+                lines += ["    return _bitPos - _start;", "  }", ""]
+            else:
+                assert isinstance(d, MessageDecl)
+                mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
+                if d.has_align:
+                    lines += [
+                        "  _measureEndBit(_bitPos, _masked, _eff) {",
+                        f"    _bitPos += 1 + (_masked ? {mask_wire} : 0);",
+                    ]
+                    for f in d.fields:
+                        if not f.maskable:
+                            _emit_measure_member_js(f, None, lines, "    ", "_bitPos")
+                        else:
+                            assert f.mask_index is not None
+                            lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
+                            _emit_measure_member_js(f, "_masked", lines, "      ", "_bitPos")
+                            lines.append("    }")
+                    lines += ["    return _bitPos;", "  }", ""]
+
+                lines += [
+                    "  _selectMode(_startBitPos = 0) {",
+                    "    let mask = 0;",
+                ]
+                if d.has_align:
+                    for f in d.fields:
+                        if not f.maskable:
+                            continue
+                        assert f.mask_index is not None and f.type is not None
+                        lines.append(f"    if (!({_is_zero_field_js(f.type, f'this.{f.name}')})) {{")
                         lines.append(f"      mask = (mask | (1 << {f.mask_index})) >>> 0;")
-                        if f.masked_nonzero_savings:
-                            lines.append(f"      saved += {f.masked_nonzero_savings};")
                         lines.append("    }")
-                if d.mask_bits == 1:
-                    lines.append("    return [mask === 0, mask];")
+                    if d.mask_bits == 1:
+                        lines += [
+                            "    if (mask !== 0) return [false, mask];",
+                            "    return [this._measureEndBit(_startBitPos, true, 0) < this._measureEndBit(_startBitPos, false, 0xFFFFFFFF), 0];",
+                        ]
+                    else:
+                        lines.append(
+                            "    return [this._measureEndBit(_startBitPos, true, mask) < this._measureEndBit(_startBitPos, false, 0xFFFFFFFF), mask];"
+                        )
                 else:
-                    lines.append(f"    return [saved > {d.mask_bits}, mask];")
+                    if d.mask_bits > 1:
+                        lines.append("    let saved = 0;")
+                    for f in d.fields:
+                        if not f.maskable:
+                            continue
+                        assert f.mask_index is not None and f.type is not None
+                        zcond = _is_zero_field_js(f.type, f"this.{f.name}")
+                        if d.mask_bits == 1:
+                            lines.append(f"    if (!({zcond})) mask = 1;")
+                        else:
+                            lines.append(f"    if ({zcond}) {{")
+                            lines.append(f"      saved += {f.zero_bits};")
+                            lines.append("    } else {")
+                            lines.append(f"      mask = (mask | (1 << {f.mask_index})) >>> 0;")
+                            if f.masked_nonzero_savings:
+                                lines.append(f"      saved += {f.masked_nonzero_savings};")
+                            lines.append("    }")
+                    if d.mask_bits == 1:
+                        lines.append("    return [mask === 0, mask];")
+                    else:
+                        lines.append(f"    return [saved > {d.mask_bits}, mask];")
                 lines += ["  }", ""]
+
+                lines += [
+                    "  _measureBits(_bitPos = 0) {",
+                    "    const [_masked, _mask] = this._selectMode(_bitPos);",
+                ]
+                if d.has_align:
+                    lines += [
+                        "    const _eff = _masked ? _mask : 0xFFFFFFFF;",
+                        "    return this._measureEndBit(_bitPos, _masked, _eff) - _bitPos;",
+                        "  }",
+                        "",
+                    ]
+                else:
+                    lines += [
+                        "    const _start = _bitPos;",
+                        f"    _bitPos += 1 + (_masked ? {mask_wire} : 0);",
+                        "    const _eff = _masked ? _mask : 0xFFFFFFFF;",
+                    ]
+                    for f in d.fields:
+                        if not f.maskable:
+                            _emit_measure_member_js(f, None, lines, "    ", "_bitPos")
+                        else:
+                            assert f.mask_index is not None
+                            lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
+                            _emit_measure_member_js(f, "_masked", lines, "      ", "_bitPos")
+                            lines.append("    }")
+                    lines += ["    return _bitPos - _start;", "  }", ""]
 
             # _writeTo
             lines.append("  _writeTo(w) {")
             if not is_msg:
                 for f in d.fields:
-                    _emit_write_field_js(f.type, f"this.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
+                    _emit_write_member_js(f, None, sf, fbd, imp_alias, lines, "    ")
             else:
                 assert isinstance(d, MessageDecl)
-                lines.append("    const [_masked, _mask] = this._selectMode();")
+                lines.append("    const [_masked, _mask] = this._selectMode(w.bitPos);")
                 lines.append("    w.writeBits(_masked ? 1 : 0, 1);")
                 if d.mask_bits > 1:
                     lines.append(f"    if (_masked) w.writeBits(_mask, {d.mask_bits});")
                 lines.append("    const _eff = _masked ? _mask : 0xFFFFFFFF;")
                 for f in d.fields:
                     if not f.maskable:
-                        _emit_write_field_js(f.type, f"this.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
+                        _emit_write_member_js(f, None, sf, fbd, imp_alias, lines, "    ")
                     else:
                         assert f.mask_index is not None
                         lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
-                        _emit_write_field_js(f.type, f"this.{f.name}", "_masked", sf, fbd, imp_alias, lines, "      ")
+                        _emit_write_member_js(f, "_masked", sf, fbd, imp_alias, lines, "      ")
                         lines.append("    }")
             lines += ["  }", ""]
 
@@ -1165,7 +1815,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
             ]
             if not is_msg:
                 for f in d.fields:
-                    _emit_read_field_js(f.type, f"obj.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
+                    _emit_read_member_js(f, None, sf, fbd, imp_alias, lines, "    ")
             else:
                 assert isinstance(d, MessageDecl)
                 lines.append("    const _masked = r.readBits(1) !== 0;")
@@ -1175,11 +1825,11 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                     lines.append(f"    const _eff = _masked ? r.readBits({d.mask_bits}) : 0xFFFFFFFF;")
                 for f in d.fields:
                     if not f.maskable:
-                        _emit_read_field_js(f.type, f"obj.{f.name}", None, sf, fbd, imp_alias, lines, "    ")
+                        _emit_read_member_js(f, None, sf, fbd, imp_alias, lines, "    ")
                     else:
                         assert f.mask_index is not None
                         lines.append(f"    if (((_eff >>> {f.mask_index}) & 1) !== 0) {{")
-                        _emit_read_field_js(f.type, f"obj.{f.name}", "_masked", sf, fbd, imp_alias, lines, "      ")
+                        _emit_read_member_js(f, "_masked", sf, fbd, imp_alias, lines, "      ")
                         lines.append("    }")
             lines += [
                 "    return obj;",
@@ -1231,7 +1881,27 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
                     lines.append(f"  static make_{v.name}() {{ return new {d.name}({d.name}.Tag.{v.name}, null); }}")
                 else:
                     lines.append(f"  static make_{v.name}(value) {{ return new {d.name}({d.name}.Tag.{v.name}, value); }}")
-            lines += ["", "  _writeTo(w) {"]
+            lines += [
+                "",
+                "  _measureBits(_bitPos = 0) {",
+                "    const _start = _bitPos;",
+                f"    _bitPos += {d.tag_bits};",
+                "    switch (this.tag) {",
+            ]
+            for v in d.variants:
+                lines.append(f"      case {d.name}.Tag.{v.name}:")
+                if v.type is not None:
+                    _emit_measure_field_js(v.type, "this.value", None, lines, "        ", "_bitPos")
+                lines.append("        break;")
+            lines += [
+                "      default:",
+                "        throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);",
+                "    }",
+                "    return _bitPos - _start;",
+                "  }",
+                "",
+                "  _writeTo(w) {",
+            ]
             if d.tag_bits > 0:
                 lines.append(
                     f"    if (typeof this.tag !== 'number' || !Number.isInteger(this.tag) || this.tag < 0 || this.tag >= {len(d.variants)})"

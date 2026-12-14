@@ -100,11 +100,11 @@ def main() -> int:
             accel=None,
             battery=0.5,
             ammo=17,
-            flags=1,
+            status_flags=1,
             last_shot_delta=12,
             values=[],
         ).encode()
-        # Near-zero unorm4 (0.01 * 15 = 0.15 < 0.5 -> q == 0) must be zero-suppressed identically across languages!
+        # Near-zero qnorm4 (0.01 * 15 = 0.15 < 0.5 -> q == 0) must be zero-suppressed identically across languages!
         v_weapon_near_zero = cmd.WeaponStatus(
             battery=0.01,
             accel=cb.AccelVec(x=0.0, y=0.0, z=0.0),
@@ -115,7 +115,7 @@ def main() -> int:
             accel=cb.AccelVec(x=-1.0, y=0.0, z=1.0),
             battery=1.0,
             ammo=200,
-            flags=0xCAFE,
+            status_flags=0xCAFE,
             last_shot_delta=65535,
             values=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         ).encode()
@@ -124,7 +124,7 @@ def main() -> int:
             accel=None,
             battery=0.0,
             ammo=0,
-            flags=0,
+            status_flags=0,
             last_shot_delta=0,
             values=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0],
         ).encode()
@@ -146,8 +146,8 @@ def main() -> int:
             f64=-42.5,
             u5=0.5,
             s5=-0.5,
-            u24=0.75,
-            s24=-0.25,
+            u24=5.0,
+            s24=-2.5,
             raw=bytes([0xDE, 0xAD, 0xBE, 0xEF]),
             mac=bytes([0x11, 0x22, 0x33, 0x44]),
             fixed_arr=[1, 2, 3, 7],
@@ -184,6 +184,43 @@ def main() -> int:
             ],
             nz=cmd.NonZeroMessage(required_pkt=cmd.Packet.make_Ping(), tag_id=77),
         ).encode()
+
+        # BISTRO v1 feature vectors: int<>, qnormW<>, fixed<>, flags, string, ascii, sparse/clamped/truncated, reserved, align
+        v_rf = cmd.RangeFixedStruct(
+            offset_u=17, offset_s=-3, neg_only=-42, temp_c=23.5, level=15.5, ratio=0.5, sym=0.0
+        ).encode()
+        v_tc = cmd.TextAndClamped(
+            sensor_flags=cmd.SensorFlags.ACTIVE | cmd.SensorFlags.ERROR,
+            tag_fixed="ABCD",
+            label="café",
+            trunc_str="abcd€",
+            code_fixed="NOD1",
+            short_asc="ok!",
+            safe_asc="café\n",
+            safe_trunc_asc="a\nb\tcdef",
+            c_u4=99,
+            c_s4=-99,
+            c_range=3,
+            c_qnorm=2.0,
+            c_fixed=15.0,
+            trunc_arr=[1, 2, 3, 4, 5],
+            trunc_bytes=b"\xAA\xBB\xCC\xDD",
+            sparse_u32=0x123456,
+            sparse_arr=[1, 2],
+            sparse_struct=cb.AccelVec(x=-0.5, y=0.0, z=0.5),
+        ).encode()
+        v_tc_sparse_zero = cmd.TextAndClamped(
+            tag_fixed="\0\0\0\0",
+            code_fixed="    ",
+            c_range=10,
+            c_fixed=0.0,
+        ).encode()
+        v_as = cmd.AlignStruct(head=5, aligned_byte=0xC3).encode()
+        assert list(v_as) == [0x05, 0xC3]
+        v_am0 = cmd.AlignMessage(b=True, a=0, aligned_val=0x1234, tail=17).encode()
+        assert (v_am0[0] & 1) == 0, "AlignMessage tiebreak must select Mode 0"
+        v_am1 = cmd.AlignMessage(b=True, a=0, aligned_val=0, tail=0).encode()
+        assert (v_am1[0] & 1) == 1, "AlignMessage sparse must select Mode 1"
 
         # Verify float16 reference table for edge cases + full 16-bit bit patterns.
         f16_ref = []
@@ -286,7 +323,7 @@ int main()
 
 	ok &= verify_vector( "weapon_typical",
 		WeaponStatus{{
-			.accel = std::nullopt, .battery = 0.5f, .flags = 1, .last_shot_delta = 12,
+			.accel = std::nullopt, .battery = 0.5f, .status_flags = 1, .last_shot_delta = 12,
 			.shot_counter = 42, .ammo = 17, .values = {{}},
 		}},
 		std::array<uint8_t, {len(v_weapon_typical)}>{{ {hex_array(v_weapon_typical)} }} );
@@ -299,7 +336,7 @@ int main()
 
 	ok &= verify_vector( "weapon_full",
 		WeaponStatus{{
-			.accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .flags = 0xCAFEu, .last_shot_delta = 65535,
+			.accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .status_flags = 0xCAFEu, .last_shot_delta = 65535,
 			.shot_counter = 255, .ammo = 200,
 			.values = {{ {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }} }},
 		}},
@@ -307,7 +344,7 @@ int main()
 
 	ok &= verify_vector( "weapon_opt_a",
 		WeaponStatus{{
-			.accel = std::nullopt, .battery = 0.0f, .flags = 0, .last_shot_delta = 0,
+			.accel = std::nullopt, .battery = 0.0f, .status_flags = 0, .last_shot_delta = 0,
 			.shot_counter = 1, .ammo = 0,
 			.values = {{ {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }} }},
 		}},
@@ -332,8 +369,8 @@ int main()
 	sink.f64 = -42.5;
 	sink.u5 = 0.5f;
 	sink.s5 = -0.5f;
-	sink.u24 = 0.75f;
-	sink.s24 = -0.25f;
+	sink.u24 = 5.0f;
+	sink.s24 = -2.5f;
 	sink.raw = {{ {{ 0xDEu, 0xADu, 0xBEu, 0xEFu }} }};
 	sink.mac = {{ 0x11u, 0x22u, 0x33u, 0x44u }};
 	sink.fixed_arr = {{ 1, 2, 3, 7 }};
@@ -392,6 +429,70 @@ int main()
 	ok &= verify_vector( "compound_arrays",
 		ca,
 		std::array<uint8_t, {len(v_compound)}>{{ {hex_array(v_compound)} }} );
+
+	RangeFixedStruct rf{{}};
+	rf.offset_u = 17;
+	rf.offset_s = -3;
+	rf.neg_only = -42;
+	rf.temp_c = 23.5f;
+	rf.level = 15.5f;
+	rf.ratio = 0.5f;
+	rf.sym = 0.0f;
+	ok &= verify_vector( "range_fixed",
+		rf,
+		std::array<uint8_t, {len(v_rf)}>{{ {hex_array(v_rf)} }} );
+
+	TextAndClamped tc{{}};
+	tc.sensor_flags = SensorFlags::ACTIVE | SensorFlags::ERROR;
+	tc.tag_fixed = {{ 'A', 'B', 'C', 'D' }};
+	(void)tc.label.assign( "caf\\xC3\\xA9" );
+	tc.trunc_str.assign_truncated( "abcd\\xE2\\x82\\xAC" );
+	tc.code_fixed = {{ 'N', 'O', 'D', '1' }};
+	(void)tc.short_asc.assign( "ok!" );
+	(void)tc.safe_asc.assign( "caf\\xC3\\xA9\\n" );
+	(void)tc.safe_trunc_asc.assign( "a\\nb\\tc" );
+	tc.c_u4 = 99u;
+	tc.c_s4 = -99;
+	tc.c_range = 3;
+	tc.c_qnorm = 2.0f;
+	tc.c_fixed = 15.0f;
+	tc.trunc_arr.assign_truncated( std::array<uint8_t, 5>{{ 1, 2, 3, 4, 5 }} );
+	tc.trunc_bytes.assign_truncated( std::array<uint8_t, 4>{{ 0xAAu, 0xBBu, 0xCCu, 0xDDu }} );
+	tc.sparse_u32 = 0x123456u;
+	tc.sparse_arr = {{ {{ 1, 2 }} }};
+	tc.sparse_struct = AccelVec{{ -0.5f, 0.0f, 0.5f }};
+	ok &= verify_vector( "text_clamped",
+		tc,
+		std::array<uint8_t, {len(v_tc)}>{{ {hex_array(v_tc)} }} );
+
+	TextAndClamped tc0{{}};
+	tc0.code_fixed = {{ ' ', ' ', ' ', ' ' }};
+	tc0.c_range = 10;
+	ok &= verify_vector( "text_clamped_sparse_zero",
+		tc0,
+		std::array<uint8_t, {len(v_tc_sparse_zero)}>{{ {hex_array(v_tc_sparse_zero)} }} );
+
+	AlignStruct as{{}};
+	as.head = 5;
+	as.aligned_byte = 0xC3u;
+	ok &= verify_vector( "align_struct",
+		as,
+		std::array<uint8_t, {len(v_as)}>{{ {hex_array(v_as)} }} );
+
+	AlignMessage am0{{}};
+	am0.b = true;
+	am0.a = 0;
+	am0.aligned_val = 0x1234u;
+	am0.tail = 17;
+	ok &= verify_vector( "align_msg_m0",
+		am0,
+		std::array<uint8_t, {len(v_am0)}>{{ {hex_array(v_am0)} }} );
+
+	AlignMessage am1{{}};
+	am1.b = true;
+	ok &= verify_vector( "align_msg_m1",
+		am1,
+		std::array<uint8_t, {len(v_am1)}>{{ {hex_array(v_am1)} }} );
 
 	// Exhaustive 65,536 float16 verification against Python struct("<e")
 	for ( uint32_t i = 0; i < 65536u; ++i )
@@ -553,7 +654,7 @@ internal static class Program
             new byte[] {{ {hex_array_cs(v_boot_zero)} }});
 
         ok &= Verify("weapon_typical",
-            new WeaponStatus {{ ShotCounter = 42, Accel = null, Battery = 0.5f, Ammo = 17, Flags = 1, LastShotDelta = 12 }},
+            new WeaponStatus {{ ShotCounter = 42, Accel = null, Battery = 0.5f, Ammo = 17, StatusFlags = 1, LastShotDelta = 12 }},
             new byte[] {{ {hex_array_cs(v_weapon_typical)} }});
 
         ok &= Verify("weapon_near_zero",
@@ -566,7 +667,7 @@ internal static class Program
             Accel = new AccelVec {{ X = -1.0f, Y = 0.0f, Z = 1.0f }},
             Battery = 1.0f,
             Ammo = 200,
-            Flags = 0xCAFE,
+            StatusFlags = 0xCAFE,
             LastShotDelta = 65535,
         }};
         wf.Values.TrySet(new byte[] {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }});
@@ -585,7 +686,7 @@ internal static class Program
         {{
             S16 = -129, S32 = -100000, U32 = 0x123456u, U64 = 0x0102030405060708UL, S64 = -9876543210123L,
             F16 = (Half)(-3.5f), F32 = 1.25f, F64 = -42.5,
-            U5 = 0.5f, S5 = -0.5f, U24 = 0.75f, S24 = -0.25f,
+            U5 = 0.5f, S5 = -0.5f, U24 = 5.0f, S24 = -2.5f,
             OptArr = default(BistroRepeated<byte, KitchenSink.OptArrBuf>),
             OptPkt = Packet.FromPing(),
             I8 = -128, U1 = 1, U64Fixed = 0xFEEDFACECAFEBEEFUL, S64Fixed = long.MinValue,
@@ -626,6 +727,50 @@ internal static class Program
         ca.Cmds.TryAdd(new BootloaderCommand {{ RequestId = 3, Failed = true, Cmd = Command.Halt, Param = 9 }});
         ca.Cmds.TryAdd(new BootloaderCommand {{ RequestId = 4, Failed = false, Cmd = Command.Nop, Param = 0 }});
         ok &= Verify("compound_arrays", ca, new byte[] {{ {hex_array_cs(v_compound)} }});
+
+        ok &= Verify("range_fixed",
+            new RangeFixedStruct {{ OffsetU = 17, OffsetS = -3, NegOnly = -42, TempC = 23.5f, Level = 15.5f, Ratio = 0.5f, Sym = 0.0f }},
+            new byte[] {{ {hex_array_cs(v_rf)} }});
+
+        var tc = new TextAndClamped
+        {{
+            SensorFlags = SensorFlags.Active | SensorFlags.Error,
+            CU4 = 99,
+            CS4 = -99,
+            CRange = 3,
+            CQnorm = 2.0f,
+            CFixed = 15.0f,
+            SparseU32 = 0x123456u,
+            SparseStruct = new AccelVec {{ X = -0.5f, Y = 0.0f, Z = 0.5f }},
+        }};
+        "ABCD"u8.CopyTo(tc.TagFixed.AsSpan());
+        tc.Label.TrySet("café");
+        tc.TruncStr.TrySetTruncated("abcd€");
+        "NOD1"u8.CopyTo(tc.CodeFixed.AsSpan());
+        tc.ShortAsc.TrySet("ok!");
+        tc.SafeAsc.TrySet("café\\n");
+        tc.SafeTruncAsc.TrySet("a\\nb\\tc");
+        tc.TruncArr.SetTruncated(new byte[] {{ 1, 2, 3, 4, 5 }});
+        tc.TruncBytes.SetTruncated(new byte[] {{ 0xAA, 0xBB, 0xCC, 0xDD }});
+        tc.SparseArr.TryAdd(1);
+        tc.SparseArr.TryAdd(2);
+        ok &= Verify("text_clamped", tc, new byte[] {{ {hex_array_cs(v_tc)} }});
+
+        var tc0 = new TextAndClamped {{ CRange = 10 }};
+        "    "u8.CopyTo(tc0.CodeFixed.AsSpan());
+        ok &= Verify("text_clamped_sparse_zero", tc0, new byte[] {{ {hex_array_cs(v_tc_sparse_zero)} }});
+
+        ok &= Verify("align_struct",
+            new AlignStruct {{ Head = 5, AlignedByte = 0xC3 }},
+            new byte[] {{ {hex_array_cs(v_as)} }});
+
+        ok &= Verify("align_msg_m0",
+            new AlignMessage {{ B = true, A = 0, AlignedVal = 0x1234, Tail = 17 }},
+            new byte[] {{ {hex_array_cs(v_am0)} }});
+
+        ok &= Verify("align_msg_m1",
+            new AlignMessage {{ B = true }},
+            new byte[] {{ {hex_array_cs(v_am1)} }});
 
         if (!ok) return 1;
         Console.WriteLine("wire_compat (C#): all vectors bit-identical");
@@ -677,9 +822,10 @@ internal static class Program
             js_compat.write_text(f'''\
 import assert from "node:assert/strict";
 import {{
-  SCHEMA_HASH, MAX_VALUES, Command, BootloaderCommand, WeaponStatus,
+  SCHEMA_HASH, MAX_VALUES, Command, SensorFlags, BootloaderCommand, WeaponStatus,
   Packet, DuplicateTypes, KitchenSink, NonZeroMessage, UnmaskedMessage,
-  CompoundArrays, BistroCodecError, BistroErrorCode,
+  CompoundArrays, RangeFixedStruct, TextAndClamped, AlignStruct, AlignMessage,
+  BistroCodecError, BistroErrorCode,
 }} from "./commands.bistro.js";
 import {{ MAC_LEN, AccelVec, OneBitStruct }} from "./common.bistro.js";
 import {{ _floatToF16Bits, _f16BitsToFloat }} from "./bistro_runtime.js";
@@ -728,7 +874,7 @@ verify("boot_zero", BootloaderCommand,
   [{hex_array_js(v_boot_zero)}]);
 
 verify("weapon_typical", WeaponStatus,
-  new WeaponStatus({{ shot_counter: 42, accel: null, battery: 0.5, ammo: 17, flags: 1, last_shot_delta: 12, values: [] }}),
+  new WeaponStatus({{ shot_counter: 42, accel: null, battery: 0.5, ammo: 17, status_flags: 1, last_shot_delta: 12, values: [] }}),
   [{hex_array_js(v_weapon_typical)}]);
 
 verify("weapon_near_zero", WeaponStatus,
@@ -742,7 +888,7 @@ verify("weapon_full", WeaponStatus,
     accel: new AccelVec({{ x: -1.0, y: 0.0, z: 1.0 }}),
     battery: 1.0,
     ammo: 200,
-    flags: 0xCAFE,
+    status_flags: 0xCAFE,
     last_shot_delta: 65535,
     values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   }}),
@@ -772,8 +918,8 @@ verify("kitchen_sink", KitchenSink,
     f64: -42.5,
     u5: 0.5,
     s5: -0.5,
-    u24: 0.75,
-    s24: -0.25,
+    u24: 5.0,
+    s24: -2.5,
     raw: new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF]),
     mac: new Uint8Array([0x11, 0x22, 0x33, 0x44]),
     fixed_arr: [1, 2, 3, 7],
@@ -821,6 +967,51 @@ verify("compound_arrays", CompoundArrays,
     nz: new NonZeroMessage({{ required_pkt: Packet.make_Ping(), tag_id: 77 }}),
   }}),
   [{hex_array_js(v_compound)}]);
+
+verify("range_fixed", RangeFixedStruct,
+  new RangeFixedStruct({{
+    offset_u: 17, offset_s: -3, neg_only: -42, temp_c: 23.5, level: 15.5, ratio: 0.5, sym: 0.0,
+  }}),
+  [{hex_array_js(v_rf)}]);
+
+verify("text_clamped", TextAndClamped,
+  new TextAndClamped({{
+    sensor_flags: SensorFlags.ACTIVE | SensorFlags.ERROR,
+    tag_fixed: "ABCD",
+    label: "café",
+    trunc_str: "abcd€",
+    code_fixed: "NOD1",
+    short_asc: "ok!",
+    safe_asc: "café\\n",
+    safe_trunc_asc: "a\\nb\\tcdef",
+    c_u4: 99,
+    c_s4: -99,
+    c_range: 3,
+    c_qnorm: 2.0,
+    c_fixed: 15.0,
+    trunc_arr: [1, 2, 3, 4, 5],
+    trunc_bytes: new Uint8Array([0xAA, 0xBB, 0xCC, 0xDD]),
+    sparse_u32: 0x123456,
+    sparse_arr: [1, 2],
+    sparse_struct: new AccelVec({{ x: -0.5, y: 0.0, z: 0.5 }}),
+  }}),
+  [{hex_array_js(v_tc)}]);
+
+verify("text_clamped_sparse_zero", TextAndClamped,
+  new TextAndClamped({{ tag_fixed: "\\0\\0\\0\\0", code_fixed: "    ", c_range: 10, c_fixed: 0.0 }}),
+  [{hex_array_js(v_tc_sparse_zero)}]);
+
+verify("align_struct", AlignStruct,
+  new AlignStruct({{ head: 5, aligned_byte: 0xC3 }}),
+  [{hex_array_js(v_as)}]);
+
+verify("align_msg_m0", AlignMessage,
+  new AlignMessage({{ b: true, a: 0, aligned_val: 0x1234, tail: 17 }}),
+  [{hex_array_js(v_am0)}]);
+
+verify("align_msg_m1", AlignMessage,
+  new AlignMessage({{ b: true, a: 0, aligned_val: 0, tail: 0 }}),
+  [{hex_array_js(v_am1)}]);
 
 // Strict validation checks
 const ksInf = new KitchenSink({{ f16: 65520.0 }});
@@ -896,7 +1087,7 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
         )
         expect_compile_error(
             "zero_bit_array",
-            'syntax = "bistro1"; package p; struct Empty {} struct S { Empty[4] arr; }',
+            'syntax = "bistro1"; package p; struct Empty {} struct S { Empty arr[4]; }',
             "cannot have 0 wire bits",
         )
         expect_compile_error(
@@ -905,24 +1096,74 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
             "requires a fixed or bounded length",
         )
         expect_compile_error(
+            "bare_string",
+            'syntax = "bistro1"; package p; struct S { string s; }',
+            "requires a fixed or bounded length",
+        )
+        expect_compile_error(
+            "bare_ascii",
+            'syntax = "bistro1"; package p; struct S { ascii a; }',
+            "requires a fixed or bounded length",
+        )
+        expect_compile_error(
+            "old_array_syntax",
+            'syntax = "bistro1"; package p; struct S { uint8[4] a; }',
+            "Array bounds must follow the field name",
+        )
+        expect_compile_error(
+            "bad_align",
+            'syntax = "bistro1"; package p; struct S { align 3; uint8 a; }',
+            "align must be one of 2, 4, 8, 16, 32, 64",
+        )
+        expect_compile_error(
+            "bad_reserved_0",
+            'syntax = "bistro1"; package p; struct S { reserved 0; uint8 a; }',
+            "reserved bit count must be in 1..64",
+        )
+        expect_compile_error(
+            "bad_reserved_65",
+            'syntax = "bistro1"; package p; struct S { reserved 65; }',
+            "reserved bit count must be in 1..64",
+        )
+        expect_compile_error(
+            "optional_and_sparse",
+            'syntax = "bistro1"; package p; struct S { optional sparse uint16 x; }',
+            "'optional' and 'sparse' cannot be combined",
+        )
+        expect_compile_error(
+            "fixed_non_multiple_step",
+            'syntax = "bistro1"; package p; struct S { fixed<0, 10, 3> x; }',
+            "exact integer multiple of step",
+        )
+        expect_compile_error(
+            "flags_dup_bit",
+            'syntax = "bistro1"; package p; flags F : ubits4 { A = 1; B = 1; }',
+            "Duplicate bit index 1",
+        )
+        expect_compile_error(
+            "flags_bit_oob",
+            'syntax = "bistro1"; package p; flags F : ubits4 { A = 4; }',
+            "out of range",
+        )
+        expect_compile_error(
             "bad_const_bound",
-            'syntax = "bistro1"; package p; const BAD = 0; struct S { uint8[BAD] a; }',
+            'syntax = "bistro1"; package p; const BAD = 0; struct S { uint8 a[BAD]; }',
             "Array bound must be in 1..254",
         )
         expect_compile_error(
             "bound_over_254",
-            'syntax = "bistro1"; package p; struct S { bool[255] a; }',
+            'syntax = "bistro1"; package p; struct S { bool a[255]; }',
             "Array bound must be in 1..254",
         )
         expect_compile_error(
             "struct_over_32_fields",
             'syntax = "bistro1"; package p; struct S { ' + " ".join(f"bool f{i};" for i in range(33)) + " }",
-            "has 33 fields (max 32)",
+            "has 33 named fields (max 32)",
         )
         expect_compile_error(
             "message_over_32_fields",
             'syntax = "bistro1"; package p; message M { ' + " ".join(f"uint8 f{i};" for i in range(33)) + " }",
-            "has 33 fields (max 32)",
+            "has 33 named fields (max 32)",
         )
         expect_compile_error(
             "union_over_255_variants",
@@ -931,14 +1172,14 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
         )
         expect_compile_error(
             "packet_over_254_bytes",
-            'syntax = "bistro1"; package p; struct S { bytes[200] a; bytes[55] b; }',
+            'syntax = "bistro1"; package p; struct S { bytes a[200]; bytes b[55]; }',
             "exceeding the 254-byte (2032-bit) packet limit",
         )
         # Verify 255-variant union and exact 254-byte struct ARE accepted
         ok_lim = tmp / "ok_limits.bistro"
         ok_lim.write_text(
             'syntax = "bistro1"; package p;\n'
-            'struct Exact254 { bytes[254] raw; }\n'
+            'struct Exact254 { bytes raw[254]; }\n'
             'union U255 { ' + " ".join(f"V{i};" for i in range(255)) + ' }\n',
             encoding="utf-8",
         )
@@ -956,10 +1197,10 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
         )
         expect_compile_error(
             "transitive_const_import",
-            'syntax = "bistro1"; package a; import "b.bistro"; struct A { uint8[c.CAP] x; }',
+            'syntax = "bistro1"; package a; import "b.bistro"; struct A { uint8 x[c.CAP]; }',
             "missing import 'c.bistro'",
             extra_files={
-                "b.bistro": 'syntax = "bistro1"; package b; import "c.bistro"; struct B { uint8[c.CAP] y; }',
+                "b.bistro": 'syntax = "bistro1"; package b; import "c.bistro"; struct B { uint8 y[c.CAP]; }',
                 "c.bistro": 'syntax = "bistro1"; package c; const CAP = 4;',
             },
         )
@@ -1365,11 +1606,8 @@ struct SingleSignedEnum {
             dec, n = et_mod.AllEnums.decode(wire)
             assert dec == obj and n == len(wire)
 
-        # Non-canonical uint16 varint: prefix=1 (2 bytes), value=200 (< 256) -> 17 bits
-        w_noncanon = et_mod._BitWriter()
-        w_noncanon.write_bits(1, 1)
-        w_noncanon.write_bits(200, 16)
-        noncanon_wire = w_noncanon.finish()
+        # Overlong Bounded LEB128 uint16 varint: [0x80, 0x00] -> INVALID_VARINT
+        noncanon_wire = bytes([0x80, 0x00])
         try:
             et_mod.SingleVarEnum.decode(noncanon_wire)
             raise AssertionError("Expected INVALID_VARINT in Python")

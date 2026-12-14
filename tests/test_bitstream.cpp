@@ -188,29 +188,49 @@ constexpr bool test_ubits_sbits()
 	       *u64 == std::numeric_limits<uint64_t>::max() && read && *read == *written;
 }
 
-constexpr bool test_prefix_varint()
+constexpr bool test_bounded_leb128()
 {
-	// Bit counts match SPEC.md §3.1
-	if ( detail::varuint_bits( 0, 2 ) != 9 || detail::varuint_bits( 255, 2 ) != 9 ||
-	     detail::varuint_bits( 256, 2 ) != 17 || detail::varuint_bits( 65535, 2 ) != 17 )
+	// Bit counts for Bounded LEB128
+	if ( detail::leb128_bits( 0, 2 ) != 8 || detail::leb128_bits( 127, 2 ) != 8 ||
+	     detail::leb128_bits( 128, 2 ) != 16 || detail::leb128_bits( 16383, 2 ) != 16 ||
+	     detail::leb128_bits( 16384, 2 ) != 18 || detail::leb128_bits( 65535, 2 ) != 18 )
 		return false;
-	if ( detail::varuint_bits( 0, 4 ) != 9 || detail::varuint_bits( 0xFFu, 4 ) != 9 ||
-	     detail::varuint_bits( 0x100u, 4 ) != 18 || detail::varuint_bits( 0xFFFFu, 4 ) != 18 ||
-	     detail::varuint_bits( 0x10000u, 4 ) != 27 || detail::varuint_bits( 0xFFFFFFu, 4 ) != 27 ||
-	     detail::varuint_bits( 0x1000000u, 4 ) != 35 || detail::varuint_bits( 0xFFFFFFFFu, 4 ) != 35 )
+	if ( detail::leb128_bits( 0, 4 ) != 8 || detail::leb128_bits( 0x7Fu, 4 ) != 8 ||
+	     detail::leb128_bits( 0x80u, 4 ) != 16 || detail::leb128_bits( 0x3FFFu, 4 ) != 16 ||
+	     detail::leb128_bits( 0x4000u, 4 ) != 24 || detail::leb128_bits( 0x1FFFFFu, 4 ) != 24 ||
+	     detail::leb128_bits( 0x200000u, 4 ) != 32 || detail::leb128_bits( 0x0FFFFFFFu, 4 ) != 32 ||
+	     detail::leb128_bits( 0x10000000u, 4 ) != 36 || detail::leb128_bits( 0xFFFFFFFFu, 4 ) != 36 )
 		return false;
-	if ( detail::varuint_bits( 0, 8 ) != 9 || detail::varuint_bits( 0x00FFFFFFFFFFFFFFULL, 8 ) != 63 ||
-	     detail::varuint_bits( 0x0100000000000000ULL, 8 ) != 71 ||
-	     detail::varuint_bits( std::numeric_limits<uint64_t>::max(), 8 ) != 71 )
+	if ( detail::leb128_bits( 0, 8 ) != 8 || detail::leb128_bits( 0x00FFFFFFFFFFFFFFULL, 8 ) != 64 ||
+	     detail::leb128_bits( 0x0100000000000000ULL, 8 ) != 72 ||
+	     detail::leb128_bits( std::numeric_limits<uint64_t>::max(), 8 ) != 72 )
 		return false;
 
-	// Round-trip boundary values
-	constexpr uint64_t vals[]{
-		0, 1, 255, 256, 65535, 65536, 0xFFFFFFu, 0x1000000u, 0xFFFFFFFFu, 0x100000000ULL, 0xFFFFFFFFFFFFFFFFULL
-	};
-	for ( uint64_t v : vals )
+	// Round-trip boundary values across max_bytes in {2, 4, 8}
+	constexpr uint64_t vals16[]{ 0, 1, 127, 128, 16383, 16384, 65535 };
+	for ( uint64_t v : vals16 )
 	{
-		std::array<uint8_t, 16> buf{};
+		std::array<uint8_t, 4> buf{};
+		bit_writer w( buf );
+		if ( !w.write_varuint( v, 2 ) )
+			return false;
+		const auto written = w.finish();
+		if ( !written )
+			return false;
+		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+		const auto dec = r.read_varuint( 2 );
+		const auto read = r.finish();
+		if ( !dec || *dec != v || !read || *read != *written )
+			return false;
+	}
+
+	constexpr uint64_t vals64[]{
+		0, 1, 127, 128, 16383, 16384, 65535, 0x200000u, 0x10000000u, 0xFFFFFFFFu,
+		0x00FFFFFFFFFFFFFFULL, 0x0100000000000000ULL, 0xFFFFFFFFFFFFFFFFULL
+	};
+	for ( uint64_t v : vals64 )
+	{
+		std::array<uint8_t, 12> buf{};
 		bit_writer w( buf );
 		if ( !w.write_varuint( v, 8 ) )
 			return false;
@@ -224,21 +244,73 @@ constexpr bool test_prefix_varint()
 			return false;
 	}
 
-	// Non-canonical varint must fail with INVALID_VARINT: prefix `1` (2 bytes for uint16) + value `0`
+	// Overlong 2-byte LEB128 for value 0: [0x80, 0x00] -> INVALID_VARINT
 	{
-		std::array<uint8_t, 3> buf{};
-		bit_writer w( buf );
-		if ( !w.write_bits( 1, 1 ) || !w.write_bits( 0, 16 ) )
+		const std::array<uint8_t, 2> overlong{ 0x80u, 0x00u };
+		bit_reader r( overlong );
+		const auto dec = r.read_varuint( 4 );
+		if ( dec.has_value() || dec.error() != error::INVALID_VARINT )
 			return false;
-		const auto written = w.finish();
-		if ( !written )
-			return false;
-		bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	}
+	// Overlong 3-chunk 16-bit LEB128 with final 2 bits == 0: [0x80, 0x80, 0x00] -> INVALID_VARINT
+	{
+		const std::array<uint8_t, 3> overlong3{ 0x80u, 0x80u, 0x00u };
+		bit_reader r( overlong3 );
 		const auto dec = r.read_varuint( 2 );
 		if ( dec.has_value() || dec.error() != error::INVALID_VARINT )
 			return false;
 	}
 
+	return true;
+}
+
+constexpr bool test_reserved_and_align()
+{
+	std::array<uint8_t, 8> buf{};
+	bit_writer w( buf );
+	if ( w.bit_pos() != 0 )
+		return false;
+	if ( !w.write_ubits( 5, 3 ) || w.bit_pos() != 3 )
+		return false;
+	if ( !w.write_reserved( 2 ) || w.bit_pos() != 5 )
+		return false;
+	if ( !w.write_align( 8 ) || w.bit_pos() != 8 )
+		return false;
+	if ( !w.write_ubits( 0xABu, 8 ) || w.bit_pos() != 16 )
+		return false;
+	if ( !w.write_align( 16 ) || w.bit_pos() != 16 ) // already aligned
+		return false;
+	const auto written = w.finish();
+	if ( !written || *written != 2 || buf[0] != 0x05u || buf[1] != 0xABu )
+		return false;
+
+	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
+	const auto v0 = r.read_ubits( 3 );
+	if ( !v0 || *v0 != 5 || !r.read_reserved( 2 ) || !r.read_align( 8 ) || r.bit_pos() != 8 )
+		return false;
+	const auto v1 = r.read_ubits( 8 );
+	if ( !v1 || *v1 != 0xABu || !r.read_align( 16 ) || !r.finish() )
+		return false;
+
+	// Non-zero reserved or alignment bits must return INVALID_PADDING
+	const std::array<uint8_t, 2> bad_res{ 0x0Du, 0x00u }; // bit 3 set (inside reserved 2 at bits 3..4)
+	{
+		bit_reader rr( bad_res );
+		if ( !rr.read_ubits( 3 ) )
+			return false;
+		const auto res = rr.read_reserved( 2 );
+		if ( res.has_value() || res.error() != error::INVALID_PADDING )
+			return false;
+	}
+	const std::array<uint8_t, 2> bad_aln{ 0x85u, 0x00u }; // bit 7 set (inside align 8 padding)
+	{
+		bit_reader ra( bad_aln );
+		if ( !ra.read_ubits( 3 ) || !ra.read_reserved( 2 ) )
+			return false;
+		const auto res = ra.read_align( 8 );
+		if ( res.has_value() || res.error() != error::INVALID_PADDING )
+			return false;
+	}
 	return true;
 }
 
@@ -310,69 +382,24 @@ constexpr bool test_float16()
 	return true;
 }
 
-constexpr bool test_unorm_snorm()
-{
-	std::array<uint8_t, 16> buf{};
-	bit_writer w( buf );
-	if ( !w.write_unorm( 0.0f, 4 ) || !w.write_unorm( 1.0f, 4 ) || !w.write_unorm( 0.5f, 4 ) )
-		return false;
-	if ( !w.write_snorm( -1.0f, 5 ) || !w.write_snorm( 0.0f, 5 ) || !w.write_snorm( 1.0f, 5 ) )
-		return false;
-	if ( w.write_unorm( -0.1f, 4 ).error() != error::OUT_OF_RANGE )
-		return false;
-	if ( w.write_unorm( 1.1f, 4 ).error() != error::OUT_OF_RANGE )
-		return false;
-	if ( w.write_unorm( std::numeric_limits<float>::quiet_NaN(), 4 ).error() != error::OUT_OF_RANGE )
-		return false;
-	if ( w.write_snorm( -1.1f, 5 ).error() != error::OUT_OF_RANGE )
-		return false;
-	if ( w.write_snorm( 1.1f, 5 ).error() != error::OUT_OF_RANGE )
-		return false;
-	if ( w.write_snorm( std::numeric_limits<float>::quiet_NaN(), 5 ).error() != error::OUT_OF_RANGE )
-		return false;
-
-	const auto written = w.finish();
-	if ( !written )
-		return false;
-
-	bit_reader r( std::span<const uint8_t>( buf ).first( *written ) );
-	const auto u0 = r.read_unorm( 4 );
-	const auto u1 = r.read_unorm( 4 );
-	const auto u5 = r.read_unorm( 4 ); // 0.5 * 15 = 7.5 -> round half away from zero -> 8 -> 8/15
-	const auto sn = r.read_snorm( 5 );
-	const auto s0 = r.read_snorm( 5 );
-	const auto sp = r.read_snorm( 5 );
-	const auto fin = r.finish();
-	if ( !u0 || *u0 != 0.0f || !u1 || *u1 != 1.0f || !u5 || *u5 != ( 8.0f / 15.0f ) )
-		return false;
-	if ( !sn || *sn != -1.0f || !s0 || *s0 != 0.0f || !sp || *sp != 1.0f || !fin )
-		return false;
-
-	// Forbidden -2^(W-1) bit pattern in snorm5 (0b10000 = -16) must return OUT_OF_RANGE
-	const std::array<uint8_t, 1> bad_snorm{ 0x10u };
-	bit_reader r2( bad_snorm );
-	const auto bad = r2.read_snorm( 5 );
-	return !bad.has_value() && bad.error() == error::OUT_OF_RANGE;
-}
-
 static_assert( test_ceil_log2() );
 static_assert( test_zigzag() );
 static_assert( test_lsb_bit_packing() );
 static_assert( test_64bit_unaligned() );
 static_assert( test_bulk_bytes() );
 static_assert( test_ubits_sbits() );
-static_assert( test_prefix_varint() );
+static_assert( test_bounded_leb128() );
+static_assert( test_reserved_and_align() );
 static_assert( test_padding_and_eof() );
 static_assert( test_float16() );
-static_assert( test_unorm_snorm() );
 
 } // namespace
 
 int main()
 {
 	return ( test_ceil_log2() && test_zigzag() && test_lsb_bit_packing() && test_64bit_unaligned() &&
-	         test_bulk_bytes() && test_ubits_sbits() && test_prefix_varint() && test_padding_and_eof() &&
-	         test_float16() && test_unorm_snorm() )
+	         test_bulk_bytes() && test_ubits_sbits() && test_bounded_leb128() && test_reserved_and_align() &&
+	         test_padding_and_eof() && test_float16() )
 	         ? 0
 	         : 1;
 }

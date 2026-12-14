@@ -18,7 +18,7 @@ consteval std::array<detail::field_desc, 32> make_mask32_fields()
 {
 	std::array<detail::field_desc, 32> out{};
 	for ( uint16_t i = 0; i < 32; ++i )
-		out[i] = { static_cast<uint8_t>( detail::OP_UBITS | detail::FL_MASKABLE ), 8, 0, 0, detail::pack_offset_esz( i, 1 ) };
+		out[i] = { detail::OP_UBITS, detail::FL_MASKABLE, 8, 0, 0, 1, i };
 	return out;
 }
 
@@ -55,7 +55,7 @@ namespace {
 
 bool test_mask32_message()
 {
-	static_assert( sizeof( detail::field_desc ) == 6 );
+	static_assert( sizeof( detail::field_desc ) == 8 );
 
 	Mask32Msg tx{};
 	tx.f[0] = 0x11u;

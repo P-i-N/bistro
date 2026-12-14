@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import decimal
 import importlib
+import math
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -17,18 +20,34 @@ from typing import Literal, Union
 # AST & Compiled IR
 # ---------------------------------------------------------------------------
 
-PRIMITIVE_FIXED_RE = re.compile(r"^(ubits|sbits|unorm|snorm)(\d+)$")
+PRIMITIVE_FIXED_RE = re.compile(r"^(ubits|sbits)(\d+)$")
+QNORM_RE = re.compile(r"^qnorm(\d+)$")
 VARINT_BYTES: dict[str, int] = {
     "uint16": 2, "int16": 2,
     "uint32": 4, "int32": 4,
     "uint64": 8, "int64": 8,
 }
+LEB128_MAX_CHUNKS: dict[str, int] = {
+    "uint16": 3, "int16": 3,
+    "uint32": 5, "int32": 5,
+    "uint64": 9, "int64": 9,
+}
+LEB128_MAX_BITS: dict[str, int] = {
+    "uint16": 18, "int16": 18,
+    "uint32": 36, "int32": 36,
+    "uint64": 72, "int64": 72,
+}
 FLOAT_BITS: dict[str, int] = {"float16": 16, "float": 32, "double": 64}
 RESERVED_BASES = {
-    "bool", "uint8", "int8", "bytes",
+    "bool", "uint8", "int8", "bytes", "string", "ascii", "int", "fixed",
     *VARINT_BYTES, *FLOAT_BITS,
 }
-KEYWORDS = {"syntax", "package", "import", "const", "enum", "struct", "message", "union", "optional"}
+KEYWORDS = {
+    "syntax", "package", "import", "const", "enum", "flags",
+    "struct", "message", "union", "optional", "sparse", "clamped",
+    "truncated", "reserved", "align",
+}
+VALID_ALIGNMENTS = {2, 4, 8, 16, 32, 64}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,10 +81,44 @@ class TypeRef:
     array_kind: Literal["none", "fixed", "bounded"] = "none"
     array_size: int | None = None
     optional: bool = False
+    sparse: bool = False
+    clamped: bool = False
+    truncated: bool = False
     loc: SourceLoc | None = None
     resolved: Decl | None = None  # populated during semantic pass for named types
     array_bound_ref: str | None = None
     array_bound_loc: SourceLoc | None = None
+
+    # int<min, max>
+    range_min: int | None = None
+    range_max: int | None = None
+    range_min_ref: str | None = None
+    range_max_ref: str | None = None
+    range_min_loc: SourceLoc | None = None
+    range_max_loc: SourceLoc | None = None
+    range_width: int = 0
+    range_signed: bool = False
+
+    # qnormW<min, max>
+    qnorm_width: int = 0
+    qnorm_min: float = 0.0
+    qnorm_max: float = 0.0
+    qnorm_min_bits: int = 0
+    qnorm_max_bits: int = 0
+    qnorm_symmetric: bool = False
+    qnorm_q_zero: int = 0
+
+    # fixed<min, max, step>
+    fixed_min_dec: str = ""
+    fixed_max_dec: str = ""
+    fixed_step_dec: str = ""
+    fixed_min: float = 0.0
+    fixed_max: float = 0.0
+    fixed_step: float = 0.0
+    fixed_steps: int = 0
+    fixed_width: int = 0
+    fixed_exact_zero: bool = False
+    fixed_q_zero: int = 0
 
     @property
     def is_primitive(self) -> bool:
@@ -106,9 +159,8 @@ class EnumDecl:
 
     @property
     def max_bits(self) -> int:
-        if self.base_type in VARINT_BYTES:
-            nb = VARINT_BYTES[self.base_type]
-            return (nb - 1) + nb * 8
+        if self.base_type in LEB128_MAX_BITS:
+            return LEB128_MAX_BITS[self.base_type]
         return self.width
 
     @property
@@ -130,10 +182,41 @@ class EnumDecl:
 
 
 @dataclasses.dataclass
+class FlagsItem:
+    name: str
+    bit: int
+    loc: SourceLoc
+
+
+@dataclasses.dataclass
+class FlagsDecl:
+    name: str
+    fqn: str
+    package: str
+    base_type: str  # normalized: ubits1..64
+    width: int
+    items: list[FlagsItem]
+    loc: SourceLoc
+    valid_mask: int = 0
+    schema_hash: int = 0
+
+    @property
+    def max_bits(self) -> int:
+        return self.width
+
+    @property
+    def canonical_type_sig(self) -> str:
+        return f"u{self.width}"
+
+
+@dataclasses.dataclass
 class Field:
     name: str
-    type: TypeRef
+    type: TypeRef | None
     loc: SourceLoc
+    kind: Literal["field", "reserved", "align"] = "field"
+    reserved_bits: int = 0
+    align_bits: int = 0
     maskable: bool = False
     mask_index: int | None = None
     zero_bits: int = 0
@@ -141,7 +224,9 @@ class Field:
     @property
     def masked_nonzero_savings(self) -> int:
         if (
-            self.maskable
+            self.kind == "field"
+            and self.type is not None
+            and self.maskable
             and self.type.array_kind == "bounded"
             and self.type.array_size is not None
             and (self.type.array_size & (self.type.array_size - 1)) == 0
@@ -160,7 +245,12 @@ class StructDecl:
     max_bits: int = 0
     zero_bits: int = 0
     can_be_zero: bool = True
+    has_align: bool = False
     schema_hash: int = 0
+
+    @property
+    def named_fields(self) -> list[Field]:
+        return [f for f in self.fields if f.kind == "field"]
 
 
 @dataclasses.dataclass
@@ -174,7 +264,12 @@ class MessageDecl:
     zero_bits: int = 0
     mask_bits: int = 0
     can_be_zero: bool = True
+    has_align: bool = False
     schema_hash: int = 0
+
+    @property
+    def named_fields(self) -> list[Field]:
+        return [f for f in self.fields if f.kind == "field"]
 
 
 @dataclasses.dataclass
@@ -193,10 +288,11 @@ class UnionDecl:
     loc: SourceLoc
     tag_bits: int = 0
     max_bits: int = 0
+    has_align: bool = False
     schema_hash: int = 0
 
 
-Decl = Union[EnumDecl, StructDecl, MessageDecl, UnionDecl]
+Decl = Union[EnumDecl, FlagsDecl, StructDecl, MessageDecl, UnionDecl]
 
 
 @dataclasses.dataclass
@@ -237,8 +333,55 @@ def parse_fixed_prim(base: str) -> tuple[str, int] | None:
     return (m.group(1), int(m.group(2))) if m else None
 
 
+def parse_qnorm_prim(base: str) -> int | None:
+    m = QNORM_RE.match(base)
+    return int(m.group(1)) if m else None
+
+
 def is_builtin_base(base: str) -> bool:
-    return base in RESERVED_BASES or parse_fixed_prim(base) is not None
+    return (
+        base in RESERVED_BASES
+        or parse_fixed_prim(base) is not None
+        or parse_qnorm_prim(base) is not None
+    )
+
+
+def f32_round(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", val))[0]
+
+
+def f32_bits_canon(val: float) -> int:
+    if val == 0.0:
+        return 0
+    return struct.unpack("<I", struct.pack("<f", val))[0]
+
+
+def normalize_decimal_str(d: decimal.Decimal) -> str:
+    if d == 0:
+        return "0"
+    s = format(d.normalize(), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s == "-0" else s
+
+
+def int_range_host_spec(lo: int, hi: int) -> tuple[bool, int]:
+    """Return (is_signed, byte_size) for the smallest standard integer holding [lo, hi]."""
+    if lo >= 0:
+        if hi <= 0xFF:
+            return False, 1
+        if hi <= 0xFFFF:
+            return False, 2
+        if hi <= 0xFFFFFFFF:
+            return False, 4
+        return False, 8
+    if lo >= -128 and hi <= 127:
+        return True, 1
+    if lo >= -32768 and hi <= 32767:
+        return True, 2
+    if lo >= -(1 << 31) and hi <= (1 << 31) - 1:
+        return True, 4
+    return True, 8
 
 
 def base_max_bits(t: TypeRef) -> int:
@@ -247,13 +390,20 @@ def base_max_bits(t: TypeRef) -> int:
     b = t.base
     if b == "bool":
         return 1
-    if b == "bytes":
+    if b in ("bytes", "string"):
         return 8
+    if b == "ascii":
+        return 7
+    if b == "int":
+        return t.range_width
+    if b == "fixed":
+        return t.fixed_width
+    if parse_qnorm_prim(b) is not None:
+        return t.qnorm_width
     if b in FLOAT_BITS:
         return FLOAT_BITS[b]
-    if b in VARINT_BYTES:
-        nb = VARINT_BYTES[b]
-        return (nb - 1) + nb * 8  # prefix (B-1) + payload (8*B)
+    if b in LEB128_MAX_BITS:
+        return LEB128_MAX_BITS[b]
     fp = parse_fixed_prim(b)
     if fp:
         return fp[1]
@@ -267,28 +417,40 @@ def type_max_bits(t: TypeRef) -> int:
         bits = t.array_size * elem
     elif t.array_kind == "bounded":
         assert t.array_size is not None
-        bits = t.length_bits(False) + t.array_size * elem
+        bits = t.length_bits(t.sparse) + t.array_size * elem
     else:
         bits = elem
-    return bits + (1 if t.optional else 0)
+    if t.optional or t.sparse:
+        bits += 1
+    return bits
 
 
 def base_zero_bits(t: TypeRef) -> int:
     if t.resolved is not None:
         if isinstance(t.resolved, EnumDecl):
-            return 9 if t.resolved.is_varint else t.resolved.width
+            return 8 if t.resolved.is_varint else t.resolved.width
+        if isinstance(t.resolved, FlagsDecl):
+            return t.resolved.width
         if isinstance(t.resolved, (StructDecl, MessageDecl)):
             return t.resolved.zero_bits
         return 0
     b = t.base
     if b == "bool":
         return 1
-    if b == "bytes":
+    if b in ("bytes", "string"):
         return 8
+    if b == "ascii":
+        return 7
+    if b == "int":
+        return t.range_width
+    if b == "fixed":
+        return t.fixed_width
+    if parse_qnorm_prim(b) is not None:
+        return t.qnorm_width
     if b in FLOAT_BITS:
         return FLOAT_BITS[b]
     if b in VARINT_BYTES:
-        return 9
+        return 8
     fp = parse_fixed_prim(b)
     if fp:
         return fp[1]
@@ -296,7 +458,7 @@ def base_zero_bits(t: TypeRef) -> int:
 
 
 def type_zero_bits(t: TypeRef) -> int:
-    if t.optional:
+    if t.optional or t.sparse:
         return 1
     if t.array_kind == "bounded":
         return t.length_bits(False)
@@ -307,8 +469,56 @@ def type_zero_bits(t: TypeRef) -> int:
     return elem
 
 
+def type_has_align(t: TypeRef) -> bool:
+    if t.resolved is not None and isinstance(t.resolved, (StructDecl, MessageDecl, UnionDecl)):
+        return t.resolved.has_align
+    return False
+
+
 def max_bytes(bits: int) -> int:
     return (bits + 7) // 8
+
+
+def format_field_comment(f: Field) -> str:
+    """Return a concise, informative wire comment for generated code."""
+    if f.kind == "reserved":
+        return f"reserved {f.reserved_bits}b (zero padding)"
+    if f.kind == "align":
+        return f"align {f.align_bits}b (0..{f.align_bits - 1}b zero padding)"
+    assert f.type is not None
+    t = f.type
+    parts: list[str] = []
+    if t.base == "int":
+        parts.append(f"{t.range_width}b, int<{t.range_min}, {t.range_max}>")
+    elif t.base == "fixed":
+        parts.append(
+            f"{t.fixed_width}b, fixed<{t.fixed_min_dec}, {t.fixed_max_dec}, {t.fixed_step_dec}>"
+        )
+    elif parse_qnorm_prim(t.base) is not None:
+        sym = "sym" if t.qnorm_symmetric else "asym"
+        parts.append(f"{t.qnorm_width}b, {t.base}<{t.qnorm_min:g}, {t.qnorm_max:g}> ({sym})")
+    elif t.base in LEB128_MAX_BITS:
+        parts.append(f"8..{LEB128_MAX_BITS[t.base]}b LEB128")
+    elif t.base == "ascii":
+        parts.append("7b/char ASCII (0x20..0x7E)")
+    elif t.base == "string":
+        parts.append("8b/byte UTF-8")
+    else:
+        max_b = type_max_bits(t)
+        if t.array_kind == "none" and not t.optional and not t.sparse:
+            parts.append(f"{max_b}b")
+        else:
+            parts.append(f"max {max_b}b")
+    if t.array_kind == "fixed":
+        parts.append(f"[{t.array_size}]")
+    elif t.array_kind == "bounded":
+        parts.append(f"[..{t.array_size}] ({t.length_bits(t.sparse)}b len, max {type_max_bits(t)}b)")
+    mods = [m for m, on in (("optional", t.optional), ("sparse", t.sparse), ("clamped", t.clamped), ("truncated", t.truncated)) if on]
+    if mods:
+        parts.append(", ".join(mods))
+    if f.maskable:
+        parts.append("maskable")
+    return "wire: " + " | ".join(parts)
 
 
 def fnv1a_32(data: bytes) -> int:
@@ -380,7 +590,7 @@ def tokenize(text: str, path: Path) -> list[Token]:
             tokens.append(Token("DOTDOT", "..", SourceLoc(path, line, col)))
             i += 2
             col += 2
-        elif ch in ";.:={}[]-":
+        elif ch in ";.:={}[]-<>,":
             tokens.append(Token(ch, ch, SourceLoc(path, line, col)))
             i += 1
             col += 1
@@ -406,6 +616,7 @@ def tokenize(text: str, path: Path) -> list[Token]:
         elif ch.isdigit():
             start_loc = SourceLoc(path, line, col)
             j = i
+            is_float = False
             if ch == "0" and i + 1 < n and text[i + 1] in "xX":
                 j += 2
                 while j < n and text[j] in "0123456789abcdefABCDEF_":
@@ -413,8 +624,22 @@ def tokenize(text: str, path: Path) -> list[Token]:
             else:
                 while j < n and (text[j].isdigit() or text[j] == "_"):
                     j += 1
+                if j + 1 < n and text[j] == "." and text[j + 1].isdigit():
+                    is_float = True
+                    j += 1
+                    while j < n and (text[j].isdigit() or text[j] == "_"):
+                        j += 1
+                if j < n and text[j] in "eE":
+                    k = j + 1
+                    if k < n and text[k] in "+-":
+                        k += 1
+                    if k < n and text[k].isdigit():
+                        is_float = True
+                        j = k
+                        while j < n and (text[j].isdigit() or text[j] == "_"):
+                            j += 1
             val = text[i:j]
-            tokens.append(Token("INT", val, start_loc))
+            tokens.append(Token("FLOAT" if is_float else "INT", val, start_loc))
             col += j - i
             i = j
         elif ch.isalpha() or ch == "_":
@@ -476,6 +701,25 @@ class Parser:
         val, tok_loc = self.parse_uint()
         return (-val if neg else val), (loc if neg else tok_loc)
 
+    def parse_decimal_number(self) -> tuple[decimal.Decimal, SourceLoc]:
+        neg = False
+        loc = self.peek().loc
+        if self.peek().kind == "-":
+            self.advance()
+            neg = True
+        tok = self.peek()
+        if tok.kind not in ("INT", "FLOAT"):
+            raise BistroError(f"Expected number, got {tok.kind} ({tok.value!r})", tok.loc)
+        self.advance()
+        raw = tok.value.replace("_", "")
+        if tok.kind == "INT" and raw.lower().startswith("0x"):
+            raise BistroError(f"Hex integer {tok.value!r} not allowed as numeric parameter here", tok.loc)
+        try:
+            d = decimal.Decimal(raw)
+        except decimal.InvalidOperation as e:
+            raise BistroError(f"Invalid numeric literal {tok.value!r}", tok.loc) from e
+        return (-d if neg else d), (loc if neg else tok.loc)
+
     def parse_qual_ident(self) -> tuple[str, SourceLoc]:
         first = self.expect("IDENT")
         parts = [first.value]
@@ -522,6 +766,8 @@ class Parser:
                 consts.append(self.parse_const(pkg))
             elif tok.kind == "IDENT" and tok.value == "enum":
                 decls.append(self.parse_enum(pkg))
+            elif tok.kind == "IDENT" and tok.value == "flags":
+                decls.append(self.parse_flags(pkg))
             elif tok.kind == "IDENT" and tok.value == "struct":
                 decls.append(self.parse_struct(pkg))
             elif tok.kind == "IDENT" and tok.value == "message":
@@ -593,50 +839,197 @@ class Parser:
             name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items, loc=kw.loc
         )
 
-    def parse_type(self, allow_optional: bool = True) -> TypeRef:
-        opt = False
-        loc = self.peek().loc
-        if allow_optional and self.peek().kind == "IDENT" and self.peek().value == "optional":
-            self.advance()
-            opt = True
-            if self.peek().kind == "IDENT" and self.peek().value == "optional":
-                raise BistroError("Nested 'optional' is not allowed", self.peek().loc)
-
-        base, base_loc = self.parse_qual_ident()
-        if not opt:
-            loc = base_loc
-
-        array_kind: Literal["none", "fixed", "bounded"] = "none"
-        array_size: int | None = None
-        bound_ref: str | None = None
-        bound_loc: SourceLoc | None = None
-        if self.peek().kind == "[":
-            self.advance()
-            if self.peek().kind == "DOTDOT":
-                self.advance()
-                array_kind = "bounded"
+    def parse_flags(self, pkg: str) -> FlagsDecl:
+        kw = self.expect("IDENT", "flags")
+        name = self._expect_decl_name("flags")
+        self.expect(":")
+        w_tok = self.expect("IDENT")
+        raw_base = w_tok.value
+        if raw_base == "uint8":
+            base_type, width = "ubits8", 8
+        else:
+            fp = parse_fixed_prim(raw_base)
+            if fp and fp[0] == "ubits" and 1 <= fp[1] <= 64:
+                base_type, width = raw_base, fp[1]
             else:
-                array_kind = "fixed"
-            array_size, bound_ref, bound_loc = self.parse_bound()
-            self.expect("]")
-
-        return TypeRef(
-            base=base,
-            array_kind=array_kind,
-            array_size=array_size,
-            optional=opt,
-            loc=loc,
-            array_bound_ref=bound_ref,
-            array_bound_loc=bound_loc,
+                raise BistroError(
+                    f"Flags underlying type must be ubits1..ubits64 or uint8, got {raw_base!r}",
+                    w_tok.loc,
+                )
+        self.expect("{")
+        items: list[FlagsItem] = []
+        while self.peek().kind != "}":
+            it_tok = self.expect("IDENT")
+            if it_tok.value in KEYWORDS:
+                raise BistroError(f"Flag name {it_tok.value!r} is a reserved keyword", it_tok.loc)
+            self.expect("=")
+            bit_val, _ = self.parse_int()
+            self.expect(";")
+            items.append(FlagsItem(name=it_tok.value, bit=bit_val, loc=it_tok.loc))
+        self.expect("}")
+        return FlagsDecl(
+            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items, loc=kw.loc
         )
 
-    def parse_field(self) -> Field:
-        t = self.parse_type(allow_optional=True)
+    def parse_type(self, allow_sparse: bool = True) -> TypeRef:
+        mods: set[str] = set()
+        loc = self.peek().loc
+        valid_mods = {"optional", "clamped", "truncated"}
+        if allow_sparse:
+            valid_mods.add("sparse")
+
+        while self.peek().kind == "IDENT" and self.peek().value in {"optional", "sparse", "clamped", "truncated"}:
+            m_tok = self.advance()
+            if m_tok.value == "sparse" and not allow_sparse:
+                raise BistroError("'sparse' modifier is not allowed on union variants", m_tok.loc)
+            if m_tok.value in mods:
+                raise BistroError(f"Duplicate modifier {m_tok.value!r}", m_tok.loc)
+            mods.add(m_tok.value)
+
+        if "optional" in mods and "sparse" in mods:
+            raise BistroError("'optional' and 'sparse' cannot be combined on the same field", loc)
+
+        base, base_loc = self.parse_qual_ident()
+        if not mods:
+            loc = base_loc
+
+        t = TypeRef(
+            base=base,
+            optional=("optional" in mods),
+            sparse=("sparse" in mods),
+            clamped=("clamped" in mods),
+            truncated=("truncated" in mods),
+            loc=loc,
+        )
+
+        if base == "int":
+            self.expect("<")
+            rmin, rmin_ref, rmin_loc = self.parse_bound()
+            self.expect(",")
+            rmax, rmax_ref, rmax_loc = self.parse_bound()
+            self.expect(">")
+            t.range_min = rmin
+            t.range_max = rmax
+            t.range_min_ref = rmin_ref
+            t.range_max_ref = rmax_ref
+            t.range_min_loc = rmin_loc
+            t.range_max_loc = rmax_loc
+        elif parse_qnorm_prim(base) is not None:
+            w = parse_qnorm_prim(base)
+            assert w is not None
+            if not (2 <= w <= 24):
+                raise BistroError(f"Invalid bit width in {base!r} (allowed qnorm2..qnorm24)", base_loc)
+            self.expect("<")
+            dmin, dmin_loc = self.parse_decimal_number()
+            self.expect(",")
+            dmax, dmax_loc = self.parse_decimal_number()
+            self.expect(">")
+            min_f = f32_round(float(dmin))
+            max_f = f32_round(float(dmax))
+            if not (math.isfinite(min_f) and math.isfinite(max_f)):
+                raise BistroError(f"qnorm bounds must be finite float32 values", dmin_loc)
+            if not (min_f < max_f):
+                raise BistroError(f"qnorm requires min < max (got {min_f} >= {max_f})", dmax_loc)
+            t.qnorm_width = w
+            t.qnorm_min = 0.0 if min_f == 0.0 else min_f
+            t.qnorm_max = 0.0 if max_f == 0.0 else max_f
+            t.qnorm_min_bits = f32_bits_canon(t.qnorm_min)
+            t.qnorm_max_bits = f32_bits_canon(t.qnorm_max)
+            t.qnorm_symmetric = (t.qnorm_min == -t.qnorm_max)
+            if t.qnorm_symmetric:
+                t.qnorm_q_zero = 0
+            elif t.qnorm_min <= 0.0 <= t.qnorm_max:
+                m = (1 << w) - 1
+                q_z = int(((0.0 - t.qnorm_min) / (t.qnorm_max - t.qnorm_min)) * m + 0.5)
+                t.qnorm_q_zero = min(m, max(0, q_z))
+        elif base == "fixed":
+            self.expect("<")
+            dmin, dmin_loc = self.parse_decimal_number()
+            self.expect(",")
+            dmax, dmax_loc = self.parse_decimal_number()
+            self.expect(",")
+            dstep, dstep_loc = self.parse_decimal_number()
+            self.expect(">")
+            if dstep <= 0:
+                raise BistroError(f"fixed step must be > 0 (got {dstep})", dstep_loc)
+            if dmin >= dmax:
+                raise BistroError(f"fixed requires min < max (got {dmin} >= {dmax})", dmax_loc)
+            diff = dmax - dmin
+            if diff % dstep != 0:
+                raise BistroError(
+                    f"fixed (max - min) must be an exact integer multiple of step ({diff} / {dstep})",
+                    dstep_loc,
+                )
+            steps = int(diff // dstep)
+            if not (1 <= steps <= (1 << 24) - 1):
+                raise BistroError(
+                    f"fixed step count {steps} out of range 1..{(1 << 24) - 1}",
+                    dstep_loc,
+                )
+            min_f = f32_round(float(dmin))
+            max_f = f32_round(float(dmax))
+            if not (math.isfinite(min_f) and math.isfinite(max_f)) or not (min_f < max_f):
+                raise BistroError("fixed min/max must be finite float32 values with f32(min) < f32(max)", dmin_loc)
+            t.fixed_min_dec = normalize_decimal_str(dmin)
+            t.fixed_max_dec = normalize_decimal_str(dmax)
+            t.fixed_step_dec = normalize_decimal_str(dstep)
+            t.fixed_min = float(dmin)
+            t.fixed_max = float(dmax)
+            t.fixed_step = float(dstep)
+            t.fixed_steps = steps
+            t.fixed_width = ceil_log2(steps + 1)
+            if dmin <= 0 <= dmax:
+                if (-dmin) % dstep == 0:
+                    t.fixed_exact_zero = True
+                    t.fixed_q_zero = int((-dmin) // dstep)
+                else:
+                    t.fixed_exact_zero = False
+                    t.fixed_q_zero = min(steps, max(0, int((0.0 - t.fixed_min) / t.fixed_step + 0.5)))
+
+        if self.peek().kind == "[":
+            raise BistroError(
+                "Array bounds must follow the field name (e.g. 'uint8 items[..8];')",
+                self.peek().loc,
+            )
+
+        return t
+
+    def _parse_array_suffix(self, t: TypeRef) -> None:
+        if self.peek().kind != "[":
+            return
+        self.advance()
+        if self.peek().kind == "DOTDOT":
+            self.advance()
+            t.array_kind = "bounded"
+        else:
+            t.array_kind = "fixed"
+        t.array_size, t.array_bound_ref, t.array_bound_loc = self.parse_bound()
+        self.expect("]")
+
+    def parse_member(self) -> Field:
+        tok = self.peek()
+        if tok.kind == "IDENT" and tok.value == "reserved":
+            kw = self.advance()
+            nbits, nloc = self.parse_int()
+            self.expect(";")
+            if not (1 <= nbits <= 64):
+                raise BistroError(f"reserved bit count must be in 1..64, got {nbits}", nloc)
+            return Field(name="", type=None, loc=kw.loc, kind="reserved", reserved_bits=nbits)
+        if tok.kind == "IDENT" and tok.value == "align":
+            kw = self.advance()
+            abits, aloc = self.parse_int()
+            self.expect(";")
+            if abits not in VALID_ALIGNMENTS:
+                raise BistroError(f"align must be one of 2, 4, 8, 16, 32, 64, got {abits}", aloc)
+            return Field(name="", type=None, loc=kw.loc, kind="align", align_bits=abits)
+
+        t = self.parse_type(allow_sparse=True)
         name_tok = self.expect("IDENT")
         if name_tok.value in KEYWORDS:
             raise BistroError(f"Field name {name_tok.value!r} is a reserved keyword", name_tok.loc)
+        self._parse_array_suffix(t)
         self.expect(";")
-        return Field(name=name_tok.value, type=t, loc=name_tok.loc)
+        return Field(name=name_tok.value, type=t, loc=name_tok.loc, kind="field")
 
     def parse_struct(self, pkg: str) -> StructDecl:
         kw = self.expect("IDENT", "struct")
@@ -644,7 +1037,7 @@ class Parser:
         self.expect("{")
         fields: list[Field] = []
         while self.peek().kind != "}":
-            fields.append(self.parse_field())
+            fields.append(self.parse_member())
         self.expect("}")
         return StructDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
 
@@ -654,7 +1047,7 @@ class Parser:
         self.expect("{")
         fields: list[Field] = []
         while self.peek().kind != "}":
-            fields.append(self.parse_field())
+            fields.append(self.parse_member())
         self.expect("}")
         return MessageDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
 
@@ -671,10 +1064,11 @@ class Parser:
                 self.expect(";")
                 variants.append(UnionVariant(name=v_tok.value, type=None, loc=v_tok.loc))
             else:
-                t = self.parse_type(allow_optional=True)
+                t = self.parse_type(allow_sparse=False)
                 v_tok = self.expect("IDENT")
                 if v_tok.value in KEYWORDS:
                     raise BistroError(f"Variant name {v_tok.value!r} is a reserved keyword", v_tok.loc)
+                self._parse_array_suffix(t)
                 self.expect(";")
                 variants.append(UnionVariant(name=v_tok.value, type=t, loc=v_tok.loc))
         self.expect("}")
@@ -705,6 +1099,7 @@ def _compute_rel_path(path: Path, root_dir: Path, include_dirs: list[Path]) -> P
 MAX_PACKET_BYTES = 254
 MAX_PACKET_BITS = MAX_PACKET_BYTES * 8  # 2032
 MAX_FIELDS = 32
+MAX_MEMBERS = 64
 MAX_UNION_VARIANTS = 255
 MAX_ARRAY_BOUND = 254
 
@@ -760,13 +1155,11 @@ def _validate_and_normalize_type(
     const_file: dict[str, SchemaFile],
     visible_files: set[Path],
 ) -> None:
-    # Normalize uint8/int8 aliases to ubits8/sbits8
     if t.base == "uint8":
         t.base = "ubits8"
     elif t.base == "int8":
         t.base = "sbits8"
 
-    # Resolve symbolic const bound & validate array bounds
     if t.array_kind != "none":
         if t.array_bound_ref is not None:
             c = _resolve_symbol(
@@ -776,27 +1169,63 @@ def _validate_and_normalize_type(
         if t.array_size is None or not (1 <= t.array_size <= MAX_ARRAY_BOUND):
             raise BistroError(f"Array bound must be in 1..{MAX_ARRAY_BOUND}", t.array_bound_loc or t.loc)
 
-    # Validate built-in vs user-defined base type
+    if t.truncated and t.array_kind != "bounded":
+        raise BistroError("'truncated' is only allowed on bounded '[..Max]' arrays/strings", t.loc)
+
+    if t.base == "int":
+        if t.range_min_ref is not None:
+            c = _resolve_symbol(
+                t.range_min_ref, "const", t.range_min_loc or t.loc, file, all_consts, const_file, visible_files
+            )
+            t.range_min = c.value
+        if t.range_max_ref is not None:
+            c = _resolve_symbol(
+                t.range_max_ref, "const", t.range_max_loc or t.loc, file, all_consts, const_file, visible_files
+            )
+            t.range_max = c.value
+        assert t.range_min is not None and t.range_max is not None
+        if t.range_min >= t.range_max:
+            raise BistroError(f"int<min, max> requires min < max ({t.range_min} >= {t.range_max})", t.loc)
+        if t.range_min < 0:
+            if t.range_min < -(1 << 63) or t.range_max > (1 << 63) - 1:
+                raise BistroError("Signed int<min, max> bounds must fit in int64", t.loc)
+            t.range_signed = True
+        else:
+            if t.range_max > (1 << 64) - 1:
+                raise BistroError("Unsigned int<min, max> bounds must fit in uint64", t.loc)
+            t.range_signed = False
+        span = t.range_max - t.range_min
+        w = ceil_log2(span + 1)
+        if not (1 <= w <= 64):
+            raise BistroError(f"int<{t.range_min}, {t.range_max}> span requires {w} bits (max 64)", t.loc)
+        t.range_width = w
+        return
+
+    if parse_qnorm_prim(t.base) is not None or t.base == "fixed":
+        return
+
     fp = parse_fixed_prim(t.base)
     if fp:
         kind, w = fp
-        lo, hi = {
-            "ubits": (1, 64),
-            "sbits": (2, 64),
-            "unorm": (2, 24),
-            "snorm": (2, 24),
-        }[kind]
+        lo, hi = {"ubits": (1, 64), "sbits": (2, 64)}[kind]
         if not (lo <= w <= hi):
             raise BistroError(f"Invalid bit width in {t.base!r} (allowed {kind}{lo}..{kind}{hi})", t.loc)
         return
 
-    if t.base == "bytes":
+    if t.base in ("bytes", "string", "ascii"):
         if t.array_kind == "none":
-            raise BistroError("'bytes' requires a fixed or bounded length (bytes[N] or bytes[..Max])", t.loc)
+            raise BistroError(f"{t.base!r} requires a fixed or bounded length ({t.base}[N] or {t.base}[..Max])", t.loc)
+        if t.clamped and t.base != "ascii":
+            raise BistroError(f"'clamped' is not allowed on {t.base!r}", t.loc)
         return
 
     if t.base in ("bool", *VARINT_BYTES, *FLOAT_BITS):
+        if t.clamped:
+            raise BistroError(f"'clamped' is not allowed on {t.base!r}", t.loc)
         return
+
+    if t.clamped:
+        raise BistroError(f"'clamped' is not allowed on user-defined type {t.base!r}", t.loc)
 
     decl = _resolve_symbol(t.base, "type", t.loc, file, all_types, decl_file, visible_files)
     t.resolved = decl
@@ -804,12 +1233,23 @@ def _validate_and_normalize_type(
 
 
 def _type_can_be_zero(t: TypeRef) -> bool:
-    if t.optional or t.array_kind == "bounded":
+    if t.optional or t.sparse or t.array_kind == "bounded":
         return True
+    if t.base == "ascii":
+        return False  # 0x00 is non-printable
+    if t.base == "int":
+        assert t.range_min is not None and t.range_max is not None
+        return t.range_min <= 0 <= t.range_max
+    if parse_qnorm_prim(t.base) is not None:
+        return t.qnorm_min <= 0.0 <= t.qnorm_max
+    if t.base == "fixed":
+        return t.fixed_min <= 0.0 <= t.fixed_max
     if t.resolved is None:
         return True
     if isinstance(t.resolved, UnionDecl):
         return False
+    if isinstance(t.resolved, FlagsDecl):
+        return True
     if isinstance(t.resolved, (StructDecl, MessageDecl)):
         return t.resolved.can_be_zero
     return t.resolved.has_zero  # EnumDecl
@@ -818,12 +1258,22 @@ def _type_can_be_zero(t: TypeRef) -> bool:
 def _canonical_type_sig(t: TypeRef) -> str:
     b = t.base
     if t.resolved is not None:
-        prefix = {EnumDecl: "E", StructDecl: "S", MessageDecl: "M", UnionDecl: "U"}[type(t.resolved)]
+        prefix = {EnumDecl: "E", FlagsDecl: "F", StructDecl: "S", MessageDecl: "M", UnionDecl: "U"}[type(t.resolved)]
         sig = f"{prefix}({t.resolved.fqn})"
     elif b == "bool":
         sig = "b"
     elif b == "bytes":
         sig = "bytes"
+    elif b == "string":
+        sig = "str"
+    elif b == "ascii":
+        sig = "asc"
+    elif b == "int":
+        sig = f"r({t.range_min},{t.range_max})"
+    elif parse_qnorm_prim(b) is not None:
+        sig = f"qn{t.qnorm_width}({t.qnorm_min_bits:08x},{t.qnorm_max_bits:08x})"
+    elif b == "fixed":
+        sig = f"fx({t.fixed_min_dec},{t.fixed_max_dec},{t.fixed_step_dec})"
     elif b in VARINT_BYTES:
         sig = f"v{'u' if b.startswith('u') else 's'}{VARINT_BYTES[b] * 8}"
     elif b in FLOAT_BITS:
@@ -831,7 +1281,7 @@ def _canonical_type_sig(t: TypeRef) -> str:
     else:
         fp = parse_fixed_prim(b)
         assert fp is not None
-        tag = {"ubits": "u", "sbits": "s", "unorm": "un", "snorm": "sn"}[fp[0]]
+        tag = "u" if fp[0] == "ubits" else "s"
         sig = f"{tag}{fp[1]}"
 
     if t.array_kind == "fixed":
@@ -840,7 +1290,18 @@ def _canonical_type_sig(t: TypeRef) -> str:
         sig = f"{sig}[..{t.array_size}]"
     if t.optional:
         sig = f"?{sig}"
+    elif t.sparse:
+        sig = f"~{sig}"
     return sig
+
+
+def _canonical_member_sig(f: Field) -> str:
+    if f.kind == "reserved":
+        return f"_res:{f.reserved_bits}"
+    if f.kind == "align":
+        return f"_aln:{f.align_bits}"
+    assert f.type is not None
+    return f"{f.name}:{_canonical_type_sig(f.type)}"
 
 
 def _compute_canonical_desc(all_types: dict[str, Decl]) -> str:
@@ -850,11 +1311,14 @@ def _compute_canonical_desc(all_types: dict[str, Decl]) -> str:
         if isinstance(d, EnumDecl):
             items = ",".join(f"{it.name}={it.value}" for it in sorted(d.items, key=lambda x: x.value))
             parts.append(f"E:{fqn}:{d.canonical_type_sig}:{items};")
+        elif isinstance(d, FlagsDecl):
+            items = ",".join(f"{it.name}={it.bit}" for it in sorted(d.items, key=lambda x: x.bit))
+            parts.append(f"F:{fqn}:{d.canonical_type_sig}:{items};")
         elif isinstance(d, StructDecl):
-            fs = ",".join(f"{f.name}:{_canonical_type_sig(f.type)}" for f in d.fields)
+            fs = ",".join(_canonical_member_sig(f) for f in d.fields)
             parts.append(f"S:{fqn}:{fs};")
         elif isinstance(d, MessageDecl):
-            fs = ",".join(f"{f.name}:{_canonical_type_sig(f.type)}" for f in d.fields)
+            fs = ",".join(_canonical_member_sig(f) for f in d.fields)
             parts.append(f"M:{fqn}:{fs};")
         elif isinstance(d, UnionDecl):
             vs = ",".join(
@@ -888,8 +1352,12 @@ def _check_naming_warnings(files: dict[Path, SchemaFile]) -> list[str]:
                 for it in d.items:
                     if not _UPPER_SNAKE_RE.match(it.name):
                         warnings.append(f"{it.loc}: enum value {it.name!r} in {d.fqn} should be UPPER_SNAKE_CASE")
+            elif isinstance(d, FlagsDecl):
+                for it in d.items:
+                    if not _UPPER_SNAKE_RE.match(it.name):
+                        warnings.append(f"{it.loc}: flag {it.name!r} in {d.fqn} should be UPPER_SNAKE_CASE")
             elif isinstance(d, (StructDecl, MessageDecl)):
-                for f in d.fields:
+                for f in d.named_fields:
                     if not _LOWER_SNAKE_RE.match(f.name):
                         warnings.append(f"{f.loc}: field {f.name!r} in {d.fqn} should be lower_snake_case")
             elif isinstance(d, UnionDecl):
@@ -981,13 +1449,37 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                     seen_vals.add(it.value)
                 if not d.has_zero:
                     raise BistroError(f"Enum {d.fqn} must define an enumerator with value 0", d.loc)
+            elif isinstance(d, FlagsDecl):
+                if not d.items:
+                    raise BistroError(f"Flags {d.fqn} must have at least 1 flag entry", d.loc)
+                seen_names = set()
+                seen_bits: set[int] = set()
+                mask = 0
+                for it in d.items:
+                    if it.name in seen_names:
+                        raise BistroError(f"Duplicate flag {it.name!r} in {d.fqn}", it.loc)
+                    if not (0 <= it.bit < d.width):
+                        raise BistroError(
+                            f"Flag {it.name!r} bit index {it.bit} out of range for {d.base_type} (0..{d.width - 1})",
+                            it.loc,
+                        )
+                    if it.bit in seen_bits:
+                        raise BistroError(f"Duplicate bit index {it.bit} in {d.fqn}", it.loc)
+                    seen_names.add(it.name)
+                    seen_bits.add(it.bit)
+                    mask |= 1 << it.bit
+                d.valid_mask = mask
             elif isinstance(d, (StructDecl, MessageDecl)):
-                if isinstance(d, MessageDecl) and len(d.fields) > MAX_FIELDS:
-                    raise BistroError(f"Message {d.fqn} has {len(d.fields)} fields (max {MAX_FIELDS})", d.loc)
-                if isinstance(d, StructDecl) and len(d.fields) > MAX_FIELDS:
-                    raise BistroError(f"Struct {d.fqn} has {len(d.fields)} fields (max {MAX_FIELDS})", d.loc)
+                kind_lbl = "Message" if isinstance(d, MessageDecl) else "Struct"
+                if len(d.named_fields) > MAX_FIELDS:
+                    raise BistroError(f"{kind_lbl} {d.fqn} has {len(d.named_fields)} named fields (max {MAX_FIELDS})", d.loc)
+                if len(d.fields) > MAX_MEMBERS:
+                    raise BistroError(f"{kind_lbl} {d.fqn} has {len(d.fields)} members (max {MAX_MEMBERS})", d.loc)
                 seen_fields: set[str] = set()
                 for f in d.fields:
+                    if f.kind != "field":
+                        continue
+                    assert f.type is not None
                     if f.name in seen_fields:
                         raise BistroError(f"Duplicate field {f.name!r} in {d.fqn}", f.loc)
                     seen_fields.add(f.name)
@@ -1017,7 +1509,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
         out: list[Decl] = []
         if isinstance(d, (StructDecl, MessageDecl)):
             for f in d.fields:
-                if f.type.resolved is not None:
+                if f.kind == "field" and f.type is not None and f.type.resolved is not None:
                     out.append(f.type.resolved)
         elif isinstance(d, UnionDecl):
             for v in d.variants:
@@ -1040,39 +1532,87 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
     for d in all_types.values():
         visit(d)
 
-    # Compute zero-ability, zero_bits, maskability, tag_bits, max_bits, and per-type schema_hash
+    # Compute zero-ability, zero_bits, maskability, sparse validity, has_align, tag_bits, max_bits, schema_hash
     reachable: dict[str, dict[str, Decl]] = {}
     for d in topo:
         if isinstance(d, (StructDecl, MessageDecl)):
             for f in d.fields:
+                if f.kind != "field":
+                    continue
+                assert f.type is not None
                 if f.type.array_kind != "none" and base_max_bits(f.type) == 0:
                     raise BistroError(f"Array element type {f.type.base!r} cannot have 0 wire bits", f.loc)
+                if f.type.sparse:
+                    inner = dataclasses.replace(f.type, sparse=False)
+                    if not _type_can_be_zero(inner) or type_zero_bits(inner) < 2:
+                        raise BistroError(
+                            f"'sparse' field {f.name!r} in {d.fqn} must be zeroable with >= 2 zero-form bits",
+                            f.loc,
+                        )
         elif isinstance(d, UnionDecl):
             for v in d.variants:
                 if v.type is not None and v.type.array_kind != "none" and base_max_bits(v.type) == 0:
                     raise BistroError(f"Array element type {v.type.base!r} cannot have 0 wire bits", v.loc)
 
         if isinstance(d, StructDecl):
-            d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
+            d.has_align = any(
+                f.kind == "align" or (f.kind == "field" and f.type is not None and type_has_align(f.type))
+                for f in d.fields
+            )
+            d.can_be_zero = all(
+                True if f.kind != "field" else _type_can_be_zero(f.type)  # type: ignore[arg-type]
+                for f in d.fields
+            )
+            max_b = 0
             for f in d.fields:
-                f.zero_bits = type_zero_bits(f.type) if _type_can_be_zero(f.type) else 0
-            d.zero_bits = sum(f.zero_bits for f in d.fields) if d.can_be_zero else 0
-            d.max_bits = sum(type_max_bits(f.type) for f in d.fields)
-        elif isinstance(d, MessageDecl):
-            d.can_be_zero = all(_type_can_be_zero(f.type) for f in d.fields)
-            m_idx = 0
-            for f in d.fields:
-                can_z = _type_can_be_zero(f.type)
-                f.zero_bits = type_zero_bits(f.type) if can_z else 0
-                f.maskable = can_z and f.zero_bits >= 2
-                if f.maskable:
-                    f.mask_index = m_idx
-                    m_idx += 1
+                if f.kind == "reserved":
+                    f.zero_bits = f.reserved_bits
+                    max_b += f.reserved_bits
+                elif f.kind == "align":
+                    f.zero_bits = 0
+                    max_b += f.align_bits - 1
                 else:
+                    assert f.type is not None
+                    f.zero_bits = type_zero_bits(f.type) if _type_can_be_zero(f.type) else 0
+                    max_b += type_max_bits(f.type)
+            d.zero_bits = sum(f.zero_bits for f in d.fields) if d.can_be_zero else 0
+            d.max_bits = max_b
+        elif isinstance(d, MessageDecl):
+            d.has_align = any(
+                f.kind == "align" or (f.kind == "field" and f.type is not None and type_has_align(f.type))
+                for f in d.fields
+            )
+            d.can_be_zero = all(
+                True if f.kind != "field" else _type_can_be_zero(f.type)  # type: ignore[arg-type]
+                for f in d.fields
+            )
+            m_idx = 0
+            max_b = 0
+            for f in d.fields:
+                if f.kind == "reserved":
+                    f.zero_bits = f.reserved_bits
+                    f.maskable = False
                     f.mask_index = None
+                    max_b += f.reserved_bits
+                elif f.kind == "align":
+                    f.zero_bits = 0
+                    f.maskable = False
+                    f.mask_index = None
+                    max_b += f.align_bits - 1
+                else:
+                    assert f.type is not None
+                    can_z = _type_can_be_zero(f.type)
+                    f.zero_bits = type_zero_bits(f.type) if can_z else 0
+                    f.maskable = can_z and f.zero_bits >= 2
+                    if f.maskable:
+                        f.mask_index = m_idx
+                        m_idx += 1
+                    else:
+                        f.mask_index = None
+                    max_b += type_max_bits(f.type)
             d.mask_bits = m_idx
             header = 1 if d.mask_bits > 0 else 0
-            d.max_bits = header + sum(type_max_bits(f.type) for f in d.fields)
+            d.max_bits = header + max_b
             if not d.can_be_zero:
                 d.zero_bits = 0
             elif d.mask_bits == 0:
@@ -1081,6 +1621,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 mask_wire = 0 if d.mask_bits == 1 else d.mask_bits
                 d.zero_bits = 1 + mask_wire + sum(f.zero_bits for f in d.fields if not f.maskable)
         elif isinstance(d, UnionDecl):
+            d.has_align = any(v.type is not None and type_has_align(v.type) for v in d.variants)
             d.tag_bits = ceil_log2(len(d.variants))
             d.max_bits = d.tag_bits + max((type_max_bits(v.type) if v.type else 0) for v in d.variants)
 

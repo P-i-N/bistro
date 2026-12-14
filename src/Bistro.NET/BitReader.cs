@@ -21,6 +21,8 @@ public ref struct BitReader
         _accBits = 0;
     }
 
+    public readonly int BitPosition => _bytePos * 8 - _accBits;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private BistroError ReadBits56(int count, out ulong value)
     {
@@ -106,28 +108,71 @@ public ref struct BitReader
         return BistroError.Ok;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError ReadRangeU(ulong min, ulong span, int width, out ulong value)
+    {
+        var err = ReadBits(width, out ulong raw);
+        if (err != BistroError.Ok)
+        {
+            value = 0;
+            return err;
+        }
+        if (raw > span)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
+        value = min + raw;
+        return BistroError.Ok;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public BistroError ReadRangeS(long min, ulong span, int width, out long value)
+    {
+        var err = ReadBits(width, out ulong raw);
+        if (err != BistroError.Ok)
+        {
+            value = 0;
+            return err;
+        }
+        if (raw > span)
+        {
+            value = 0;
+            return BistroError.OutOfRange;
+        }
+        value = unchecked((long)((ulong)min + raw));
+        return BistroError.Ok;
+    }
+
     public BistroError ReadVarUInt(int maxBytes, out ulong value)
     {
         value = 0;
-        int maxP = maxBytes - 1;
-        if (_accBits < maxP && _bytePos < _src.Length)
+        if (maxBytes != 2 && maxBytes != 4 && maxBytes != 8)
+            return BistroError.OutOfRange;
+        int mc = BitCodec.Leb128MaxChunks(maxBytes);
+        ulong u = 0;
+        int shift = 0;
+        for (int c = 0; c + 1 < mc; c++)
         {
-            _acc |= (ulong)_src[_bytePos++] << _accBits;
-            _accBits += 8;
+            var err = ReadBits56(8, out ulong b);
+            if (err != BistroError.Ok)
+                return err;
+            u |= (b & 0x7FUL) << shift;
+            if ((b & 0x80UL) == 0UL)
+            {
+                if (c > 0 && (b & 0x7FUL) == 0UL)
+                    return BistroError.InvalidVarint;
+                value = u;
+                return BistroError.Ok;
+            }
+            shift += 7;
         }
-        ulong low = _acc & ((1UL << maxP) - 1UL);
-        int k = BitOperations.TrailingZeroCount(~low);
-        int consume = k < maxP ? (k + 1) : maxP;
-        if (_accBits < consume)
-            return BistroError.UnexpectedEof;
-        _acc >>= consume;
-        _accBits -= consume;
-
-        var err = ReadBits(8 * (k + 1), out ulong u);
-        if (err != BistroError.Ok)
-            return err;
-        if (k > 0 && u < (1UL << (8 * k)))
+        var lastErr = ReadBits56(BitCodec.Leb128RemBits(maxBytes), out ulong last);
+        if (lastErr != BistroError.Ok)
+            return lastErr;
+        if (last == 0UL)
             return BistroError.InvalidVarint;
+        u |= last << shift;
         value = u;
         return BistroError.Ok;
     }
@@ -168,7 +213,8 @@ public ref struct BitReader
         return err;
     }
 
-    public BistroError ReadUNorm(int width, out float value)
+    public BistroError ReadQNorm(
+        int width, double minD, double spanD, float minF, float maxF, uint maxQ, bool symmetric, out float value)
     {
         var err = ReadBits56(width, out ulong raw);
         if (err != BistroError.Ok)
@@ -176,28 +222,44 @@ public ref struct BitReader
             value = 0;
             return err;
         }
-        uint m = (1u << width) - 1u;
-        value = (float)raw / (float)m;
+        if (!BitCodec.TryDequantizeQNorm((uint)raw, width, minD, spanD, minF, maxF, maxQ, symmetric, out value))
+            return BistroError.OutOfRange;
         return BistroError.Ok;
     }
 
-    public BistroError ReadSNorm(int width, out float value)
+    public BistroError ReadFixed(
+        double minD, double stepD, float minF, float maxF, int width, uint steps, bool exactZero, uint qZero, out float value)
     {
-        var err = ReadSBits(width, out long q);
+        var err = ReadBits56(width, out ulong raw);
         if (err != BistroError.Ok)
         {
             value = 0;
             return err;
         }
-        long forbidden = -(1L << (width - 1));
-        if (q == forbidden)
-        {
-            value = 0;
+        if (!BitCodec.TryDequantizeFixed((uint)raw, minD, stepD, minF, maxF, steps, exactZero, qZero, out value))
             return BistroError.OutOfRange;
-        }
-        uint m = (1u << (width - 1)) - 1u;
-        value = (float)q / (float)m;
         return BistroError.Ok;
+    }
+
+    public BistroError ReadReserved(int nBits)
+    {
+        if (nBits < 0 || nBits > 64)
+            return BistroError.OutOfRange;
+        if (nBits == 0)
+            return BistroError.Ok;
+        var err = ReadBits(nBits, out ulong pad);
+        if (err != BistroError.Ok)
+            return err;
+        return pad == 0UL ? BistroError.Ok : BistroError.InvalidPadding;
+    }
+
+    public BistroError ReadAlign(int alignBits)
+    {
+        if (alignBits < 2 || alignBits > 64 || !BitOperations.IsPow2(alignBits))
+            return BistroError.OutOfRange;
+        int mask = alignBits - 1;
+        int pad = (alignBits - (BitPosition & mask)) & mask;
+        return ReadReserved(pad);
     }
 
     public BistroError ReadBytes(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
@@ -249,6 +311,42 @@ public ref struct BitReader
             dest[i] = (byte)(_acc & 0xFFUL);
             _acc >>= 8;
             _accBits -= 8;
+        }
+        count = n;
+        return BistroError.Ok;
+    }
+
+    public BistroError ReadUtf8String(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
+    {
+        var err = ReadBytes(dest, maxLen, lenBits, lenOffset, out count);
+        if (err != BistroError.Ok)
+            return err;
+        if (!BitCodec.IsValidUtf8(dest.Slice(0, count)))
+            return BistroError.OutOfRange;
+        return BistroError.Ok;
+    }
+
+    public BistroError ReadAsciiString(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
+    {
+        count = 0;
+        int n = lenOffset;
+        if (lenBits > 0)
+        {
+            var err = ReadBits56(lenBits, out ulong rawLen);
+            if (err != BistroError.Ok)
+                return err;
+            n = (int)rawLen + lenOffset;
+        }
+        if (n > maxLen || n > dest.Length)
+            return BistroError.InvalidLength;
+        for (int i = 0; i < n; i++)
+        {
+            var err = ReadBits56(7, out ulong ch);
+            if (err != BistroError.Ok)
+                return err;
+            if (ch < 0x20UL || ch > 0x7EUL)
+                return BistroError.OutOfRange;
+            dest[i] = (byte)ch;
         }
         count = n;
         return BistroError.Ok;

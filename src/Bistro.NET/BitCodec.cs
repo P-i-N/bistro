@@ -1,10 +1,13 @@
 using System;
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Unicode;
 
 namespace Bistro;
 
-/// Bit-level sizing, ZigZag, and IEEE-754 binary32 normalized float helpers.
+/// Bit-level sizing, ZigZag, quantized float, and UTF-8/ASCII helpers.
 public static class BitCodec
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -22,19 +25,22 @@ public static class BitCodec
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int VarUIntByteIndex(ulong value)
-    {
-        return (63 - BitOperations.LeadingZeroCount(value | 1UL)) >> 3;
-    }
+    public static int Leb128MaxChunks(int maxBytes) => maxBytes + 1;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Leb128RemBits(int maxBytes) => maxBytes;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int MeasureVarUInt(ulong value, int maxBytes)
     {
-        int k = VarUIntByteIndex(value);
-        if (k >= maxBytes)
-            k = maxBytes - 1;
-        int prefix = (k + 1 < maxBytes) ? (k + 1) : (maxBytes - 1);
-        return prefix + 8 * (k + 1);
+        int mc = Leb128MaxChunks(maxBytes);
+        for (int c = 0; c + 1 < mc; c++)
+        {
+            if (value < 0x80UL)
+                return (c + 1) * 8;
+            value >>= 7;
+        }
+        return (mc - 1) * 8 + Leb128RemBits(maxBytes);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -43,60 +49,231 @@ public static class BitCodec
         return MeasureVarUInt(ZigZagEncode(value, maxBytes), maxBytes);
     }
 
-    /// Pure-integer IEEE-754 binary32 quantizer for floor(x * (2^width - 1) + 0.5) where absBits
-    /// is in 0x00000000..0x3F800000 ([0.0f, 1.0f]). Returns -1 if out of range or NaN.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int QuantizeUNormBits(uint absBits, int width)
+    public static bool TryQuantizeQNorm(
+        float value,
+        int width,
+        double minD,
+        double spanD,
+        float minF,
+        float maxF,
+        uint maxQ,
+        bool symmetric,
+        bool clamped,
+        out uint q)
     {
-        if (absBits > 0x3F800000u)
-            return -1;
-        uint m = (1u << width) - 1u;
-        if (absBits == 0x3F800000u)
-            return (int)m;
-        uint exp = absBits >> 23;
-        if (exp <= 101u)
-            return 0;
-        uint sig = 0x800000u | (absBits & 0x7FFFFFu);
-        int shift = 150 - (int)exp; // 24..48
-        ulong prod = (ulong)sig * m + (1UL << (shift - 1));
-        return (int)(prod >> shift);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool TryQuantizeUNorm(float value, int width, out uint q)
-    {
-        uint bits = BitConverter.SingleToUInt32Bits(value);
-        if (bits == 0x80000000u)
-            bits = 0;
-        int res = QuantizeUNormBits(bits, width);
-        if (res < 0)
+        if (float.IsNaN(value))
         {
             q = 0;
             return false;
         }
-        q = (uint)res;
+        if (value < minF || value > maxF)
+        {
+            if (!clamped)
+            {
+                q = 0;
+                return false;
+            }
+            value = value < minF ? minF : maxF;
+        }
+        if (symmetric)
+        {
+            if (value == 0.0f)
+            {
+                q = 0;
+                return true;
+            }
+            double ax = value < 0.0f ? -(double)value : (double)value;
+            uint qa = (uint)((ax / spanD) * maxQ + 0.5);
+            if (qa > maxQ)
+                qa = maxQ;
+            int qs = value < 0.0f ? -(int)qa : (int)qa;
+            q = unchecked((uint)qs);
+            return true;
+        }
+        double dx = value;
+        uint qVal = (uint)(((dx - minD) / spanD) * maxQ + 0.5);
+        if (qVal > maxQ)
+            qVal = maxQ;
+        q = qVal;
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool TryQuantizeSNorm(float value, int width, out int q)
+    public static bool TryDequantizeQNorm(
+        uint raw,
+        int width,
+        double minD,
+        double spanD,
+        float minF,
+        float maxF,
+        uint maxQ,
+        bool symmetric,
+        out float value)
     {
-        uint bits = BitConverter.SingleToUInt32Bits(value);
-        int res = QuantizeUNormBits(bits & 0x7FFFFFFFu, width - 1);
-        if (res < 0)
+        if (symmetric)
+        {
+            if ((raw & (1u << (width - 1))) != 0u)
+                raw |= ~((1u << width) - 1u);
+            int q = unchecked((int)raw);
+            if (q == -(1 << (width - 1)))
+            {
+                value = 0;
+                return false;
+            }
+            if (q == 0)
+            {
+                value = 0.0f;
+                return true;
+            }
+            if (q == (int)maxQ)
+            {
+                value = maxF;
+                return true;
+            }
+            if (q == -(int)maxQ)
+            {
+                value = minF;
+                return true;
+            }
+            value = (float)(((double)q / (double)maxQ) * spanD);
+            return true;
+        }
+        if (raw == 0u)
+        {
+            value = minF;
+            return true;
+        }
+        if (raw == maxQ)
+        {
+            value = maxF;
+            return true;
+        }
+        value = (float)(minD + ((double)raw / (double)maxQ) * spanD);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsZeroQNorm(
+        float value,
+        int width,
+        double minD,
+        double spanD,
+        float minF,
+        float maxF,
+        uint maxQ,
+        bool symmetric,
+        uint qZero,
+        bool canBeZero,
+        bool clamped)
+    {
+        if (!canBeZero)
+            return false;
+        return TryQuantizeQNorm(value, width, minD, spanD, minF, maxF, maxQ, symmetric, clamped, out uint q) && q == qZero;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryQuantizeFixed(
+        float value,
+        double minD,
+        double stepD,
+        float minF,
+        float maxF,
+        uint steps,
+        bool clamped,
+        out uint q)
+    {
+        if (float.IsNaN(value))
         {
             q = 0;
             return false;
         }
-        q = (bits >> 31) != 0 ? -res : res;
+        if (value < minF || value > maxF)
+        {
+            if (!clamped)
+            {
+                q = 0;
+                return false;
+            }
+            value = value < minF ? minF : maxF;
+        }
+        uint qVal = (uint)(((double)value - minD) / stepD + 0.5);
+        if (qVal > steps)
+            qVal = steps;
+        q = qVal;
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsZeroUNorm(float value, int width)
-        => TryQuantizeUNorm(value, width, out uint q) && q == 0;
+    public static bool TryDequantizeFixed(
+        uint raw,
+        double minD,
+        double stepD,
+        float minF,
+        float maxF,
+        uint steps,
+        bool exactZero,
+        uint qZero,
+        out float value)
+    {
+        if (raw > steps)
+        {
+            value = 0;
+            return false;
+        }
+        if (raw == 0u)
+        {
+            value = minF;
+            return true;
+        }
+        if (raw == steps)
+        {
+            value = maxF;
+            return true;
+        }
+        if (exactZero && raw == qZero)
+        {
+            value = 0.0f;
+            return true;
+        }
+        value = (float)(minD + (double)raw * stepD);
+        return true;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsZeroSNorm(float value, int width)
-        => TryQuantizeSNorm(value, width, out int q) && q == 0;
+    public static bool IsZeroFixed(
+        float value,
+        double minD,
+        double stepD,
+        float minF,
+        float maxF,
+        uint steps,
+        uint qZero,
+        bool canBeZero,
+        bool clamped)
+    {
+        if (!canBeZero)
+            return false;
+        return TryQuantizeFixed(value, minD, stepD, minF, maxF, steps, clamped, out uint q) && q == qZero;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsValidUtf8(ReadOnlySpan<byte> utf8) => Utf8.IsValid(utf8);
+
+    public static bool TryCountUtf8Codepoints(ReadOnlySpan<byte> utf8, out int count)
+    {
+        count = 0;
+        int i = 0;
+        while (i < utf8.Length)
+        {
+            if (Rune.DecodeFromUtf8(utf8.Slice(i), out _, out int consumed) != OperationStatus.Done || consumed <= 0)
+            {
+                count = 0;
+                return false;
+            }
+            i += consumed;
+            count++;
+        }
+        return true;
+    }
 }

@@ -53,34 +53,51 @@ internal static class Program
             Check(r.Finish(out int read) == BistroError.Ok && read == 16, "64b rfin");
         }
 
-        // Range checks on ubits / sbits / unorm / snorm
+        // Range checks on ubits / sbits / QNorm / Fixed
         {
             var w = new BitWriter(buf);
             Check(w.WriteUBits(64, 6) == BistroError.OutOfRange, "ubits6 overflow");
             Check(w.WriteSBits(2, 2) == BistroError.OutOfRange, "sbits2 > max");
             Check(w.WriteSBits(-3, 2) == BistroError.OutOfRange, "sbits2 < min");
-            Check(w.WriteUNorm(-0.1f, 4) == BistroError.OutOfRange, "unorm < 0");
-            Check(w.WriteUNorm(1.1f, 4) == BistroError.OutOfRange, "unorm > 1");
-            Check(w.WriteUNorm(float.NaN, 4) == BistroError.OutOfRange, "unorm NaN");
-            Check(w.WriteSNorm(-1.1f, 5) == BistroError.OutOfRange, "snorm < -1");
-            Check(w.WriteSNorm(1.1f, 5) == BistroError.OutOfRange, "snorm > 1");
-            Check(w.WriteSNorm(float.NaN, 5) == BistroError.OutOfRange, "snorm NaN");
+            Check(w.WriteQNorm(-0.1f, 4, 0.0, 1.0, 0.0f, 1.0f, 15u, false, false) == BistroError.OutOfRange, "qnorm < 0");
+            Check(w.WriteQNorm(1.1f, 4, 0.0, 1.0, 0.0f, 1.0f, 15u, false, false) == BistroError.OutOfRange, "qnorm > 1");
+            Check(w.WriteQNorm(float.NaN, 4, 0.0, 1.0, 0.0f, 1.0f, 15u, false, false) == BistroError.OutOfRange, "qnorm NaN");
+            Check(w.WriteQNorm(-1.1f, 5, -1.0, 2.0, -1.0f, 1.0f, 15u, true, false) == BistroError.OutOfRange, "sym qnorm < -1");
+            Check(w.WriteQNorm(1.1f, 5, -1.0, 2.0, -1.0f, 1.0f, 15u, true, false) == BistroError.OutOfRange, "sym qnorm > 1");
+            Check(w.WriteQNorm(float.NaN, 5, -1.0, 2.0, -1.0f, 1.0f, 15u, true, false) == BistroError.OutOfRange, "sym qnorm NaN");
+            Check(w.WriteFixed(float.NaN, 6, 0.0, 0.5, 0.0f, 10.0f, 20u, false) == BistroError.OutOfRange, "fixed NaN");
+            Check(w.WriteFixed(10.5f, 6, 0.0, 0.5, 0.0f, 10.0f, 20u, false) == BistroError.OutOfRange, "fixed > max");
         }
 
-        // Forbidden snorm -2^(W-1) on decode
+        // Forbidden sym qnorm -2^(W-1) on decode
         {
-            ReadOnlySpan<byte> bad = stackalloc byte[] { 0x10 }; // -16 in snorm5
+            ReadOnlySpan<byte> bad = stackalloc byte[] { 0x10 }; // -16 in sym qnorm5
             var r = new BitReader(bad);
-            Check(r.ReadSNorm(5, out _) == BistroError.OutOfRange, "snorm forbidden");
+            Check(r.ReadQNorm(5, -1.0, 2.0, -1.0f, 1.0f, 15u, true, out _) == BistroError.OutOfRange, "sym qnorm forbidden");
         }
 
-        // Non-canonical varint
+        // Overlong Bounded LEB128 varint rejected
+        {
+            ReadOnlySpan<byte> overlong = stackalloc byte[] { 0x80, 0x00 };
+            var r = new BitReader(overlong);
+            Check(r.ReadVarUInt(4, out _) == BistroError.InvalidVarint, "overlong LEB128 rejected");
+
+            ReadOnlySpan<byte> overlong3 = stackalloc byte[] { 0x80, 0x80, 0x00 };
+            var r2 = new BitReader(overlong3);
+            Check(r2.ReadVarUInt(2, out _) == BistroError.InvalidVarint, "overlong 3-chunk LEB128 rejected");
+        }
+
+        // Reserved & Align bits
         {
             var w = new BitWriter(buf);
-            Check(w.WriteBits(1, 1) == BistroError.Ok && w.WriteBits(0, 16) == BistroError.Ok, "non-canon write");
-            Check(w.Finish(out int n) == BistroError.Ok, "non-canon finish");
-            var r = new BitReader(buf[..n]);
-            Check(r.ReadVarUInt(2, out _) == BistroError.InvalidVarint, "non-canon varint rejected");
+            Check(w.WriteUBits(5, 3) == BistroError.Ok && w.WriteReserved(2) == BistroError.Ok && w.WriteAlign(8) == BistroError.Ok, "res+align write");
+            int wn = 0;
+            Check(w.BitPosition == 8 && w.WriteUBits(0xAB, 8) == BistroError.Ok && w.Finish(out wn) == BistroError.Ok && wn == 2, "res+align finish");
+            Check(buf[0] == 0x05 && buf[1] == 0xAB, "res+align bytes");
+
+            var r = new BitReader(buf[..wn]);
+            Check(r.ReadUBits(3, out ulong h) == BistroError.Ok && h == 5 && r.ReadReserved(2) == BistroError.Ok && r.ReadAlign(8) == BistroError.Ok, "res+align read");
+            Check(r.BitPosition == 8 && r.ReadUBits(8, out ulong ab) == BistroError.Ok && ab == 0xAB && r.Finish(out _) == BistroError.Ok, "res+align read finish");
         }
 
         // Non-zero end padding & trailing bytes & EOF & BufferTooSmall
@@ -149,7 +166,7 @@ internal static class Program
             Accel = null,
             Battery = 1.0f,
             Ammo = 30,
-            Flags = 1,
+            StatusFlags = 1,
             LastShotDelta = 255,
         };
         for (byte i = 0; i < 16; i++)
@@ -254,8 +271,8 @@ internal static class Program
             F64 = -42.5,
             U5 = 1.0f,
             S5 = -1.0f,
-            U24 = 0.5f,
-            S24 = -0.5f,
+            U24 = 5.0f,
+            S24 = -2.5f,
             OptArr = default(BistroRepeated<byte, KitchenSink.OptArrBuf>), // Some([])
             OptPkt = Packet.FromPing(),
             I8 = -128,
@@ -299,11 +316,73 @@ internal static class Program
         Check(after == before, $"zero allocations expected, got {after - before} bytes");
     }
 
+    private static void TestV1Features()
+    {
+        Span<byte> wire = stackalloc byte[TextAndClamped.MaxBytes + 16];
+
+        // RangeFixedStruct
+        var rf = new RangeFixedStruct
+        {
+            OffsetU = 17,
+            OffsetS = -3,
+            NegOnly = -42,
+            TempC = 23.5f,
+            Level = 15.5f,
+            Ratio = 0.5f,
+            Sym = -0.0f,
+        };
+        Check(rf.Encode(wire, out int wn) == BistroError.Ok, "RangeFixed encode");
+        Check(RangeFixedStruct.Decode(wire[..wn], out var rfDec, out int rn) == BistroError.Ok && rn == wn, "RangeFixed decode");
+        Check(rfDec.OffsetU == 17 && rfDec.OffsetS == -3 && rfDec.NegOnly == -42 && rfDec.TempC == 23.5f &&
+              rfDec.Level == 15.5f && BitConverter.SingleToUInt32Bits(rfDec.Sym) == 0u, "RangeFixed fields");
+
+        // TextAndClamped
+        var tc = new TextAndClamped
+        {
+            SensorFlags = SensorFlags.Active | SensorFlags.Error,
+            CU4 = 99,
+            CS4 = -99,
+            CRange = 3,
+            CQnorm = 2.0f,
+            CFixed = 15.0f,
+            SparseU32 = 0x123456u,
+            SparseStruct = new AccelVec { X = -0.5f, Y = 0.0f, Z = 0.5f },
+        };
+        "ABCD"u8.CopyTo(tc.TagFixed.AsSpan());
+        Check(tc.Label.TrySet("café"), "tc Label");
+        Check(tc.TruncStr.TrySetTruncated("abcd€"), "tc TruncStr");
+        "NOD1"u8.CopyTo(tc.CodeFixed.AsSpan());
+        Check(tc.ShortAsc.TrySet("ok!"), "tc ShortAsc");
+        Check(tc.SafeAsc.TrySet("café\n"), "tc SafeAsc");
+        Check(tc.SafeTruncAsc.TrySet("a\nb\tc"), "tc SafeTruncAsc set");
+        Check(tc.TruncArr.TryAdd(1) && tc.TruncArr.TryAdd(2) && tc.TruncArr.TryAdd(3), "tc TruncArr");
+        Check(tc.TruncBytes.TrySet(new byte[] { 0xAA, 0xBB, 0xCC }), "tc TruncBytes");
+        Check(tc.SparseArr.TryAdd(1) && tc.SparseArr.TryAdd(2), "tc SparseArr");
+
+        Check(tc.Encode(wire, out wn) == BistroError.Ok, "tc encode");
+        Check(TextAndClamped.Decode(wire[..wn], out var tcDec, out rn) == BistroError.Ok && rn == wn, "tc decode");
+        Check(tcDec.SensorFlags == (SensorFlags.Active | SensorFlags.Error), "tc flags");
+        Check(tcDec.Label.ToString() == "café" && tcDec.TruncStr.ToString() == "abcd", "tc utf8 strings");
+        Check(tcDec.SafeAsc.ToString() == "caf??" && tcDec.SafeTruncAsc.ToString() == "a?b?c", "tc ascii clamped/truncated");
+        Check(tcDec.CU4 == 15 && tcDec.CS4 == -8 && tcDec.CRange == 10 && tcDec.CQnorm == 1.0f && tcDec.CFixed == 10.0f, "tc clamped nums");
+        Check(tcDec.SparseU32 == 0x123456u && tcDec.SparseArr.Count == 2 && tcDec.SparseStruct.X < 0.0f && tcDec.SparseStruct.Z > 0.0f, "tc sparse");
+
+        // AlignMessage bit_pos-aware mode selection
+        var am0 = new AlignMessage { B = true, A = 0, AlignedVal = 0x1234, Tail = 17 };
+        Check(am0.Encode(wire, out wn) == BistroError.Ok && wn == 5 && (wire[0] & 1) == 0, "AlignMessage Mode 0 tiebreak");
+        Check(AlignMessage.Decode(wire[..wn], out var amDec, out rn) == BistroError.Ok && rn == 5 && amDec == am0, "AlignMessage Mode 0 decode");
+
+        var am1 = new AlignMessage { B = true };
+        Check(am1.Encode(wire, out wn) == BistroError.Ok && wn == 3 && (wire[0] & 1) == 1, "AlignMessage Mode 1 smaller");
+        Check(AlignMessage.Decode(wire[..wn], out amDec, out rn) == BistroError.Ok && rn == 3 && amDec == am1, "AlignMessage Mode 1 decode");
+    }
+
     public static int Main()
     {
         TestBitStream();
         TestBootloaderAndWeapon();
         TestUnionsEmptyAndKitchenSink();
+        TestV1Features();
         if (_failures != 0)
         {
             Console.Error.WriteLine($"Bistro.NET.Tests: {_failures} failure(s)");

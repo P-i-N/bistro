@@ -6,6 +6,7 @@
 #include <span>
 #include <stddef.h>
 #include <stdint.h>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -115,6 +116,14 @@ struct repeated
 		return true;
 	}
 
+	/// Copies up to `N` items from `items`, truncating any excess.
+	constexpr void assign_truncated( std::span<const T> items )
+	{
+		const size_t n = items.size() < N ? items.size() : N;
+		std::copy_n( items.data(), n, _items.data() );
+		_count = static_cast<count_type>( n );
+	}
+
 	constexpr void clear() noexcept { _count = 0; }
 
 	template <size_t M>
@@ -151,6 +160,58 @@ struct bytes : repeated<uint8_t, N>
 	[[nodiscard]] friend constexpr bool operator==( const bytes& a, std::span<const uint8_t> b ) noexcept
 	{
 		return a.size() == b.size() && std::equal( a.begin(), a.end(), b.begin() );
+	}
+};
+
+/// Fixed-capacity UTF-8 / ASCII string that keeps up to `N` bytes inline. Does not allocate.
+template <size_t N>
+struct string : repeated<char, N>
+{
+	using base_type = repeated<char, N>;
+	using base_type::base_type;
+
+	constexpr string() noexcept = default;
+
+	template <size_t M>
+		requires( M >= 1 && M - 1 <= N )
+	constexpr string( const char ( &lit )[M] ) noexcept
+	{
+		size_t n = 0;
+		while ( n + 1u < M && lit[n] != '\0' )
+			++n;
+		std::copy_n( lit, n, this->_items.data() );
+		this->_count = static_cast<typename base_type::count_type>( n );
+	}
+
+	[[nodiscard]] constexpr std::string_view view() const noexcept { return { this->data(), this->size() }; }
+	[[nodiscard]] constexpr operator std::string_view() const noexcept { return view(); }
+
+	[[nodiscard]] constexpr bool assign( std::string_view sv ) noexcept
+	{
+		if ( sv.size() > N )
+			return false;
+		std::copy_n( sv.data(), sv.size(), this->_items.data() );
+		this->_count = static_cast<typename base_type::count_type>( sv.size() );
+		return true;
+	}
+
+	/// Copies `sv` into the buffer, truncating to `<= N` bytes on a UTF-8 codepoint boundary.
+	constexpr void assign_truncated( std::string_view sv ) noexcept
+	{
+		const size_t n = detail::utf8_truncate_len( sv.data(), sv.size(), N );
+		std::copy_n( sv.data(), n, this->_items.data() );
+		this->_count = static_cast<typename base_type::count_type>( n );
+	}
+
+	template <size_t M>
+	[[nodiscard]] constexpr bool operator==( const string<M>& other ) const noexcept
+	{
+		return view() == other.view();
+	}
+
+	[[nodiscard]] friend constexpr bool operator==( const string& a, std::string_view b ) noexcept
+	{
+		return a.view() == b;
 	}
 };
 
