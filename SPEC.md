@@ -65,8 +65,8 @@ fixed_type     = "fixed" "<" number "," number "," number ">" ;
 * `reserved N;`: `1 <= N <= 64`. `align A;`: `A` in `{2, 4, 8, 16, 32, 64}`. Allowed anywhere in `struct` and `message`; emit no host struct fields.
 * `struct` / `message`: max **32 named fields** and max **64 total members** (including `reserved`/`align`). `union`: `1 <= K <= 255` variants (unit variants like `Ping;` take 0 payload bits).
 * Modifiers (`optional`, `sparse`, `clamped`, `truncated`) may appear in any order without duplicates:
-  * `optional` and `sparse` are mutually exclusive.
-  * `sparse` is allowed only on `struct`/`message` fields with `can_be_zero == true` and `zero_bits >= 2`.
+  * `sparse` applies per element on scalars and `T[N]`/`T[..Max]` arrays (`struct`/`message` fields), and requires the base element `T` (excluding `bytes`, `string`, `ascii`, which disallow `sparse`) to have `can_be_zero == true` and `base_zero_bits(T) >= 2`.
+  * `optional` and `sparse` may combine on the same field (`optional` wraps presence of the field/array; `sparse` wraps each element).
   * `clamped` is allowed only on `ubitsW`, `sbitsW`, `int<min, max>`, `qnormW<min, max>`, `fixed<min, max, step>`, `ascii` (and arrays/`optional`/`sparse` thereof).
   * `truncated` is allowed only on bounded `[..Max]` fields (arrays, `bytes`, `string`, `ascii`, including `optional`/`sparse`/`clamped`).
 * Array bounds `1 <= N, Max <= 254`; array element types MUST have `MaxBits >= 1`.
@@ -100,10 +100,10 @@ fixed_type     = "fixed" "<" number "," number "," number ">" ;
 | `bytes` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Identical to `ubits8` arrays |
 | `string` (`[N]` / `[..Max]`) | `8 * N` / `len_bits + 8 * len` | Valid UTF-8 bytes; invalid UTF-8 → `OutOfRange`; `truncated` cuts on UTF-8 codepoint boundary (`<= Max` bytes) |
 | `ascii` (`[N]` / `[..Max]`) | `7 * N` / `len_bits + 7 * len` | Printable ASCII `0x20..0x7E` as `ubits7` per char (§3.5) |
-| `T[N]` | `N * bits(T)` | `N` elements inline, 0 length bits |
-| `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(T)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` (`truncated` clamps `len` to `Max` on encode) |
+| `T[N]` | `N * bits(elem)` | `N` elements inline, 0 length bits |
+| `T[..Max]` *(normal)* | `ceil(log2(Max + 1)) + len * bits(elem)` | `len` (`0..Max`), then `len` elements; `len > Max` → `InvalidLength` (`truncated` clamps `len` to `Max` on encode) |
 | `optional T` | `1` or `1 + bits(T)` | `0` (absent), or `1` + encoded `T` |
-| `sparse T` | `1` or `1 + bits(T)` | `0` (zero), or `1` + encoded `T` (bounded `[..Max]` with `Max >= 2` uses `len - 1` in `ceil(log2(Max))` bits) |
+| `sparse` *(element modifier)* | `1` or `1 + bits(elem)` | Per-element `0` (zero value) or `1` + encoded base element (arrays encode `len` + per-element `sparse` elements) |
 | `reserved N` | `N` | `N` zero bits; non-zero on decode → `InvalidPadding` |
 | `align A` | `0 .. A - 1` | `(A - (bit_pos & (A - 1))) & (A - 1)` zero bits relative to packet start; non-zero on decode → `InvalidPadding` |
 | `struct` | `sum(bits(member_i))` | **0 header bits**; members inline in declaration order |
@@ -152,7 +152,7 @@ Let `steps = (max - min) / step` (exact integer in `1 .. 2^24 - 1`) and `W = cei
 
 ## 4. `message` Zero-Suppression
 
-A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. All other members (`reserved`, `align`, `bool`, `ubits1`, `enum : ubits1`, `optional T`, `sparse T`, `T[..1]`, `bytes[..1]`, `string[..1]`, `ascii[..1]`, 0/1-bit `struct`/`message`/`T[N]`, or non-zeroable types) are **non-maskable**.
+A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its zero representation in Mode `0` takes `>= 2` bits. Non-maskable members include `reserved`, `align`, `bool`, `ubits1`, `enum : ubits1`, `optional T`, scalar `sparse T` (`zero_bits == 1`), `T[..1]`, `bytes[..1]`, `string[..1]`, `ascii[..1]`, 0/1-bit `struct`/`message`/`T[N]`, and non-zeroable types. *(Bounded `sparse T[..Max]` with `Max >= 2` and fixed `sparse T[N]` with `N >= 2` have `zero_bits >= 2` and remain maskable.)*
 
 *(If `M == 0`, omit the 1-bit header; wire-identical to `struct`.)*
 
@@ -191,7 +191,7 @@ A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its z
    * `F:<fqn>:u<W>:<name>=<bit>,...;`
    * `S:<fqn>:<member>,...;` and `M:<fqn>:<member>,...;` where each `<member>` is `<name>:<type_sig>`, `_res:<N>`, or `_aln:<A>`
    * `U:<fqn>:<name>:<type_sig|unit>,...;`
-   * `<type_sig>` includes `r(<min>,<max>)`, `qn<W>(<min_f32_hex8>,<max_f32_hex8>)`, `fx(<min_dec>,<max_dec>,<step_dec>)`, `str`, `asc`, `F(<fqn>)`, and `~` prefix for `sparse`.
+   * `<type_sig>` includes `r(<min>,<max>)`, `qn<W>(<min_f32_hex8>,<max_f32_hex8>)`, `fx(<min_dec>,<max_dec>,<step_dec>)`, `str`, `asc`, `F(<fqn>)`, element-level `~` prefix for `sparse` (before array suffix), and outermost `?` for `optional`.
 3. Hash with **FNV-1a 32-bit** (offset `0x811C9DC5`, prime `0x01000193`).
 
 ---

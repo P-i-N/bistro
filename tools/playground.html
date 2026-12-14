@@ -1632,9 +1632,6 @@ function compileBistroSchema(text) {
       if (mods.has(m.value)) throw new BistroCompileError(`Duplicate modifier '${m.value}'`, m.loc);
       mods.add(m.value);
     }
-    if (mods.has("optional") && mods.has("sparse")) {
-      throw new BistroCompileError("'optional' and 'sparse' cannot be combined on the same field", loc);
-    }
     const q = parseQualIdent();
     if (mods.size === 0) loc = q.loc;
     const t = {
@@ -1967,6 +1964,7 @@ function compileBistroSchema(text) {
     }
     if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
       if (t.arrayKind === "none") throw new BistroCompileError(`'${t.base}' requires a fixed or bounded length (${t.base}[N] or ${t.base}[..Max])`, t.loc);
+      if (t.sparse) throw new BistroCompileError(`'sparse' is not allowed on '${t.base}'`, t.loc);
       if (t.clamped && t.base !== "ascii") throw new BistroCompileError(`'clamped' is not allowed on '${t.base}'`, t.loc);
       return;
     }
@@ -2074,11 +2072,11 @@ function compileBistroSchema(text) {
   };
   const lenBits = (t, masked) => (t.arrayKind === "bounded" ? (masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1)) : 0);
   const typeMaxBits = (t) => {
-    const e = baseMaxBits(t);
+    const e = baseMaxBits(t) + (t.sparse ? 1 : 0);
     let b = e;
     if (t.arrayKind === "fixed") b = t.arraySize * e;
-    else if (t.arrayKind === "bounded") b = lenBits(t, t.sparse) + t.arraySize * e;
-    return b + (t.optional || t.sparse ? 1 : 0);
+    else if (t.arrayKind === "bounded") b = lenBits(t, false) + t.arraySize * e;
+    return b + (t.optional ? 1 : 0);
   };
   const typeCanBeZero = (t) => {
     if (t.optional || t.sparse || t.arrayKind === "bounded") return true;
@@ -2110,9 +2108,9 @@ function compileBistroSchema(text) {
     return parseFixedPrim(t.base).width;
   };
   const typeZeroBits = (t) => {
-    if (t.optional || t.sparse) return 1;
+    if (t.optional) return 1;
     if (t.arrayKind === "bounded") return lenBits(t, false);
-    const e = baseZeroBits(t);
+    const e = t.sparse ? 1 : baseZeroBits(t);
     return t.arrayKind === "fixed" ? t.arraySize * e : e;
   };
 
@@ -2134,10 +2132,10 @@ function compileBistroSchema(text) {
       const fp = parseFixedPrim(t.base);
       sig = `${fp.kind === "ubits" ? "u" : "s"}${fp.width}`;
     }
+    if (t.sparse) sig = `~${sig}`;
     if (t.arrayKind === "fixed") sig += `[${t.arraySize}]`;
     else if (t.arrayKind === "bounded") sig += `[..${t.arraySize}]`;
     if (t.optional) sig = `?${sig}`;
-    else if (t.sparse) sig = `~${sig}`;
     return sig;
   };
   const canonicalMemberSig = (f) => {
@@ -2177,9 +2175,9 @@ function compileBistroSchema(text) {
           throw new BistroCompileError(`Array element type '${f.type.base}' cannot have 0 wire bits`, f.loc);
         }
         if (f.type.sparse) {
-          const inner = { ...f.type, sparse: false };
-          if (!typeCanBeZero(inner) || typeZeroBits(inner) < 2) {
-            throw new BistroCompileError(`'sparse' field '${f.name}' in ${d.fqn} must be zeroable with >= 2 zero-form bits`, f.loc);
+          const baseT = { ...f.type, arrayKind: "none", arraySize: null, boundRef: null, optional: false, sparse: false, truncated: false };
+          if (!typeCanBeZero(baseT) || baseZeroBits(baseT) < 2) {
+            throw new BistroCompileError(`'sparse' element type in ${d.fqn}.${f.name} must be zeroable with >= 2 zero-form bits`, f.loc);
           }
         }
       }
@@ -2390,7 +2388,6 @@ function zeroDecodedDecl(decl) {
   return obj;
 }
 function zeroDecodedField(t) {
-  if (t.sparse) return zeroDecodedField({ ...t, sparse: false });
   if (t.optional) return null;
   if (t.base === "bytes") return t.arrayKind === "fixed" ? Array(t.arraySize).fill(0) : [];
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(t.arraySize) : "";
@@ -2532,7 +2529,6 @@ function utf8BytesTrunc(str, cap, truncated) {
 }
 
 function isZeroFieldVal(t, val, path) {
-  if (t.sparse) return isZeroFieldVal({ ...t, sparse: false }, val, path);
   if (t.optional) return val === null || val === undefined;
   if (t.base === "bytes") {
     const b = parseBytesInput(val ?? defaultFieldVal(t), path);
@@ -2622,13 +2618,16 @@ function measureBaseEndBit(t, val, pos) {
   return pos + parseFixedPrim(b).width;
 }
 
-function measureFieldEndBit(t, val, pos, masked) {
+function measureElemEndBit(t, val, pos) {
   if (t.sparse) {
-    const z = isZeroFieldVal({ ...t, sparse: false }, val, "");
+    const z = isZeroBaseVal(t, val, "");
     pos += 1;
-    if (z) return pos;
-    return measureFieldEndBit({ ...t, sparse: false }, val, pos, true);
+    return z ? pos : measureBaseEndBit(t, val, pos);
   }
+  return measureBaseEndBit(t, val, pos);
+}
+
+function measureFieldEndBit(t, val, pos, masked) {
   if (t.optional) {
     const present = val !== null && val !== undefined;
     pos += 1;
@@ -2662,15 +2661,15 @@ function measureFieldEndBit(t, val, pos, masked) {
     const n = t.truncated ? Math.min(arr.length, t.arraySize) : arr.length;
     const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
     pos += lb;
-    for (let i = 0; i < n; i++) pos = measureBaseEndBit(t, arr[i], pos);
+    for (let i = 0; i < n; i++) pos = measureElemEndBit(t, arr[i], pos);
     return pos;
   }
   if (t.arrayKind === "fixed") {
     const arr = val ?? defaultFieldVal(t);
-    for (let i = 0; i < t.arraySize; i++) pos = measureBaseEndBit(t, arr[i], pos);
+    for (let i = 0; i < t.arraySize; i++) pos = measureElemEndBit(t, arr[i], pos);
     return pos;
   }
-  return measureBaseEndBit(t, val, pos);
+  return measureElemEndBit(t, val, pos);
 }
 
 function measureDeclEndBit(decl, rawVal, pos, forceMode = null) {
@@ -2998,18 +2997,22 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
     }
   };
 
-  const writeField = (t, val, path, colorKey, shortLabel, masked) => {
+  const writeElem = (t, val, path, colorKey, shortLabel) => {
     const color = colorForKey(colorKey, colorMap);
     if (t.sparse) {
-      const isZero = isZeroFieldVal({ ...t, sparse: false }, val, path);
+      const isZero = isZeroBaseVal(t, val, path);
       pushSegment({
         path, shortLabel: `${shortLabel}~`, role: "SPARSE", isControl: true,
-        typeLabel: formatTypeDisplay(t), bitCount: 1, rawBits: isZero ? 0n : 1n,
+        typeLabel: `sparse ${t.resolved ? t.resolved.name : t.rawBase}`, bitCount: 1, rawBits: isZero ? 0n : 1n,
         valueDesc: isZero ? "0 (sparse zero)" : "1 (non-zero)", color,
       });
-      if (!isZero) writeField({ ...t, sparse: false }, val, path, colorKey, shortLabel, true);
-      return;
+      if (isZero) return;
     }
+    writeBase(t, val, path, colorKey, shortLabel);
+  };
+
+  const writeField = (t, val, path, colorKey, shortLabel, masked) => {
+    const color = colorForKey(colorKey, colorMap);
     if (t.optional) {
       const present = val !== null && val !== undefined;
       pushSegment({
@@ -3142,7 +3145,7 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
           valueDesc: masked ? `len=${arr.length} (len-1=${wireLen})` : `len=${arr.length}`, color,
         });
       }
-      for (let i = 0; i < arr.length; i++) writeBase(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
+      for (let i = 0; i < arr.length; i++) writeElem(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
       return;
     }
 
@@ -3151,11 +3154,11 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
       if (!Array.isArray(arr) || arr.length !== t.arraySize) {
         throw new Error(`OutOfRange: ${path}: expected fixed Array of length ${t.arraySize}`);
       }
-      for (let i = 0; i < t.arraySize; i++) writeBase(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
+      for (let i = 0; i < t.arraySize; i++) writeElem(t, arr[i], `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`);
       return;
     }
 
-    writeBase(t, val, path, colorKey, shortLabel);
+    writeElem(t, val, path, colorKey, shortLabel);
   };
 
   let modeSummary = null;
@@ -3637,19 +3640,23 @@ function decodeAnnotated(rootDecl, wireInput) {
     throw new Error(`Unsupported base type ${b}`);
   };
 
-  const readField = (t, path, colorKey, shortLabel, masked) => {
+  const readElem = (t, path, colorKey, shortLabel) => {
     const color = colorForKey(colorKey, colorMap);
     if (t.sparse) {
       const raw = readRawBits(1, `${path}~`);
       const nonZero = raw !== 0n;
       pushSegment({
         path, shortLabel: `${shortLabel}~`, role: "SPARSE", isControl: true,
-        typeLabel: formatTypeDisplay(t), bitCount: 1, rawBits: raw,
+        typeLabel: `sparse ${t.resolved ? t.resolved.name : t.rawBase}`, bitCount: 1, rawBits: raw,
         valueDesc: nonZero ? "1 (non-zero)" : "0 (sparse zero)", color,
       });
-      if (!nonZero) return zeroDecodedField({ ...t, sparse: false });
-      return readField({ ...t, sparse: false }, path, colorKey, shortLabel, true);
+      if (!nonZero) return zeroDecodedBase(t);
     }
+    return readBase(t, path, colorKey, shortLabel);
+  };
+
+  const readField = (t, path, colorKey, shortLabel, masked) => {
+    const color = colorForKey(colorKey, colorMap);
     if (t.optional) {
       const raw = readRawBits(1, `${path}?`);
       const present = raw !== 0n;
@@ -3764,17 +3771,17 @@ function decodeAnnotated(rootDecl, wireInput) {
         });
       }
       const arr = [];
-      for (let i = 0; i < count; i++) arr.push(readBase(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
+      for (let i = 0; i < count; i++) arr.push(readElem(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
       return arr;
     }
 
     if (t.arrayKind === "fixed") {
       const arr = [];
-      for (let i = 0; i < t.arraySize; i++) arr.push(readBase(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
+      for (let i = 0; i < t.arraySize; i++) arr.push(readElem(t, `${path}[${i}]`, colorKey, `${shortLabel}[${i}]`));
       return arr;
     }
 
-    return readBase(t, path, colorKey, shortLabel);
+    return readElem(t, path, colorKey, shortLabel);
   };
 
   function readDecl(decl, pathPrefix) {
@@ -4237,8 +4244,8 @@ function sampleLiteralForBase(t, idx = 0) {
 }
 
 function sampleLiteralForField(t, idx = 0) {
-  if (t.sparse) return idx === 0 ? sampleLiteralForField({ ...t, sparse: false }, idx) : "0";
   if (t.optional) return idx === 0 ? sampleLiteralForField({ ...t, optional: false }, idx) : "null";
+  if (t.sparse && t.arrayKind === "none") return idx === 0 ? sampleLiteralForBase(t, idx) : "0";
   if (t.base === "bytes") {
     const n = t.arrayKind === "fixed" ? t.arraySize : Math.min(2, t.arraySize);
     const hex = Array.from({ length: n }, (_, i) => ((0xA0 + i * 17) & 0xFF).toString(16).toUpperCase().padStart(2, "0")).join(" ");
@@ -4248,8 +4255,13 @@ function sampleLiteralForField(t, idx = 0) {
     const n = t.arrayKind === "fixed" ? t.arraySize : Math.min(4, t.arraySize);
     return JSON.stringify("ok01".repeat(Math.ceil(n / 4)).slice(0, n));
   }
-  if (t.arrayKind === "fixed") return `[${Array.from({ length: t.arraySize }, (_, i) => sampleLiteralForBase(t, i)).join(", ")}]`;
-  if (t.arrayKind === "bounded") return `[${Array.from({ length: Math.min(3, t.arraySize) }, (_, i) => sampleLiteralForBase(t, i)).join(", ")}]`;
+  if (t.arrayKind === "fixed") {
+    return `[${Array.from({ length: t.arraySize }, (_, i) => (t.sparse && i !== 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+  }
+  if (t.arrayKind === "bounded") {
+    const n = Math.min(3, t.arraySize);
+    return `[${Array.from({ length: n }, (_, i) => (t.sparse && i < n - 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+  }
   return sampleLiteralForBase(t, idx);
 }
 

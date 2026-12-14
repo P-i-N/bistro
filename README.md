@@ -140,13 +140,17 @@ Bounded LEB128 (uint32 / int32, 4 max data chunks + 4-bit tail, 8..36 bits; sign
   4 chunks (2097152..268435455):      [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 0 | 7b ]        = 32 bits
   5 chunks (268435456..4294967295):   [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 4b ]  = 36 bits
 
-optional T / sparse T (1-bit inline flag):
-  None / sparse zero: [ 0 ]
-  Some / non-zero:    [ 1 ][ encoded T ... ]   (sparse bounded inner uses len-1)
+optional T (1-bit field presence flag):
+  None: [ 0 ]
+  Some: [ 1 ][ encoded T ... ]
+
+sparse T / sparse T[..Max] (1-bit per-element zero flag):
+  scalar T zero:     [ 0 ]     scalar T non-zero:  [ 1 ][ encoded T ]
+  array element i=0: [ 0 ]     element i != 0:     [ 1 ][ encoded elem_i ]
 
 Bounded array ubits4 rssi_hist[..16] (17 possible lengths 0..16):
   Mode 0 / struct / optional:       [ len   (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 ]
-  Mode 1 / sparse (mask = 1):       [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 ]   (saves 1 bit)
+  Mode 1 (mask = 1, Max >= 2):      [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 ]   (saves 1 bit)
 
 union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
   Heartbeat (unit):  [ 00 ][ 000000 pad ]                                           -> 2 bits  [ 0x00 ]

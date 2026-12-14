@@ -647,6 +647,47 @@ bool test_reserved_align_and_permissive_decode()
 			return false;
 	}
 
+	// Sparse element arrays, fixed sparse, optional+sparse, sparse uint8 (no bulk byte bypass)
+	{
+		SparseStruct ss{};
+		ss.rssi_hist = { { 0, 0, 0, 0, 0, 5, 8, 11 } };
+		// 5b len + 5 * 1b + 3 * (1b + 7b) = 34 bits = 5 bytes
+		if ( bistro::encoded_bits( ss ) != 34 || bistro::encoded_size( ss ) != 5 )
+			return false;
+		std::array<uint8_t, bistro::traits<SparseStruct>::max_bytes> swire{};
+		const auto sw = bistro::encode( ss, swire );
+		if ( !sw || *sw != 5 )
+			return false;
+		SparseStruct srx{};
+		const auto sr = bistro::decode( std::span<const uint8_t>( swire ).first( *sw ), srx );
+		if ( !sr || *sr != 5 || !( srx == ss ) )
+			return false;
+
+		SparseShowcase sm{};
+		sm.rssi_hist = { { 0, 0, 0, 0, 0, 5, 8, 11 } };
+		sm.fixed_sparse = { 0, 5, 0, 0 };
+		sm.opt_sparse = bistro::repeated<uint8_t, 4>{ { 0, 7 } };
+		sm.sparse_bytes_arr = { { 0, 0x42u, 0 } };
+		sm.scalar_sparse = 300;
+		// Decode into dirty target to verify sparse=0 resets array elements properly
+		std::array<uint8_t, bistro::traits<SparseShowcase>::max_bytes> mwire{};
+		const auto mw = bistro::encode( sm, mwire );
+		if ( !mw || *mw != bistro::encoded_size( sm ) )
+			return false;
+		SparseShowcase sm_rx{};
+		sm_rx.fixed_sparse = { 9, 9, 9, 9 };
+		const auto mr = bistro::decode( std::span<const uint8_t>( mwire ).first( *mw ), sm_rx );
+		if ( !mr || *mr != *mw || !( sm_rx == sm ) )
+			return false;
+
+		// Mode 1 suppresses all-zero fixed_sparse (4 zero bits) & empty bounded sparse arrays
+		SparseShowcase sz{};
+		sz.rssi_hist = { { 0, 0, 0, 0, 0, 5, 8, 11 } };
+		// Mode 0 = 44b vs Mode 1 = 1(hdr) + 3(mask) + 33(rssi_hist len-1) + 1(opt=None) + 1(scalar=0) = 39b
+		if ( bistro::encoded_bits( sz ) != 39 )
+			return false;
+	}
+
 	return true;
 }
 

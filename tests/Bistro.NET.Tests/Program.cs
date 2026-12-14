@@ -375,6 +375,22 @@ internal static class Program
         var am1 = new AlignMessage { B = true };
         Check(am1.Encode(wire, out wn) == BistroError.Ok && wn == 3 && (wire[0] & 1) == 1, "AlignMessage Mode 1 smaller");
         Check(AlignMessage.Decode(wire[..wn], out amDec, out rn) == BistroError.Ok && rn == 3 && amDec == am1, "AlignMessage Mode 1 decode");
+
+        // Element-level sparse arrays + optional sparse
+        var ss = new SparseStruct();
+        ss.RssiHist.TrySet(new byte[] { 0, 0, 0, 0, 0, 5, 8, 11 });
+        Check(ss.Encode(wire, out wn) == BistroError.Ok && wn == 5, "SparseStruct 34b -> 5B");
+        Check(SparseStruct.Decode(wire[..wn], out var ssDec, out rn) == BistroError.Ok && rn == 5 && ssDec == ss, "SparseStruct decode");
+
+        var sm = new SparseShowcase { ScalarSparse = 300 };
+        sm.RssiHist.TrySet(new byte[] { 0, 0, 0, 0, 0, 5, 8, 11 });
+        sm.FixedSparse[1] = 5;
+        var optS = default(BistroRepeated<byte, SparseShowcase.OptSparseBuf>);
+        optS.TrySet(new byte[] { 0, 7 });
+        sm.OptSparse = optS;
+        sm.SparseBytesArr.TrySet(new byte[] { 0, 0x42, 0 });
+        Check(sm.Encode(wire, out wn) == BistroError.Ok, "SparseShowcase encode");
+        Check(SparseShowcase.Decode(wire[..wn], out var smDec, out rn) == BistroError.Ok && rn == wn && smDec == sm, "SparseShowcase decode");
     }
 
     public static int Main()

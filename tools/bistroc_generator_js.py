@@ -1154,8 +1154,6 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
 
 
 def _is_zero_field_js(t: TypeRef, expr: str) -> str:
-    if t.sparse:
-        return _is_zero_field_js(dataclasses.replace(t, sparse=False), expr)
     if t.optional:
         return f"({expr} === null || {expr} === undefined)"
     if t.base == "bytes":
@@ -1236,16 +1234,17 @@ def _measure_base_js(t: TypeRef, expr: str, bit_pos_var: str) -> str:
     return str(fp[1])
 
 
+def _emit_measure_elem_js(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.sparse:
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if (!({_is_zero_base_js(t, expr)})) {{ {pos_var} += {_measure_base_js(t, expr, pos_var)}; }}")
+        return
+    lines.append(f"{ind}{pos_var} += {_measure_base_js(t, expr, pos_var)};")
+
+
 def _emit_measure_field_js(
     t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}{pos_var} += 1;")
-        lines.append(f"{ind}if (!({_is_zero_field_js(inner, expr)})) {{")
-        _emit_measure_field_js(inner, expr, "true", lines, ind + "  ", pos_var)
-        lines.append(f"{ind}}}")
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}{pos_var} += 1;")
@@ -1287,16 +1286,16 @@ def _emit_measure_field_js(
         lim = f"Math.min({expr}.length, {t.array_size})" if t.truncated else f"{expr}.length"
         lines.append(f"{ind}for (let _i = 0, _n = {lim}; _i < _n; _i++) {{")
         lines.append(f"{ind}  const _e = {expr}[_i];")
-        lines.append(f"{ind}  {pos_var} += {_measure_base_js(t, '_e', pos_var)};")
+        _emit_measure_elem_js(t, "_e", lines, ind + "  ", pos_var)
         lines.append(f"{ind}}}")
         return
     if t.array_kind == "fixed":
         lines.append(f"{ind}for (let _i = 0; _i < {t.array_size}; _i++) {{")
         lines.append(f"{ind}  const _e = {expr}[_i];")
-        lines.append(f"{ind}  {pos_var} += {_measure_base_js(t, '_e', pos_var)};")
+        _emit_measure_elem_js(t, "_e", lines, ind + "  ", pos_var)
         lines.append(f"{ind}}}")
         return
-    lines.append(f"{ind}{pos_var} += {_measure_base_js(t, expr, pos_var)};")
+    _emit_measure_elem_js(t, expr, lines, ind, pos_var)
 
 
 def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str]) -> str:
@@ -1351,6 +1350,20 @@ def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
     return f"_wSbitsBig(w, {expr}, {w}, {cl});"
 
 
+def _emit_write_elem_js(
+    t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str
+) -> None:
+    if t.sparse:
+        lines.append(f"{ind}if ({_is_zero_base_js(t, expr)}) {{")
+        lines.append(f"{ind}  w.writeBits(0, 1);")
+        lines.append(f"{ind}}} else {{")
+        lines.append(f"{ind}  w.writeBits(1, 1);")
+        lines.append(f"{ind}  {_write_base_js(t, expr, sf, fbd, imp_alias)}")
+        lines.append(f"{ind}}}")
+        return
+    lines.append(f"{ind}{_write_base_js(t, expr, sf, fbd, imp_alias)}")
+
+
 def _emit_write_field_js(
     t: TypeRef,
     expr: str,
@@ -1361,15 +1374,6 @@ def _emit_write_field_js(
     lines: list[str],
     ind: str,
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}if ({_is_zero_field_js(inner, expr)}) {{")
-        lines.append(f"{ind}  w.writeBits(0, 1);")
-        lines.append(f"{ind}}} else {{")
-        lines.append(f"{ind}  w.writeBits(1, 1);")
-        _emit_write_field_js(inner, expr, "true", sf, fbd, imp_alias, lines, ind + "  ")
-        lines.append(f"{ind}}}")
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}if ({expr} !== null && {expr} !== undefined) {{")
@@ -1416,7 +1420,7 @@ def _emit_write_field_js(
         lines.append(f"{ind}  if (_lb > 0) w.writeBits(_len - _off, _lb);")
         lines.append(f"{ind}  for (let _i = 0; _i < _len; _i++) {{")
         lines.append(f"{ind}    const _e = {expr}[_i];")
-        lines.append(f"{ind}    {_write_base_js(t, '_e', sf, fbd, imp_alias)}")
+        _emit_write_elem_js(t, "_e", sf, fbd, imp_alias, lines, ind + "    ")
         lines.append(f"{ind}  }}")
         lines.append(f"{ind}}}")
         return
@@ -1425,11 +1429,11 @@ def _emit_write_field_js(
         lines.append(f"{ind}  if (!Array.isArray({expr}) || {expr}.length !== {t.array_size}) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);")
         lines.append(f"{ind}  for (let _i = 0; _i < {t.array_size}; _i++) {{")
         lines.append(f"{ind}    const _e = {expr}[_i];")
-        lines.append(f"{ind}    {_write_base_js(t, '_e', sf, fbd, imp_alias)}")
+        _emit_write_elem_js(t, "_e", sf, fbd, imp_alias, lines, ind + "    ")
         lines.append(f"{ind}  }}")
         lines.append(f"{ind}}}")
         return
-    lines.append(f"{ind}{_write_base_js(t, expr, sf, fbd, imp_alias)}")
+    _emit_write_elem_js(t, expr, sf, fbd, imp_alias, lines, ind)
 
 
 def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str]) -> str:
@@ -1486,6 +1490,13 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
     return f"_rSbitsBig(r, {w})"
 
 
+def _read_elem_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str]) -> str:
+    base_e = _read_base_js(t, sf, fbd, imp_alias)
+    if t.sparse:
+        return f"(r.readBits(1) !== 0 ? {base_e} : {_base_default_js(t, sf, fbd, imp_alias)})"
+    return base_e
+
+
 def _emit_read_field_js(
     t: TypeRef,
     target: str,
@@ -1496,14 +1507,6 @@ def _emit_read_field_js(
     lines: list[str],
     ind: str,
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}if (r.readBits(1) !== 0) {{")
-        _emit_read_field_js(inner, target, "true", sf, fbd, imp_alias, lines, ind + "  ")
-        lines.append(f"{ind}}} else {{")
-        lines.append(f"{ind}  {target} = {_field_default_js(inner, sf, fbd, imp_alias)};")
-        lines.append(f"{ind}}}")
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}if (r.readBits(1) !== 0) {{")
@@ -1534,18 +1537,18 @@ def _emit_read_field_js(
         lines.append(f"{ind}  const _n = (_lb > 0 ? r.readBits(_lb) : 0) + {off_e};")
         lines.append(f"{ind}  if (_n > {t.array_size}) throw new BistroCodecError(BistroErrorCode.INVALID_LENGTH);")
         lines.append(f"{ind}  const _arr = new Array(_n);")
-        lines.append(f"{ind}  for (let _i = 0; _i < _n; _i++) _arr[_i] = {_read_base_js(t, sf, fbd, imp_alias)};")
+        lines.append(f"{ind}  for (let _i = 0; _i < _n; _i++) _arr[_i] = {_read_elem_js(t, sf, fbd, imp_alias)};")
         lines.append(f"{ind}  {target} = _arr;")
         lines.append(f"{ind}}}")
         return
     if t.array_kind == "fixed":
         lines.append(f"{ind}{{")
         lines.append(f"{ind}  const _arr = new Array({t.array_size});")
-        lines.append(f"{ind}  for (let _i = 0; _i < {t.array_size}; _i++) _arr[_i] = {_read_base_js(t, sf, fbd, imp_alias)};")
+        lines.append(f"{ind}  for (let _i = 0; _i < {t.array_size}; _i++) _arr[_i] = {_read_elem_js(t, sf, fbd, imp_alias)};")
         lines.append(f"{ind}  {target} = _arr;")
         lines.append(f"{ind}}}")
         return
-    lines.append(f"{ind}{target} = {_read_base_js(t, sf, fbd, imp_alias)};")
+    lines.append(f"{ind}{target} = {_read_elem_js(t, sf, fbd, imp_alias)};")
 
 
 def _emit_measure_member_js(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str) -> None:

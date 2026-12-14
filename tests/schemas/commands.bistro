@@ -142,3 +142,15 @@ message AlignMessage {
   reserved 3;
   ubits5 tail;
 }
+
+struct SparseStruct {
+  sparse ubits7 rssi_hist[..MAX_VALUES];
+}
+
+message SparseShowcase {
+  sparse ubits7 rssi_hist[..MAX_VALUES];
+  sparse ubits4 fixed_sparse[4];
+  optional sparse ubits7 opt_sparse[..4];
+  sparse uint8 sparse_bytes_arr[..4];
+  sparse uint16 scalar_sparse;
+}

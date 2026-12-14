@@ -759,19 +759,25 @@ struct engine
 	/// `O(1)` Mode `0` zero-representation bit size of a maskable field `fd`.
 	[[nodiscard]] static size_t field_zero_bits( const type_desc& td, const field_desc& fd ) noexcept
 	{
-		if constexpr ( ( F & ( FEAT_OPTIONAL | FEAT_SPARSE ) ) != 0 )
-			if ( ( fd.flags & ( FL_OPTIONAL | FL_SPARSE ) ) != 0u )
+		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
+			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 				return 1u;
 		if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 			if ( ( fd.flags & FL_BOUNDED ) != 0u )
 				return ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
 		size_t base_z = fd.param;
-		if constexpr ( ( F & FEAT_NESTED ) != 0 )
-			if ( fd.op == OP_NESTED )
-				base_z = td.subs[fd.sub_idx].td->tag_or_zero;
-		if constexpr ( ( F & ( FEAT_VARUINT | FEAT_VARSINT ) ) != 0 )
-			if ( fd.op == OP_VARUINT || fd.op == OP_VARSINT || fd.op == OP_ENUM_VU || fd.op == OP_ENUM_VS )
-				base_z = 8u;
+		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
+			if ( ( fd.flags & FL_SPARSE ) != 0u )
+				base_z = 1u;
+		if ( base_z != 1u )
+		{
+			if constexpr ( ( F & FEAT_NESTED ) != 0 )
+				if ( fd.op == OP_NESTED )
+					base_z = td.subs[fd.sub_idx].td->tag_or_zero;
+			if constexpr ( ( F & ( FEAT_VARUINT | FEAT_VARSINT ) ) != 0 )
+				if ( fd.op == OP_VARUINT || fd.op == OP_VARSINT || fd.op == OP_ENUM_VU || fd.op == OP_ENUM_VS )
+					base_z = 8u;
+		}
 		if constexpr ( ( F & FEAT_FIXED ) != 0 )
 			if ( ( fd.flags & FL_FIXED ) != 0u )
 				return base_z * fd.bound;
@@ -830,6 +836,19 @@ struct engine
 		bit_pos += fd.param;
 	}
 
+	static void measure_elem_at( const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p, size_t& bit_pos ) noexcept
+	{
+		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
+			if ( ( fd.flags & FL_SPARSE ) != 0u )
+			{
+				bit_pos += 1u;
+				if ( !is_zero_base( td, fd, esz, p ) )
+					measure_base_at( td, fd, esz, p, bit_pos );
+				return;
+			}
+		measure_base_at( td, fd, esz, p, bit_pos );
+	}
+
 	static void measure_field_at( const type_desc& td, const field_desc& fd, const uint8_t* p, bool masked, size_t& bit_pos ) noexcept
 	{
 		if constexpr ( ( F & FEAT_PAD_ALIGN ) != 0 )
@@ -846,16 +865,6 @@ struct engine
 				return;
 			}
 		}
-		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
-			if ( ( fd.flags & FL_SPARSE ) != 0u )
-			{
-				field_desc inner = fd;
-				inner.flags = static_cast<uint8_t>( inner.flags & ~( FL_SPARSE | FL_MASKABLE ) );
-				bit_pos += 1u;
-				if ( !is_zero_field( td, inner, p ) )
-					measure_field_at( td, inner, p, true, bit_pos );
-				return;
-			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{
@@ -889,10 +898,12 @@ struct engine
 						bit_pos += masked ? ceil_log2_u32( fd.bound )
 						                  : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
 					}
-				if ( fd.op == OP_NESTED || fd.op == OP_VARUINT || fd.op == OP_VARSINT || fd.op == OP_ENUM_VU || fd.op == OP_ENUM_VS )
+				const bool sparse_elem = ( ( F & FEAT_SPARSE ) != 0 ) && ( ( fd.flags & FL_SPARSE ) != 0u );
+				if ( sparse_elem || fd.op == OP_NESTED || fd.op == OP_VARUINT || fd.op == OP_VARSINT ||
+				     fd.op == OP_ENUM_VU || fd.op == OP_ENUM_VS )
 				{
 					for ( size_t i = 0; i < n; ++i )
-						measure_base_at( td, fd, esz, p + i * esz, bit_pos );
+						measure_elem_at( td, fd, esz, p + i * esz, bit_pos );
 				}
 				else
 				{
@@ -900,7 +911,7 @@ struct engine
 				}
 				return;
 			}
-		measure_base_at( td, fd, esz, p, bit_pos );
+		measure_elem_at( td, fd, esz, p, bit_pos );
 	}
 
 	static void measure_msg_body_at( const type_desc& td, const uint8_t* obj, bool use_masked, uint32_t mask, size_t& bit_pos ) noexcept
@@ -1189,6 +1200,19 @@ struct engine
 		return ok_sentinel();
 	}
 
+	[[nodiscard]] static error write_elem( fast_writer& w, const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p ) noexcept
+	{
+		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
+			if ( ( fd.flags & FL_SPARSE ) != 0u )
+			{
+				const bool z = is_zero_base( td, fd, esz, p );
+				w.write_bits32( z ? 0u : 1u, 1u );
+				if ( z )
+					return ok_sentinel();
+			}
+		return write_base( w, td, fd, esz, p );
+	}
+
 	[[nodiscard]] static error write_field( fast_writer& w, const type_desc& td, const field_desc& fd, const uint8_t* p, bool masked ) noexcept
 	{
 		if constexpr ( ( F & FEAT_PAD_ALIGN ) != 0 )
@@ -1207,17 +1231,6 @@ struct engine
 				return ok_sentinel();
 			}
 		}
-		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
-			if ( ( fd.flags & FL_SPARSE ) != 0u )
-			{
-				field_desc inner = fd;
-				inner.flags = static_cast<uint8_t>( inner.flags & ~( FL_SPARSE | FL_MASKABLE ) );
-				const bool z = is_zero_field( td, inner, p );
-				w.write_bits32( z ? 0u : 1u, 1u );
-				if ( z )
-					return ok_sentinel();
-				return write_field( w, td, inner, p, true );
-			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{
@@ -1313,20 +1326,20 @@ struct engine
 						if ( lb > 0u )
 							w.write_bits32( static_cast<uint32_t>( masked ? n - 1u : n ), lb );
 					}
-				if ( fd.op == OP_UBITS && fd.param == 8u )
+				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & FL_SPARSE ) == 0u )
 				{
 					w.write_bytes( p, n );
 					return ok_sentinel();
 				}
 				for ( size_t i = 0; i < n; ++i )
 				{
-					const error err = write_base( w, td, fd, esz, p + i * esz );
+					const error err = write_elem( w, td, fd, esz, p + i * esz );
 					if ( !is_ok( err ) )
 						return err;
 				}
 				return ok_sentinel();
 			}
-		return write_base( w, td, fd, esz, p );
+		return write_elem( w, td, fd, esz, p );
 	}
 
 	BISTRO_SIZE_NOINLINE [[nodiscard]] static error write_type( fast_writer& w, const type_desc& td, const uint8_t* obj ) noexcept
@@ -1394,16 +1407,19 @@ struct engine
 		if constexpr ( ( F & FEAT_FIXED ) != 0 )
 			if ( ( fd.flags & FL_FIXED ) != 0u )
 				n = fd.bound;
+		for ( size_t i = 0; i < n; ++i )
+			zero_base( td, fd, esz, p + i * esz );
+	}
+
+	static void zero_base( const type_desc& td, const field_desc& fd, size_t esz, uint8_t* p ) noexcept
+	{
 		if constexpr ( ( F & FEAT_NESTED ) != 0 )
 			if ( fd.op == OP_NESTED )
 			{
-				const type_desc& sub = *td.subs[fd.sub_idx].td;
-				for ( size_t i = 0; i < n; ++i )
-					zero_type( sub, p + i * esz );
+				zero_type( *td.subs[fd.sub_idx].td, p );
 				return;
 			}
-		for ( size_t i = 0; i < n; ++i )
-			store_le( p + i * esz, esz, 0 );
+		store_le( p, esz, 0 );
 	}
 
 	static void zero_type( const type_desc& td, uint8_t* obj ) noexcept
@@ -1568,6 +1584,23 @@ struct engine
 		return ok_sentinel();
 	}
 
+	[[nodiscard]] static error read_elem( fast_reader& r, const type_desc& td, const field_desc& fd, size_t esz, uint8_t* p ) noexcept
+	{
+		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
+			if ( ( fd.flags & FL_SPARSE ) != 0u )
+			{
+				const bool nz = ( r.read_bits32( 1u ) != 0u );
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
+				if ( !nz )
+				{
+					zero_base( td, fd, esz, p );
+					return ok_sentinel();
+				}
+			}
+		return read_base( r, td, fd, esz, p );
+	}
+
 	[[nodiscard]] static error read_field( fast_reader& r, const type_desc& td, const field_desc& fd, uint8_t* p, bool masked ) noexcept
 	{
 		if constexpr ( ( F & FEAT_PAD_ALIGN ) != 0 )
@@ -1596,21 +1629,6 @@ struct engine
 				return ok_sentinel();
 			}
 		}
-		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
-			if ( ( fd.flags & FL_SPARSE ) != 0u )
-			{
-				const bool nz = ( r.read_bits32( 1u ) != 0u );
-				if ( r.eof )
-					return error::UNEXPECTED_EOF;
-				field_desc inner = fd;
-				inner.flags = static_cast<uint8_t>( inner.flags & ~( FL_SPARSE | FL_MASKABLE ) );
-				if ( !nz )
-				{
-					zero_field( td, inner, p );
-					return ok_sentinel();
-				}
-				return read_field( r, td, inner, p, true );
-			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{
@@ -1668,14 +1686,14 @@ struct engine
 						}
 						return ok_sentinel();
 					}
-				if ( fd.op == OP_UBITS && fd.param == 8u )
+				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & FL_SPARSE ) == 0u )
 				{
 					r.read_bytes( p, n );
 					return r.eof ? error::UNEXPECTED_EOF : ok_sentinel();
 				}
 				for ( uint32_t i = 0; i < n; ++i )
 				{
-					const error err = read_base( r, td, fd, esz, p + i * esz );
+					const error err = read_elem( r, td, fd, esz, p + i * esz );
 					if ( r.eof )
 						return error::UNEXPECTED_EOF;
 					if ( !is_ok( err ) )
@@ -1683,7 +1701,7 @@ struct engine
 				}
 				return ok_sentinel();
 			}
-		return read_base( r, td, fd, esz, p );
+		return read_elem( r, td, fd, esz, p );
 	}
 
 	BISTRO_SIZE_NOINLINE [[nodiscard]] static error read_type( fast_reader& r, const type_desc& td, uint8_t* obj ) noexcept

@@ -412,15 +412,17 @@ def base_max_bits(t: TypeRef) -> int:
 
 def type_max_bits(t: TypeRef) -> int:
     elem = base_max_bits(t)
+    if t.sparse:
+        elem += 1
     if t.array_kind == "fixed":
         assert t.array_size is not None
         bits = t.array_size * elem
     elif t.array_kind == "bounded":
         assert t.array_size is not None
-        bits = t.length_bits(t.sparse) + t.array_size * elem
+        bits = t.length_bits(False) + t.array_size * elem
     else:
         bits = elem
-    if t.optional or t.sparse:
+    if t.optional:
         bits += 1
     return bits
 
@@ -458,11 +460,11 @@ def base_zero_bits(t: TypeRef) -> int:
 
 
 def type_zero_bits(t: TypeRef) -> int:
-    if t.optional or t.sparse:
+    if t.optional:
         return 1
     if t.array_kind == "bounded":
         return t.length_bits(False)
-    elem = base_zero_bits(t)
+    elem = 1 if t.sparse else base_zero_bits(t)
     if t.array_kind == "fixed":
         assert t.array_size is not None
         return t.array_size * elem
@@ -512,7 +514,7 @@ def format_field_comment(f: Field) -> str:
     if t.array_kind == "fixed":
         parts.append(f"[{t.array_size}]")
     elif t.array_kind == "bounded":
-        parts.append(f"[..{t.array_size}] ({t.length_bits(t.sparse)}b len, max {type_max_bits(t)}b)")
+        parts.append(f"[..{t.array_size}] ({t.length_bits(False)}b len, max {type_max_bits(t)}b)")
     mods = [m for m, on in (("optional", t.optional), ("sparse", t.sparse), ("clamped", t.clamped), ("truncated", t.truncated)) if on]
     if mods:
         parts.append(", ".join(mods))
@@ -886,9 +888,6 @@ class Parser:
                 raise BistroError(f"Duplicate modifier {m_tok.value!r}", m_tok.loc)
             mods.add(m_tok.value)
 
-        if "optional" in mods and "sparse" in mods:
-            raise BistroError("'optional' and 'sparse' cannot be combined on the same field", loc)
-
         base, base_loc = self.parse_qual_ident()
         if not mods:
             loc = base_loc
@@ -1215,6 +1214,8 @@ def _validate_and_normalize_type(
     if t.base in ("bytes", "string", "ascii"):
         if t.array_kind == "none":
             raise BistroError(f"{t.base!r} requires a fixed or bounded length ({t.base}[N] or {t.base}[..Max])", t.loc)
+        if t.sparse:
+            raise BistroError(f"'sparse' is not allowed on {t.base!r}", t.loc)
         if t.clamped and t.base != "ascii":
             raise BistroError(f"'clamped' is not allowed on {t.base!r}", t.loc)
         return
@@ -1284,14 +1285,14 @@ def _canonical_type_sig(t: TypeRef) -> str:
         tag = "u" if fp[0] == "ubits" else "s"
         sig = f"{tag}{fp[1]}"
 
+    if t.sparse:
+        sig = f"~{sig}"
     if t.array_kind == "fixed":
         sig = f"{sig}[{t.array_size}]"
     elif t.array_kind == "bounded":
         sig = f"{sig}[..{t.array_size}]"
     if t.optional:
         sig = f"?{sig}"
-    elif t.sparse:
-        sig = f"~{sig}"
     return sig
 
 
@@ -1543,10 +1544,18 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 if f.type.array_kind != "none" and base_max_bits(f.type) == 0:
                     raise BistroError(f"Array element type {f.type.base!r} cannot have 0 wire bits", f.loc)
                 if f.type.sparse:
-                    inner = dataclasses.replace(f.type, sparse=False)
-                    if not _type_can_be_zero(inner) or type_zero_bits(inner) < 2:
+                    base_t = dataclasses.replace(
+                        f.type,
+                        array_kind="none",
+                        array_size=None,
+                        array_bound_ref=None,
+                        optional=False,
+                        sparse=False,
+                        truncated=False,
+                    )
+                    if not _type_can_be_zero(base_t) or base_zero_bits(base_t) < 2:
                         raise BistroError(
-                            f"'sparse' field {f.name!r} in {d.fqn} must be zeroable with >= 2 zero-form bits",
+                            f"'sparse' element type in {d.fqn}.{f.name} must be zeroable with >= 2 zero-form bits",
                             f.loc,
                         )
         elif isinstance(d, UnionDecl):

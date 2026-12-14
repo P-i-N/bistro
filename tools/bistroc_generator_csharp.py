@@ -309,10 +309,6 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
 
 
 def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], ind: str) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        _emit_is_zero_var(inner, expr, var_name, lines, ind)
-        return
     if t.optional:
         lines.append(f"{ind}bool {var_name} = !{expr}.HasValue;")
         return
@@ -384,19 +380,17 @@ def _bounded_len_exprs(t: TypeRef, masked_var: str | None) -> tuple[str, str]:
     return lb_expr, off_expr
 
 
+def _emit_measure_elem(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.sparse:
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if (!({_is_zero_base(t, expr)})) {pos_var} += {_measure_base(t, expr, pos_var)};")
+        return
+    lines.append(f"{ind}{pos_var} += {_measure_base(t, expr, pos_var)};")
+
+
 def _emit_measure_field(
     t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str, uid: int = 0
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        zv = f"_sz{uid}"
-        lines.append(f"{ind}{pos_var} += 1;")
-        _emit_is_zero_var(inner, expr, zv, lines, ind)
-        lines.append(f"{ind}if (!{zv}) {{")
-        _emit_measure_field(inner, expr, "true", lines, ind + "    ", pos_var, uid + 1)
-        lines.append(f"{ind}}}")
-        return
-
     if t.optional:
         lines.append(f"{ind}{pos_var} += 1;")
         lines.append(f"{ind}if ({expr}.HasValue) {{")
@@ -451,18 +445,24 @@ def _emit_measure_field(
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
         if t.truncated:
             lines.append(f"{ind}    int _lim = _sp.Length <= {t.array_size} ? _sp.Length : {t.array_size};")
-            lines.append(f"{ind}    for (int _i = 0; _i < _lim; _i++) {pos_var} += {_measure_base(t, '_sp[_i]', pos_var)};")
+            lines.append(f"{ind}    for (int _i = 0; _i < _lim; _i++) {{")
+            _emit_measure_elem(t, "_sp[_i]", lines, ind + "        ", pos_var)
+            lines.append(f"{ind}    }}")
         else:
-            lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {pos_var} += {_measure_base(t, '_sp[_i]', pos_var)};")
+            lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {{")
+            _emit_measure_elem(t, "_sp[_i]", lines, ind + "        ", pos_var)
+            lines.append(f"{ind}    }}")
         lines.append(f"{ind}}}")
         return
 
     if t.array_kind == "fixed":
         assert t.array_size is not None
-        lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {pos_var} += {_measure_base(t, f'{expr}[_i]', pos_var)};")
+        lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {{")
+        _emit_measure_elem(t, f"{expr}[_i]", lines, ind + "    ", pos_var)
+        lines.append(f"{ind}}}")
         return
 
-    lines.append(f"{ind}{pos_var} += {_measure_base(t, expr, pos_var)};")
+    _emit_measure_elem(t, expr, lines, ind, pos_var)
 
 
 def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind: str) -> None:
@@ -532,19 +532,21 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
             lines.append(f"{ind}if ((_err = w.WriteSBits({expr}, {w}, {cl})) != BistroError.Ok) return _err;")
 
 
+def _emit_write_elem(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind: str) -> None:
+    if t.sparse:
+        lines.append(f"{ind}if ({_is_zero_base(t, expr)}) {{")
+        lines.append(f"{ind}    if ((_err = w.WriteBool(false)) != BistroError.Ok) return _err;")
+        lines.append(f"{ind}}} else {{")
+        lines.append(f"{ind}    if ((_err = w.WriteBool(true)) != BistroError.Ok) return _err;")
+        _emit_write_base(t, expr, cur_pkg, lines, ind + "    ")
+        lines.append(f"{ind}}}")
+        return
+    _emit_write_base(t, expr, cur_pkg, lines, ind)
+
+
 def _emit_write_field(
     t: TypeRef, expr: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str, uid: int = 0
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        zv = f"_sz{uid}"
-        _emit_is_zero_var(inner, expr, zv, lines, ind)
-        lines.append(f"{ind}if ((_err = w.WriteBool(!{zv})) != BistroError.Ok) return _err;")
-        lines.append(f"{ind}if (!{zv}) {{")
-        _emit_write_field(inner, expr, "true", cur_pkg, lines, ind + "    ", uid + 1)
-        lines.append(f"{ind}}}")
-        return
-
     if t.optional:
         lines.append(f"{ind}if ((_err = w.WriteBool({expr}.HasValue)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}if ({expr}.HasValue) {{")
@@ -609,7 +611,7 @@ def _emit_write_field(
         lines.append(f"{ind}    if (_sp.Length < _off || _sp.Length > {t.array_size}) return BistroError.OutOfRange;")
         lines.append(f"{ind}    if (_lb > 0 && (_err = w.WriteUBits((ulong)(_sp.Length - _off), _lb)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {{")
-        _emit_write_base(t, "_sp[_i]", cur_pkg, lines, ind + "        ")
+        _emit_write_elem(t, "_sp[_i]", cur_pkg, lines, ind + "        ")
         lines.append(f"{ind}    }}")
         lines.append(f"{ind}}}")
         return
@@ -617,11 +619,11 @@ def _emit_write_field(
     if t.array_kind == "fixed":
         assert t.array_size is not None
         lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {{")
-        _emit_write_base(t, f"{expr}[_i]", cur_pkg, lines, ind + "    ")
+        _emit_write_elem(t, f"{expr}[_i]", cur_pkg, lines, ind + "    ")
         lines.append(f"{ind}}}")
         return
 
-    _emit_write_base(t, expr, cur_pkg, lines, ind)
+    _emit_write_elem(t, expr, cur_pkg, lines, ind)
 
 
 def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind: str) -> None:
@@ -711,19 +713,23 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
             lines.append(f"{ind}}}")
 
 
-def _emit_read_field(
-    t: TypeRef, field_name: str, target: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str
-) -> None:
+def _emit_read_elem(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind: str) -> None:
     if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _nz)) != BistroError.Ok) return _err;")
         lines.append(f"{ind}    if (_nz) {{")
-        _emit_read_field(inner, field_name, target, "true", cur_pkg, lines, ind + "        ")
+        _emit_read_base(t, target, cur_pkg, lines, ind + "        ")
+        lines.append(f"{ind}    }} else {{")
+        lines.append(f"{ind}        {target} = default;")
         lines.append(f"{ind}    }}")
         lines.append(f"{ind}}}")
         return
+    _emit_read_base(t, target, cur_pkg, lines, ind)
 
+
+def _emit_read_field(
+    t: TypeRef, field_name: str, target: str, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str
+) -> None:
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         inner_t = _field_cs_type(inner, field_name, cur_pkg)
@@ -767,7 +773,7 @@ def _emit_read_field(
         lines.append(f"{ind}    {target}.Count = _len;")
         lines.append(f"{ind}    var _wsp = {target}.AsWritableSpan();")
         lines.append(f"{ind}    for (int _i = 0; _i < _len; _i++) {{")
-        _emit_read_base(t, "_wsp[_i]", cur_pkg, lines, ind + "        ")
+        _emit_read_elem(t, "_wsp[_i]", cur_pkg, lines, ind + "        ")
         lines.append(f"{ind}    }}")
         lines.append(f"{ind}}}")
         return
@@ -775,11 +781,11 @@ def _emit_read_field(
     if t.array_kind == "fixed":
         assert t.array_size is not None
         lines.append(f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {{")
-        _emit_read_base(t, f"{target}[_i]", cur_pkg, lines, ind + "    ")
+        _emit_read_elem(t, f"{target}[_i]", cur_pkg, lines, ind + "    ")
         lines.append(f"{ind}}}")
         return
 
-    _emit_read_base(t, target, cur_pkg, lines, ind)
+    _emit_read_elem(t, target, cur_pkg, lines, ind)
 
 
 def _check_cs_members(d: Decl, raw_names: list[tuple[str, bool]]) -> None:

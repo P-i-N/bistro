@@ -728,8 +728,6 @@ def _is_zero_base_py(t: TypeRef, expr: str) -> str:
 
 
 def _is_zero_field_py(t: TypeRef, expr: str) -> str:
-    if t.sparse:
-        return _is_zero_field_py(dataclasses.replace(t, sparse=False), expr)
     if t.optional:
         return f"({expr} is None)"
     if t.base == "bytes":
@@ -808,15 +806,18 @@ def _bounded_lb_py(t: TypeRef, masked_var: str | None) -> str:
     return f"({l1} if {masked_var} else {l0})"
 
 
+def _emit_measure_elem_py(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.sparse:
+        lines.append(f"{ind}{pos_var} += 1")
+        lines.append(f"{ind}if not ({_is_zero_base_py(t, expr)}):")
+        lines.append(f"{ind}    {pos_var} += {_measure_base_py(t, expr, pos_var)}")
+        return
+    lines.append(f"{ind}{pos_var} += {_measure_base_py(t, expr, pos_var)}")
+
+
 def _emit_measure_field_py(
     t: TypeRef, expr: str, masked_var: str | None, lines: list[str], ind: str, pos_var: str
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}{pos_var} += 1")
-        lines.append(f"{ind}if not ({_is_zero_field_py(inner, expr)}):")
-        _emit_measure_field_py(inner, expr, "True", lines, ind + "    ", pos_var)
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}{pos_var} += 1")
@@ -855,13 +856,13 @@ def _emit_measure_field_py(
         lines.append(f"{ind}{pos_var} += {lb}")
         seq_expr = f"{expr}[:{t.array_size}]" if t.truncated else expr
         lines.append(f"{ind}for _e in {seq_expr}:")
-        lines.append(f"{ind}    {pos_var} += {_measure_base_py(t, '_e', pos_var)}")
+        _emit_measure_elem_py(t, "_e", lines, ind + "    ", pos_var)
         return
     if t.array_kind == "fixed":
         lines.append(f"{ind}for _e in {expr}:")
-        lines.append(f"{ind}    {pos_var} += {_measure_base_py(t, '_e', pos_var)}")
+        _emit_measure_elem_py(t, "_e", lines, ind + "    ", pos_var)
         return
-    lines.append(f"{ind}{pos_var} += {_measure_base_py(t, expr, pos_var)}")
+    _emit_measure_elem_py(t, expr, lines, ind, pos_var)
 
 
 def _write_base_py(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
@@ -897,6 +898,19 @@ def _write_base_py(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
     return f"_w_{fp[0]}(w, {expr}, {fp[1]}, {t.clamped})"
 
 
+def _emit_write_elem_py(
+    t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str
+) -> None:
+    if t.sparse:
+        lines.append(f"{ind}if {_is_zero_base_py(t, expr)}:")
+        lines.append(f"{ind}    w.write_bits(0, 1)")
+        lines.append(f"{ind}else:")
+        lines.append(f"{ind}    w.write_bits(1, 1)")
+        lines.append(f"{ind}    {_write_base_py(t, expr, sf, fbd)}")
+        return
+    lines.append(f"{ind}{_write_base_py(t, expr, sf, fbd)}")
+
+
 def _emit_write_field_py(
     t: TypeRef,
     expr: str,
@@ -906,14 +920,6 @@ def _emit_write_field_py(
     lines: list[str],
     ind: str,
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}if {_is_zero_field_py(inner, expr)}:")
-        lines.append(f"{ind}    w.write_bits(0, 1)")
-        lines.append(f"{ind}else:")
-        lines.append(f"{ind}    w.write_bits(1, 1)")
-        _emit_write_field_py(inner, expr, "True", sf, fbd, lines, ind + "    ")
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}w.write_bits(1 if {expr} is not None else 0, 1)")
@@ -950,14 +956,14 @@ def _emit_write_field_py(
         lines.append(f"{ind}_lb = {lb_e}")
         lines.append(f"{ind}if _lb: w.write_bits(len({seq_e}) - _off, _lb)")
         lines.append(f"{ind}for _e in {seq_e}:")
-        lines.append(f"{ind}    {_write_base_py(t, '_e', sf, fbd)}")
+        _emit_write_elem_py(t, "_e", sf, fbd, lines, ind + "    ")
         return
     if t.array_kind == "fixed":
         lines.append(f"{ind}if len({expr}) != {t.array_size}: raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)")
         lines.append(f"{ind}for _e in {expr}:")
-        lines.append(f"{ind}    {_write_base_py(t, '_e', sf, fbd)}")
+        _emit_write_elem_py(t, "_e", sf, fbd, lines, ind + "    ")
         return
-    lines.append(f"{ind}{_write_base_py(t, expr, sf, fbd)}")
+    _emit_write_elem_py(t, expr, sf, fbd, lines, ind)
 
 
 def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
@@ -994,6 +1000,13 @@ def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
     return f"_r_{fp[0]}(r, {fp[1]})"
 
 
+def _read_elem_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
+    base_e = _read_base_py(t, sf, fbd)
+    if t.sparse:
+        return f"({base_e} if r.read_bits(1) else {_base_default_py(t, sf, fbd)})"
+    return base_e
+
+
 def _emit_read_field_py(
     t: TypeRef,
     target: str,
@@ -1003,16 +1016,6 @@ def _emit_read_field_py(
     lines: list[str],
     ind: str,
 ) -> None:
-    if t.sparse:
-        inner = dataclasses.replace(t, sparse=False)
-        lines.append(f"{ind}if r.read_bits(1):")
-        _emit_read_field_py(inner, target, "True", sf, fbd, lines, ind + "    ")
-        lines.append(f"{ind}else:")
-        if target.startswith("obj."):
-            lines.append(f"{ind}    pass")
-        else:
-            lines.append(f"{ind}    {target} = {_field_default_py(inner, sf, fbd)}")
-        return
     if t.optional:
         inner = dataclasses.replace(t, optional=False)
         lines.append(f"{ind}if r.read_bits(1):")
@@ -1040,12 +1043,12 @@ def _emit_read_field_py(
         lines.append(f"{ind}_lb = {lb_e}")
         lines.append(f"{ind}_n = (r.read_bits(_lb) if _lb else 0) + {off_e}")
         lines.append(f"{ind}if _n > {t.array_size}: raise BistroCodecError(BistroErrorCode.INVALID_LENGTH)")
-        lines.append(f"{ind}{target} = [{_read_base_py(t, sf, fbd)} for _ in range(_n)]")
+        lines.append(f"{ind}{target} = [{_read_elem_py(t, sf, fbd)} for _ in range(_n)]")
         return
     if t.array_kind == "fixed":
-        lines.append(f"{ind}{target} = [{_read_base_py(t, sf, fbd)} for _ in range({t.array_size})]")
+        lines.append(f"{ind}{target} = [{_read_elem_py(t, sf, fbd)} for _ in range({t.array_size})]")
         return
-    lines.append(f"{ind}{target} = {_read_base_py(t, sf, fbd)}")
+    lines.append(f"{ind}{target} = {_read_elem_py(t, sf, fbd)}")
 
 
 def _emit_measure_member_py(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str) -> None:

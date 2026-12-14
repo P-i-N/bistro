@@ -221,6 +221,19 @@ def main() -> int:
         assert (v_am0[0] & 1) == 0, "AlignMessage tiebreak must select Mode 0"
         v_am1 = cmd.AlignMessage(b=True, a=0, aligned_val=0, tail=0).encode()
         assert (v_am1[0] & 1) == 1, "AlignMessage sparse must select Mode 1"
+        v_ss = cmd.SparseStruct(rssi_hist=[0, 0, 0, 0, 0, 5, 8, 11]).encode()
+        assert len(v_ss) == 5
+        v_sm = cmd.SparseShowcase(
+            rssi_hist=[0, 0, 0, 0, 0, 5, 8, 11],
+            fixed_sparse=[0, 5, 0, 0],
+            opt_sparse=[0, 7],
+            sparse_bytes_arr=[0, 0x42, 0],
+            scalar_sparse=300,
+        ).encode()
+        v_sm_opt_none = cmd.SparseShowcase(
+            rssi_hist=[0, 0, 0, 0, 0, 5, 8, 11],
+        ).encode()
+        assert len(v_sm_opt_none) == 5  # 39 bits in Mode 1
 
         # Verify float16 reference table for edge cases + full 16-bit bit patterns.
         f16_ref = []
@@ -493,6 +506,28 @@ int main()
 	ok &= verify_vector( "align_msg_m1",
 		am1,
 		std::array<uint8_t, {len(v_am1)}>{{ {hex_array(v_am1)} }} );
+
+	SparseStruct ss{{}};
+	ss.rssi_hist = {{ {{ 0, 0, 0, 0, 0, 5, 8, 11 }} }};
+	ok &= verify_vector( "sparse_struct",
+		ss,
+		std::array<uint8_t, {len(v_ss)}>{{ {hex_array(v_ss)} }} );
+
+	SparseShowcase sm{{}};
+	sm.rssi_hist = {{ {{ 0, 0, 0, 0, 0, 5, 8, 11 }} }};
+	sm.fixed_sparse = {{ 0, 5, 0, 0 }};
+	sm.opt_sparse = bistro::repeated<uint8_t, 4>{{ {{ 0, 7 }} }};
+	sm.sparse_bytes_arr = {{ {{ 0, 0x42u, 0 }} }};
+	sm.scalar_sparse = 300;
+	ok &= verify_vector( "sparse_showcase",
+		sm,
+		std::array<uint8_t, {len(v_sm)}>{{ {hex_array(v_sm)} }} );
+
+	SparseShowcase sm_none{{}};
+	sm_none.rssi_hist = {{ {{ 0, 0, 0, 0, 0, 5, 8, 11 }} }};
+	ok &= verify_vector( "sparse_showcase_opt_none",
+		sm_none,
+		std::array<uint8_t, {len(v_sm_opt_none)}>{{ {hex_array(v_sm_opt_none)} }} );
 
 	// Exhaustive 65,536 float16 verification against Python struct("<e")
 	for ( uint32_t i = 0; i < 65536u; ++i )
@@ -772,6 +807,23 @@ internal static class Program
             new AlignMessage {{ B = true }},
             new byte[] {{ {hex_array_cs(v_am1)} }});
 
+        var ss = new SparseStruct();
+        ss.RssiHist.TrySet(new byte[] {{ 0, 0, 0, 0, 0, 5, 8, 11 }});
+        ok &= Verify("sparse_struct", ss, new byte[] {{ {hex_array_cs(v_ss)} }});
+
+        var sm = new SparseShowcase {{ ScalarSparse = 300 }};
+        sm.RssiHist.TrySet(new byte[] {{ 0, 0, 0, 0, 0, 5, 8, 11 }});
+        sm.FixedSparse[1] = 5;
+        var optS = default(BistroRepeated<byte, SparseShowcase.OptSparseBuf>);
+        optS.TrySet(new byte[] {{ 0, 7 }});
+        sm.OptSparse = optS;
+        sm.SparseBytesArr.TrySet(new byte[] {{ 0, 0x42, 0 }});
+        ok &= Verify("sparse_showcase", sm, new byte[] {{ {hex_array_cs(v_sm)} }});
+
+        var smNone = new SparseShowcase();
+        smNone.RssiHist.TrySet(new byte[] {{ 0, 0, 0, 0, 0, 5, 8, 11 }});
+        ok &= Verify("sparse_showcase_opt_none", smNone, new byte[] {{ {hex_array_cs(v_sm_opt_none)} }});
+
         if (!ok) return 1;
         Console.WriteLine("wire_compat (C#): all vectors bit-identical");
         return 0;
@@ -825,6 +877,7 @@ import {{
   SCHEMA_HASH, MAX_VALUES, Command, SensorFlags, BootloaderCommand, WeaponStatus,
   Packet, DuplicateTypes, KitchenSink, NonZeroMessage, UnmaskedMessage,
   CompoundArrays, RangeFixedStruct, TextAndClamped, AlignStruct, AlignMessage,
+  SparseStruct, SparseShowcase,
   BistroCodecError, BistroErrorCode,
 }} from "./commands.bistro.js";
 import {{ MAC_LEN, AccelVec, OneBitStruct }} from "./common.bistro.js";
@@ -1013,6 +1066,24 @@ verify("align_msg_m1", AlignMessage,
   new AlignMessage({{ b: true, a: 0, aligned_val: 0, tail: 0 }}),
   [{hex_array_js(v_am1)}]);
 
+verify("sparse_struct", SparseStruct,
+  new SparseStruct({{ rssi_hist: [0, 0, 0, 0, 0, 5, 8, 11] }}),
+  [{hex_array_js(v_ss)}]);
+
+verify("sparse_showcase", SparseShowcase,
+  new SparseShowcase({{
+    rssi_hist: [0, 0, 0, 0, 0, 5, 8, 11],
+    fixed_sparse: [0, 5, 0, 0],
+    opt_sparse: [0, 7],
+    sparse_bytes_arr: [0, 0x42, 0],
+    scalar_sparse: 300,
+  }}),
+  [{hex_array_js(v_sm)}]);
+
+verify("sparse_showcase_opt_none", SparseShowcase,
+  new SparseShowcase({{ rssi_hist: [0, 0, 0, 0, 0, 5, 8, 11] }}),
+  [{hex_array_js(v_sm_opt_none)}]);
+
 // Strict validation checks
 const ksInf = new KitchenSink({{ f16: 65520.0 }});
 const {{ value: decInf }} = KitchenSink.decode(ksInf.encode());
@@ -1126,9 +1197,29 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
             "reserved bit count must be in 1..64",
         )
         expect_compile_error(
-            "optional_and_sparse",
-            'syntax = "bistro1"; package p; struct S { optional sparse uint16 x; }',
-            "'optional' and 'sparse' cannot be combined",
+            "sparse_bytes",
+            'syntax = "bistro1"; package p; struct S { sparse bytes b[..4]; }',
+            "'sparse' is not allowed on 'bytes'",
+        )
+        expect_compile_error(
+            "sparse_string",
+            'syntax = "bistro1"; package p; struct S { sparse string s[..4]; }',
+            "'sparse' is not allowed on 'string'",
+        )
+        expect_compile_error(
+            "sparse_ascii",
+            'syntax = "bistro1"; package p; struct S { sparse ascii a[..4]; }',
+            "'sparse' is not allowed on 'ascii'",
+        )
+        expect_compile_error(
+            "sparse_bool_array",
+            'syntax = "bistro1"; package p; struct S { sparse bool bits[4]; }',
+            "must be zeroable with >= 2 zero-form bits",
+        )
+        expect_compile_error(
+            "sparse_nonzero_range_array",
+            'syntax = "bistro1"; package p; struct S { sparse int<10, 20> arr[..4]; }',
+            "must be zeroable with >= 2 zero-form bits",
         )
         expect_compile_error(
             "fixed_non_multiple_step",
