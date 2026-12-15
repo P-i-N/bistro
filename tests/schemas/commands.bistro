@@ -29,20 +29,20 @@ message BootloaderCommand {
   uint8 param;
 }
 
-message WeaponStatus {
-  uint8 shot_counter;
+message DeviceStatus {
+  uint8 event_counter;
   optional bist.common.AccelVec accel;
   qnorm4<0.0, 1.0> battery;
-  uint8 ammo;
+  uint8 load_pct;
   ubits16 status_flags; // bit 0: charging, ...
-  uint16 last_shot_delta;
+  uint16 last_event_delta;
   ubits4 values[..MAX_VALUES];
 }
 
 union Packet {
   Ping;
   BootloaderCommand boot;
-  WeaponStatus weapon;
+  DeviceStatus status;
 }
 
 union DuplicateTypes {

@@ -4,53 +4,13 @@
 
 Write one `.bistro` schema. Compile it with a single zero-dependency Python script into bit-identical, strict codecs for **C++23**, **C# (.NET 8+)**, **JavaScript (ESM)**, and **Python 3.11+**.
 
-* **2.6x–3.7x smaller than Protobuf** (and 9x–31x smaller than minified JSON) on real command and telemetry packets.
+* **Bit-level density** — sub-byte integers (`ubits1..64`, `sbits2..64`), offset-encoded ranges (`int<min, max>`), quantized floats (`qnorm`, `fixed`), Bounded LEB128 varints, and zero-overhead `struct`s pack real command and telemetry frames into single CAN, BLE, or LoRa packets.
 * **Compile-time bit & byte bounds (`MaxBits <= 2032` / `MaxBytes <= 254`)** for every type — fits a 1-byte length prefix or a single 254-byte COBS block (`<= 256` B framed), with exact stack buffers and zero heap activity.
-* **Adaptive zero-suppression** — `message` (`<= 32` named fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter (stream-position-aware when `align` is present); individual fields can also opt into 1-bit `sparse` zero flags.
+* **Adaptive zero-suppression** — `message` (`<= 32` named fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter (stream-position-aware when `align` is present); individual fields or array elements can also opt into 1-bit `sparse` zero flags.
 * **Strict wire validation** — rejects out-of-range values on encode (unless `clamped` or `truncated`) and non-zero padding/reserved/align bits, mismatched `bit`/`byte` wire constants (`InvalidConstant`), invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8/ASCII, and overlong varints on decode.
 * **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.5 KB Flash for a single command (`encode` + `decode`, ~0.8 KB single-direction) on Arm Cortex-M4F / Cortex-M0+.
 
-See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** directly in your browser.
-
----
-
-## Wire Size: BISTRO vs. Protobuf vs. JSON
-
-On the `sensor.node.Packet` schema below, BISTRO keeps a full command inside a single **8-byte CAN 2.0 frame** (3 B vs. Protobuf's 11 B) and an active IMU + RSSI telemetry frame inside a single **20-byte BLE 4.x ATT notification** (14 B vs. Protobuf's 37 B):
-
-![Wire payload size comparison: BISTRO v1 vs Protobuf proto3 vs minified JSON](docs/size_comparison.svg)
-
-| Payload (`sensor.node.Packet`) | BISTRO v1 | Protobuf (proto3) | JSON (minified) | BISTRO Wire Bytes |
-| :--- | ---: | ---: | ---: | :--- |
-| **Heartbeat** (unit variant) | **1 B** (2b) | 2 B (2.0x) | 16 B (16x) | `00` |
-| **Sparse `NodeCommand`** (`arg = 0`) | **2 B** (16b) | 6 B (3.0x) | 62 B (31x) | `5D 41` |
-| **Full `NodeCommand`** | **3 B** (21b) | 11 B (3.7x) | 63 B (21x) | `29 AA 14` |
-| **Active `TelemetryFrame`** (IMU + 4 RSSI) | **14 B** (108b) | 37 B (2.6x) | 150 B (10.7x) | `52 09 30 00 FF 31 78 53 00 00 5A C2 EB 0F` |
-| **Full `TelemetryFrame`** (IMU + 16 RSSI) | **22 B** (175b) | 57 B (2.6x) | 193 B (8.8x) | `FA 0F 30 20 FF 39 84 D3 ...` |
-
----
-
-## Interactive Playground
-
-Try it live at **[p-i-n.github.io/bistro](https://p-i-n.github.io/bistro/)**, or open [`tools/playground.html`](tools/playground.html) directly in any browser (single self-contained HTML file, works offline, zero build step) to edit `.bistro` schemas live, encode JavaScript instances, decode raw hex captures, compare `Auto` vs. `Force Mode 0`, and inspect every bit and zero-suppression mask interactively:
-
-[![BISTRO interactive bit-stream playground](docs/playground.png)](https://p-i-n.github.io/bistro/)
-
----
-
-## BISTRO vs. Protobuf
-
-BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evolution for tight, predictable bit budgets:
-
-| Aspect | Protobuf (proto3) | BISTRO (v1) |
-| :--- | :--- | :--- |
-| **Schema matching** | Per-field tags, wire types, and unknown-field skipping on every message. | **Matching schemas on both ends** (no field numbers or wire tags). Verified out-of-band via a deterministic 32-bit `SchemaHash` over the canonical AST. |
-| **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
-| **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter), plus **`sparse`** 1-bit zero flags. |
-| **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii` (with `[N]`/`[..Max]` sized in UTF-8 bytes). |
-| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds (decimal, `0x` hex, `0b` binary), C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A` / constant wire `bit b0, ...` & `byte v0, ...` directives, field modifiers `optional`, `sparse`, `clamped`, `truncated`, and parenthesized element modifiers (`(optional T) items[..Max]`, `optional (optional sparse T) items[..Max]`, `MaxBits <= 2032`). |
-| **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
-| **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, mismatched `bit`/`byte` constants, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
+Start with [TUTORIAL.md](TUTORIAL.md) for a ground-up walkthrough of every feature, see [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar and wire rules, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** in your browser.
 
 ---
 
@@ -63,12 +23,7 @@ Define your protocol in a `.bistro` file:
 syntax = "bistro1";
 package sensor.node;
 
-const MAX_RSSI_HIST = 16;
-
-enum Mode : ubits3 {
-  IDLE = 0; SLEEP = 1; SAMPLE = 2; CALIBRATE = 3;
-  OTA = 4; RESET = 5; DIAGNOSTICS = 6;
-}
+const HISTORY_LEN = 16;
 
 flags StatusFlags : uint8 {
   CHARGING = 0;
@@ -83,28 +38,17 @@ struct ImuVec {
   qnorm10<-1.0, 1.0> z;
 }
 
-message NodeCommand {
-  ubits6 seq;
-  bool ack_required;
-  Mode mode;
-  uint8 arg;
-}
-
 message TelemetryFrame {
-  uint8 frame_id;
+  ubits10 frame_id;
   optional ImuVec accel;
   qnorm4<0.0, 1.0> battery;
   fixed<-40.0, 85.0, 0.25> temp_c;
   StatusFlags status;
   uint32 uptime_s;
-  truncated ubits4 rssi_hist[..MAX_RSSI_HIST];
-  clamped ascii label[..12];
-}
-
-union Packet {
-  Heartbeat;
-  NodeCommand cmd;
-  TelemetryFrame telemetry;
+  sbits7 rssi_hist[..HISTORY_LEN];
+  sparse int16 mem_allocs[..HISTORY_LEN];
+  align 8;
+  reserved 16;
 }
 ```
 
@@ -118,52 +62,127 @@ python3 tools/bistroc.py sensor_node.bistro -I ./schemas --print-info --clang-fo
   --python-out gen/py
 ```
 
+For a step-by-step introduction covering every type, modifier, wire directive, and idiom, see [TUTORIAL.md](TUTORIAL.md).
+
 ---
 
-## Wire Format at a Glance
+## Protocol Comparison
 
-All values are packed **LSB-first** into a continuous bitstream (bit 0 = `0x01`, bit 7 = `0x80`). Trailing unused bits in the final byte are zero-padded and strictly verified on decode.
+BISTRO uses a Protobuf-inspired schema syntax, trading wire-level schema evolution for tight, predictable bit budgets alongside other embedded binary protocols:
 
-### Adaptive `message` zero-suppression
+| Aspect | BISTRO (v1) | Protobuf (`nanopb`) | ASN.1 (UPER) | `bitproto` | Cyphal DSDL |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Wire alignment** | Bit-packed, LSB-first, 0 padding (explicit `align`/`reserved` optional) | Byte-aligned; 1+ B tag per populated field + nested length prefixes | Bit-packed, MSB-first (Unaligned PER) | Bit-packed, LSB-first, fixed-size frames | Bit-packed, LSB-first (explicit `voidN` padding) |
+| **Schema matching & evolution** | Matching schemas on both ends (no field numbers); verified out-of-band via deterministic 32-bit `SchemaHash` over canonical AST | Per-field tags and unknown-field skipping on every message | Extension markers (`...`) with bit-level extension flags and open types | Matching schemas by default; optional extensible mode adds 2-byte size prefixes | Matching major version; delimited `@extent` types for minor evolution |
+| **Zero suppression & sparsity** | Explicit `struct` (0 header bits) vs. adaptive `message` (1-bit header + `<= 32`-bit mask emitted only when strictly shorter), plus `optional` and per-element `sparse` 1-bit zero flags | Zero scalars omitted implicitly by skipping their tags (still pays tags on every non-zero field) | Static `OPTIONAL`/`DEFAULT` presence bitmap per `SEQUENCE` (always sent) | None (fixed-width bit layout; all fields always sent) | None (fixed scalar offsets; variable arrays carry length prefix) |
+| **Bit-widths, ranges & quantization** | `ubits1..64`, `sbits2..64`, `int<min, max>`, `qnorm2..24<min, max>`, `fixed<min, max, step>`, `float16`/`32`/`64`, Bounded LEB128 (`uint16..64`/`int16..64`), `flags`, UTF-8 `string`, 7-bit `ascii` | Byte-oriented `int32`/`64`, ZigZag `sint32`/`64`, `float`/`double` (no sub-byte ints or quantization) | Arbitrary `INTEGER (min..max)` in $\lceil \log_2(\text{span}+1) \rceil$ bits, `BIT STRING` (`REAL` is complex/rarely bit-packed) | `uint1..64`, `int1..64`, `bool`, `byte`, `enum` (no range-offset ints, varints, or quantized floats) | `uint1..64`, `int2..64`, `float16`/`32`/`64` (no range-offset ints, varints, or `qnorm`/`fixed`) |
+| **Bounds & memory model** | Always bounded in schema (`MaxBytes <= 254` / `MaxBits <= 2032`, fits single COBS block); exact stack buffers, zero heap | Unbounded in `.proto`; requires external `.options` sidecar for static capacities | Bounded only when `SIZE(...)` constraints are specified; C/C++ codecs often need heap/arena | Always statically bounded; fixed stack buffers, zero heap | Always statically bounded (`@extent` / max bits); zero-heap C/C++ (`Nunavut`) |
+| **Sum types** | Named `union` (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants | `oneof` (always nullable, shares parent tag space) | `CHOICE` with $\lceil \log_2(K) \rceil$-bit index | Not built in (manual tag + struct) | `@union` with $\lceil \log_2(K) \rceil$-bit tag |
+| **Wire validation** | Strict on encode & decode (range checks or explicit `clamped`/`truncated`, zero padding/reserved/align, `bit`/`byte` constants, enums, flags, tags, lengths, UTF-8/ASCII, canonical varints) | Permissive (accepts unknown enums, non-canonical varints, duplicate fields) | Strict constraint checks when enabled; complex spec & corner cases | Minimal (truncates/masks bit widths; no range, enum, or padding validation) | Saturates or truncates on encode; permissive on unknown/unused values on decode |
+| **Toolchain & targets** | Single zero-dependency Python compiler → C++23, C#, JS, Python + VS Code LSP & offline playground | `protoc` + `nanopb` plugin; broad ecosystem | Specialized compilers (`asn1c`, `asn1scc`, commercial tools) | Go compiler binary → C, Go, Python | `Nunavut` (Python/Jinja2) → C, C++, Python (coupled to Cyphal) |
 
-In `NodeCommand`, `seq` (6b), `mode` (3b), and `arg` (8b) are maskable (`M = 3`), while 1-bit `ack_required` (`bool`) stays inline because masking a 1-bit zero form can never save bits. The encoder chooses Mode `1` only when `saved_bits > M` (or `mask == 0` when `M == 1`, omitting the mask bit altogether):
+---
 
-![Adaptive zero-suppression bit layout for NodeCommand](docs/bit_layout.svg)
+## Wire Format
 
-### Bounded LEB128 varints & containers
+All values are packed **LSB-first** into a continuous bitstream (bit 0 = `0x01`, bit 7 = `0x80`) with zero implicit padding between fields or nested types. Trailing unused bits in the final byte are zero-padded and strictly verified on decode (`InvalidPadding`). Every top-level composite type is statically capped at `MaxBits <= 2032` (`MaxBytes <= 254`), fitting a 1-byte length prefix or a single 254-byte COBS block.
+
+### Types, Modifiers & Directives
+
+* **Integers & bitfields:** `bool` (1b), fixed-width `ubits1..64` / `sbits2..64` (`uint8`/`int8` alias `ubits8`/`sbits8`), offset-encoded `int<min, max>` in $\lceil \log_2(\text{max} - \text{min} + 1) \rceil$ bits, and **Bounded LEB128** varints `uint16`/`32`/`64` & ZigZag `int16`/`32`/`64` (final chunk omits the continuation bit).
+* **Floats & quantization:** IEEE 754 `float16` (16b), `float` (32b), `double` (64b); normalized `qnorm2..24<min, max>` (symmetric signed when `min == -max`, unsigned otherwise); and exact-step `fixed<min, max, step>` in $\lceil \log_2((\text{max} - \text{min}) / \text{step} + 1) \rceil$ bits.
+* **Enums, flags & text:** `enum : T` (validates defined values, must define `0`), `flags : ubitsW` (bit-index bitmask, validates `valid_mask`), `bytes[N]`/`[..Max]`, UTF-8 `string[N]`/`[..Max]`, and 7-bit printable `ascii[N]`/`[..Max]` (`0x20..0x7E`, capacities in UTF-8 bytes, `1..254`).
+* **Composites:** `struct` (0 header bits, `<= 32` fields), `message` (adaptive zero-suppression, `<= 32` fields), `union` (`1..255` variants with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants), fixed `T[N]` and bounded `T[..Max]` arrays, and compile-time `const` bounds (`decimal`, `0x`, `0b`).
+* **Modifiers:**
+  * `optional` — 1-bit presence flag (`0` = absent, `1` + value = present).
+  * `sparse` — per-element 1-bit zero flag (`0` = zero, `1` + value = non-zero) on scalars or array elements whose base zero form is `>= 2` bits.
+  * `clamped` — clamps out-of-range values to type bounds on encode (or replaces non-printable `ascii` with `'?'`) instead of returning `OutOfRange`.
+  * `truncated` — truncates over-capacity `[..Max]` arrays, `bytes`, `string` (on UTF-8 codepoint boundaries), and `ascii` to `Max` on encode instead of returning `OutOfRange`.
+  * **Parenthesized element modifiers** — on `T[N]` / `T[..Max]` arrays, `array_mods (elem_mods T) name[...]` separates container-level (`optional`, `truncated`) from per-element (`optional`, `sparse`, `clamped`) modifiers, e.g. `(optional ubits7) samples[..8];` or `optional (optional sparse ubits7) readings[..8];` (`0` = absent, `10` = `Some(0)`, `11` + `T` = `Some(x)`).
+* **Wire directives** (emit no host fields, allowed inside `struct` and `message`, `<= 64` total members):
+  * `reserved N;` (`1..64`) — `N` zero bits, verified zero on decode (`InvalidPadding`).
+  * `align A;` (`2, 4, 8, 16, 32, 64`) — pads with `0` bits to the next `A`-bit boundary relative to packet start, verified zero on decode.
+  * `bit b0, b1, ...;` / `byte v0, v1, ...;` — fixed constant bits/bytes (literals or `const`s) for sync words and hardware/protocol framing, strictly verified on decode (`InvalidConstant`).
+
+### Adaptive `message` Zero-Suppression
+
+A `struct` always writes every member with 0 header bits. A `message` adds a 1-bit **mode header** whenever it has `M >= 1` **maskable** fields (fields that can be zero and whose Mode `0` zero form is `>= 2` bits; `bool`, `ubits1`, `optional T`, scalar `sparse T`, `T[..1]`, and wire directives stay inline because masking a 0/1-bit zero form can never save bits):
+
+* **Mode `0` (Full):** `0` bit followed by all members in declaration order.
+* **Mode `1` (Masked):** `1` bit + `M`-bit presence mask (omitted when `M == 1`, since the single maskable field is implicitly zero), then non-maskable members inline and only the maskable fields whose mask bit is `1`. Masked bounded arrays (`Max >= 2`) encode `len - 1` in $\lceil \log_2(\text{Max}) \rceil$ bits (saving 1 bit whenever `Max` is a power of 2).
+
+The encoder measures both modes (accounting for exact stream bit positions when `align` is present) and emits **Mode `1` iff it is strictly shorter than Mode `0`**. Decoders accept any well-formed Mode `0` or Mode `1` stream without rejecting suboptimal mode selection.
+
+Example (`message NodeCommand { ubits6 seq; bool ack; ubits3 mode; uint8 arg; }` — `ack` is inline; `M = 3` maskable fields: `seq`, `mode`, `arg`):
 
 ```text
-Bounded LEB128 (uint32 / int32, 4 max data chunks + 4-bit tail, 8..36 bits; signed uses ZigZag):
+Full   (seq=5, ack=true,  mode=2, arg=0xA5):  Mode 0 = 19b vs Mode 1 = 22b -> Mode 0 (3 B: 8A 2A 05)
+  [ 0 (hdr) ][ seq: 6b ][ ack: 1b ][ mode: 3b ][ arg: 8b ][ 5b zero pad ]
+
+Sparse (seq=5, ack=false, mode=2, arg=0):     Mode 0 = 19b vs Mode 1 = 14b -> Mode 1 (2 B: 57 10)
+  [ 1 (hdr) ][ mask=110 (3b) ][ seq: 6b ][ ack: 1b ][ mode: 3b ][ 2b zero pad ]   (arg omitted, -5b)
+
+Idle   (seq=0, ack=false, mode=0, arg=0):     Mode 0 = 19b vs Mode 1 =  5b -> Mode 1 (1 B: 01)
+  [ 1 (hdr) ][ mask=000 (3b) ][ ack: 1b ][ 3b zero pad ]                           (3 fields omitted, -14b)
+```
+
+### Bounded LEB128 Varints & Containers
+
+```text
+Bounded LEB128 (uint32 / int32, 4 data chunks + 4-bit tail, 8..36 bits; signed uses ZigZag):
   1 chunk  (0..127 / -64..63):        [ 0 | 7b ]                                      =  8 bits
   2 chunks (128..16383):              [ 1 | 7b ][ 0 | 7b ]                            = 16 bits
   3 chunks (16384..2097151):          [ 1 | 7b ][ 1 | 7b ][ 0 | 7b ]                  = 24 bits
   4 chunks (2097152..268435455):      [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 0 | 7b ]        = 32 bits
   5 chunks (268435456..4294967295):   [ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 1 | 7b ][ 4b ]  = 36 bits
+  (uint16/int16: 8/16/18 bits; uint64/int64: 8..72 bits; overlong encodings -> InvalidVarint)
 
-optional T (1-bit field presence flag):
-  None: [ 0 ]
-  Some: [ 1 ][ encoded T ... ]
+optional T (1-bit presence):          None: [ 0 ]    Some(x): [ 1 ][ T ]
+sparse T (1-bit zero flag):           0:    [ 0 ]    x != 0:  [ 1 ][ T ]
+(optional sparse T) array element:    None: [ 0 ]    Some(0): [ 1 ][ 0 ]    Some(x): [ 1 ][ 1 ][ T ]
 
-sparse T / sparse T[..Max] (1-bit per-element zero flag):
-  scalar T zero:     [ 0 ]     scalar T non-zero:  [ 1 ][ encoded T ]
-  array element i=0: [ 0 ]     element i != 0:     [ 1 ][ encoded elem_i ]
+Bounded array sbits7 rssi_hist[..16] (17 possible lengths 0..16):
+  Mode 0 / struct / optional:         [ len   (5b: 0..16) ][ e0 (7b) ] ... [ eN-1 ]
+  Mode 1 (mask = 1, Max >= 2):        [ len-1 (4b: 0..15) ][ e0 (7b) ] ... [ eN-1 ]  (saves 1 bit)
 
-(optional T)[..Max] / optional (optional sparse T)[..Max] (per-element presence & sparse zero):
-  elem None:         [ 0 ]     elem Some(0):       [ 1 ][ 0 ]     elem Some(x!=0): [ 1 ][ 1 ][ encoded x ]
-
-Bounded array ubits4 rssi_hist[..16] (17 possible lengths 0..16):
-  Mode 0 / struct / optional:       [ len   (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 ]
-  Mode 1 (mask = 1, Max >= 2):      [ len-1 (4b: 0..15) ][ e0 (4b) ] ... [ eN-1 ]   (saves 1 bit)
-
-union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
-  Heartbeat (unit):  [ 00 ][ 000000 pad ]                                           -> 2 bits  [ 0x00 ]
-  cmd (sparse):      [ 10 ][ 14-bit NodeCommand (Mode 1) ]                          -> 16 bits [ 0x5D, 0x41 ]
-  telemetry:         [ 01 ][ TelemetryFrame ... ]
-
-Constant wire directives (protocol interop / sync words, strictly verified on decode):
-  struct Frame { byte 0xAA, 0b0101_0101; bit 1; reserved 7; NodeCommand cmd; }
-  -> [ 0xAA ][ 0x55 ][ 0x01 ][ NodeCommand ... ]
+Constant wire directives (protocol interop / sync words):
+  struct Frame { byte 0xAA, 0b0101_0101; bit 1; reserved 7; TelemetryFrame body; }
+  -> [ 0xAA ][ 0x55 ][ 0x01 ][ TelemetryFrame ... ]
 ```
+
+Every compiled unit and every individual type also gets a deterministic 32-bit FNV-1a **`SchemaHash`** over its canonical AST (independent of whitespace, comments, `const` aliases, `clamped`, and `truncated`) for out-of-band handshake checks.
+
+---
+
+## Interactive Playground
+
+Try BISTRO directly in your browser at **[p-i-n.github.io/bistro](https://p-i-n.github.io/bistro/)**, or open [`tools/playground.html`](tools/playground.html) locally — it is a single self-contained HTML file that works completely offline with zero build step. Edit `.bistro` schemas live, encode instances, decode raw hex captures, compare `Auto` vs. `Force Mode 0` / `Force Mode 1`, and inspect every bit and zero-suppression mask interactively.
+
+---
+
+## VS Code Extension
+
+Full IDE support for `.bistro` schemas lives in [`editors/vscode/`](editors/vscode/README.md), powered by the zero-dependency TypeScript `@bistro/core` compiler/codec engine (`editors/bistro-core/`):
+
+* **Language support:** TextMate syntax highlighting (including `bit`/`byte` directives, `0b...` binary literals, and parenthesized element modifiers), bracket/comment rules, folding, and snippets (`bistro`, `message`, `struct`, `union`, `enum`, `flags`, `qnorm`, `fixed`, `intrange`, `optarray`, `bit`, `byte`, `const`).
+* **Multi-file Language Server (LSP):** live diagnostics across `import`s with unsaved-buffer propagation, `<= 254` B packet-cap enforcement, naming convention warnings, Go to Definition, Find All References, Rename Symbol, clickable `import` links, Document Outline, Semantic Tokens, and context-aware Autocomplete.
+* **Protocol engineering tools:**
+  * **CodeLens** above `syntax` (unit `SchemaHash`) and every declaration (`min..max bits (bytes) · M bits mask · 0xHASH`), with one-click `Show/Hide field hints` for per-field bit widths and `Inspect`.
+  * **Cursor Status Bar & Rich Hover Cards** showing live wire bit widths, quantization math (`qnorm`, `fixed`, `int<min, max>`), LEB128 bounds, and zero-suppression mask indices.
+  * **Embedded Bitstream Inspector** (`BISTRO: Open Bitstream Inspector`) synced live with the active `.bistro` file (including multi-file `import`s), with `Auto` / `Force Mode 0` / `Force Mode 1` comparison, paged `Bit-Stream` / `Wire Bytes` / `Breakdown` views, and strict hex decoding.
+  * **Compiler integration:** `BISTRO: Compile Schema` command and `type: "bistro"` VS Code Task Provider wired to `tools/bistroc.py`.
+
+To build and test the extension locally:
+
+```sh
+npm --prefix editors/bistro-core test
+npm --prefix editors/vscode install
+npm --prefix editors/vscode run typecheck
+npm --prefix editors/vscode run build
+npm --prefix editors/vscode test
+```
+
+Open `editors/vscode` in VS Code and press **F5** to launch an Extension Development Host, or package a `.vsix` with `npx @vscode/vsce package`. See [`editors/vscode/README.md`](editors/vscode/README.md) for details.
 
 ---
 
@@ -183,36 +202,30 @@ bool round_trip()
 {
 	using namespace sensor::node;
 
-	std::array<uint8_t, bistro::traits<NodeCommand>::max_bytes> wire{};
+	std::array<uint8_t, bistro::traits<TelemetryFrame>::max_bytes> wire{};
 
-	const NodeCommand tx{
-		.seq = 5,
-		.ack_required = true,
-		.mode = Mode::SAMPLE,
-		.arg = 0xA5u,
+	const TelemetryFrame tx{
+		.frame_id = 42,
+		.accel = std::nullopt,
+		.battery = 1.0f,
+		.temp_c = 22.5f,
+		.status = StatusFlags::GPS_LOCK,
+		.uptime_s = 3600,
+		.rssi_hist = { { -58, -61, -55 } },
+		.mem_allocs = { { 0, 128, 0, 0 } },
 	};
 
 	const auto written = bistro::encode( tx, wire ); // std::expected<size_t, bistro::error>
 	if ( !written )
 		return false;
 
-	NodeCommand rx{};
+	TelemetryFrame rx{};
 	const auto read = bistro::decode( std::span<const uint8_t>( wire ).first( *written ), rx );
 	return read && *read == *written && rx == tx;
 }
 ```
 
-Unions inherit from `bistro::union_of`, provide `make_<variant>` factories, and support compile-time exhaustive `bistro::match` (with optional `bistro::otherwise_t` fallback arms):
-
-```cpp
-const Packet packet = Packet::make_cmd( NodeCommand{ .seq = 1, .mode = Mode::SAMPLE, .arg = 42 } );
-
-const uint8_t value = bistro::match(
-	packet,
-	[]( bistro::union_tag<Packet::Tag::Heartbeat> ) { return uint8_t{ 0 }; },
-	[]( const NodeCommand& c ) { return c.arg; },
-	[]( const TelemetryFrame& t ) { return t.frame_id; } );
-```
+Unions inherit from `bistro::union_of`, provide `make_<variant>` factories, and support compile-time exhaustive `bistro::match` (with optional `bistro::otherwise_t` fallback arms); see [TUTORIAL.md](TUTORIAL.md) for union examples.
 
 **CMake integration:** `add_subdirectory(bistro)` (or `FetchContent` / `find_package(bistro CONFIG)`), `target_link_libraries(app PRIVATE bistro::bistro)`, and `bistro_generate_cpp(TARGET app SCHEMAS sensor_node.bistro)`. Or simply add `src/` to your include path with `-std=c++23`.
 
@@ -225,20 +238,24 @@ using System;
 using Sensor.Node;
 using Bistro;
 
-Span<byte> wire = stackalloc byte[NodeCommand.MaxBytes];
+Span<byte> wire = stackalloc byte[TelemetryFrame.MaxBytes];
 
-var tx = new NodeCommand
+var tx = new TelemetryFrame
 {
-    Seq = 5,
-    AckRequired = true,
-    Mode = Mode.Sample,
-    Arg = 0xA5,
+    FrameId = 42,
+    Accel = null,
+    Battery = 1.0f,
+    TempC = 22.5f,
+    Status = StatusFlags.GpsLock,
+    UptimeS = 3600,
 };
+tx.RssiHist.TrySet([-58, -61, -55]);
+tx.MemAllocs.TrySet([0, 128, 0, 0]);
 
 if (tx.Encode(wire, out int written) != BistroError.Ok)
     return;
 
-if (NodeCommand.Decode(wire[..written], out var rx, out int read) == BistroError.Ok)
+if (TelemetryFrame.Decode(wire[..written], out var rx, out int read) == BistroError.Ok)
 {
     // rx == tx
 }
@@ -251,29 +268,42 @@ Reference `src/Bistro.NET/Bistro.NET.csproj` (defaults to `net8.0`; override wit
 Zero-dependency ES modules (`bistro_runtime.js` + `<schema>.bistro.js`) for browsers, Node.js, Deno, and Bun using `Uint8Array`, `DataView`, `BigInt` for integers outside safe range and `>= 32`-bit `flags`, and strict `SPEC.md` validation.
 
 ```js
-import { Mode, NodeCommand } from "./gen/js/sensor_node.bistro.js";
+import { StatusFlags, TelemetryFrame } from "./gen/js/sensor_node.bistro.js";
 
-const tx = new NodeCommand({
-  seq: 5,
-  ack_required: true,
-  mode: Mode.SAMPLE,
-  arg: 0xA5,
+const tx = new TelemetryFrame({
+  frame_id: 42,
+  accel: null,
+  battery: 1.0,
+  temp_c: 22.5,
+  status: StatusFlags.GPS_LOCK,
+  uptime_s: 3600,
+  rssi_hist: [-58, -61, -55],
+  mem_allocs: [0, 128, 0, 0],
 });
 
 const wire = tx.encode(); // Uint8Array
-const { value: rx, bytesRead } = NodeCommand.decode(wire);
+const { value: rx, bytesRead } = TelemetryFrame.decode(wire);
 ```
 
 ### Python 3.11+ (`--python-out`)
 
-Self-contained `@dataclass` + `IntEnum` modules (`bistro_runtime.py` + `<schema>_bistro.py`) with zero external dependencies, ideal for tooling, HIL test benches, and protocol scripting.
+Self-contained `@dataclass` + `IntEnum`/`IntFlag` modules (`bistro_runtime.py` + `<schema>_bistro.py`) with zero external dependencies, ideal for tooling, HIL test benches, and protocol scripting.
 
 ```python
-from sensor_node_bistro import Mode, NodeCommand
+from sensor_node_bistro import StatusFlags, TelemetryFrame
 
-tx = NodeCommand(seq=5, ack_required=True, mode=Mode.SAMPLE, arg=0xA5)
+tx = TelemetryFrame(
+    frame_id=42,
+    accel=None,
+    battery=1.0,
+    temp_c=22.5,
+    status=StatusFlags.GPS_LOCK,
+    uptime_s=3600,
+    rssi_hist=[-58, -61, -55],
+    mem_allocs=[0, 128, 0, 0],
+)
 wire = tx.encode()  # bytes
-rx, bytes_read = NodeCommand.decode(wire)
+rx, bytes_read = TelemetryFrame.decode(wire)
 ```
 
 ---
@@ -281,6 +311,8 @@ rx, bytes_read = NodeCommand.decode(wire)
 ## Repository Layout
 
 ```text
+TUTORIAL.md         Step-by-step guide to BISTRO concepts and features
+SPEC.md             Complete BISTRO v1 grammar, wire format & SchemaHash spec
 src/
   bistro/           Header-only C++23 runtime (<bistro/bistro.hpp>)
   Bistro.NET/       Zero-allocation C# (.NET 8+) runtime (namespace Bistro)
@@ -291,10 +323,9 @@ tools/
   bistroc_generator_js.py      JavaScript (ES module) generator
   bistroc_generator_python.py  Python 3.11+ reference generator
   playground.html              Self-contained interactive schema & bitstream inspector
-docs/
-  size_comparison.svg          Wire payload size comparison chart
-  bit_layout.svg               Adaptive zero-suppression bit layout diagram
-  playground.png               Playground screenshot
+editors/
+  bistro-core/      Zero-dependency TypeScript BISTRO compiler & codec engine
+  vscode/           VS Code extension (syntax, multi-file LSP, CodeLens, Bitstream Inspector)
 tests/
   schemas/          Shared .bistro test schemas
   compile_fail/     Compile-time static_assert tests
@@ -329,6 +360,15 @@ When `arm-none-eabi-g++` is on `PATH`, CTest also compiles all C++ test targets 
 ```sh
 python3 tools/bistroc.py tests/schemas/commands.bistro -I tests/schemas --csharp-out tests/Bistro.NET.Tests/generated
 dotnet run --project tests/Bistro.NET.Tests/Bistro.NET.Tests.csproj -c Release
+```
+
+### VS Code extension & `@bistro/core` tests
+
+```sh
+npm --prefix editors/bistro-core test
+npm --prefix editors/vscode run typecheck
+npm --prefix editors/vscode run build
+npm --prefix editors/vscode test
 ```
 
 ## License

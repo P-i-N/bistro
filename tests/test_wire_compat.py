@@ -95,37 +95,37 @@ def main() -> int:
         v_boot_sparse = cmd.BootloaderCommand(request_id=5, failed=False, cmd=cmd.Command.VERSION, param=0).encode()
         v_boot_zero = cmd.BootloaderCommand().encode()
 
-        v_weapon_typical = cmd.WeaponStatus(
-            shot_counter=42,
+        v_device_typical = cmd.DeviceStatus(
+            event_counter=42,
             accel=None,
             battery=0.5,
-            ammo=17,
+            load_pct=17,
             status_flags=1,
-            last_shot_delta=12,
+            last_event_delta=12,
             values=[],
         ).encode()
         # Near-zero qnorm4 (0.01 * 15 = 0.15 < 0.5 -> q == 0) must be zero-suppressed identically across languages!
-        v_weapon_near_zero = cmd.WeaponStatus(
+        v_device_near_zero = cmd.DeviceStatus(
             battery=0.01,
             accel=cb.AccelVec(x=0.0, y=0.0, z=0.0),
         ).encode()
-        assert len(cmd.WeaponStatus(battery=0.01).encode()) == 1
-        v_weapon_full = cmd.WeaponStatus(
-            shot_counter=255,
+        assert len(cmd.DeviceStatus(battery=0.01).encode()) == 1
+        v_device_full = cmd.DeviceStatus(
+            event_counter=255,
             accel=cb.AccelVec(x=-1.0, y=0.0, z=1.0),
             battery=1.0,
-            ammo=200,
+            load_pct=200,
             status_flags=0xCAFE,
-            last_shot_delta=65535,
+            last_event_delta=65535,
             values=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         ).encode()
-        v_weapon_opt_a = cmd.WeaponStatus(
-            shot_counter=1,
+        v_device_opt_a = cmd.DeviceStatus(
+            event_counter=1,
             accel=None,
             battery=0.0,
-            ammo=0,
+            load_pct=0,
             status_flags=0,
-            last_shot_delta=0,
+            last_event_delta=0,
             values=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0],
         ).encode()
 
@@ -316,7 +316,7 @@ int main()
 {{
 	static_assert( bist::commands::kSchemaHash == 0x{cmd.SCHEMA_HASH:08X}u );
 	static_assert( bistro::traits<BootloaderCommand>::schema_hash == 0x{cmd.BootloaderCommand.SCHEMA_HASH:08X}u );
-	static_assert( bistro::traits<WeaponStatus>::schema_hash == 0x{cmd.WeaponStatus.SCHEMA_HASH:08X}u );
+	static_assert( bistro::traits<DeviceStatus>::schema_hash == 0x{cmd.DeviceStatus.SCHEMA_HASH:08X}u );
 	static_assert( bistro::traits<Packet>::schema_hash == 0x{cmd.Packet.SCHEMA_HASH:08X}u );
 	static_assert( bistro::traits<CompoundArrays>::schema_hash == 0x{cmd.CompoundArrays.SCHEMA_HASH:08X}u );
 
@@ -334,34 +334,34 @@ int main()
 		BootloaderCommand{{}},
 		std::array<uint8_t, {len(v_boot_zero)}>{{ {hex_array(v_boot_zero)} }} );
 
-	ok &= verify_vector( "weapon_typical",
-		WeaponStatus{{
-			.shot_counter = 42, .accel = std::nullopt, .battery = 0.5f, .ammo = 17,
-			.status_flags = 1, .last_shot_delta = 12, .values = {{}},
+	ok &= verify_vector( "device_typical",
+		DeviceStatus{{
+			.event_counter = 42, .accel = std::nullopt, .battery = 0.5f, .load_pct = 17,
+			.status_flags = 1, .last_event_delta = 12, .values = {{}},
 		}},
-		std::array<uint8_t, {len(v_weapon_typical)}>{{ {hex_array(v_weapon_typical)} }} );
+		std::array<uint8_t, {len(v_device_typical)}>{{ {hex_array(v_device_typical)} }} );
 
-	ok &= verify_vector( "weapon_near_zero",
-		WeaponStatus{{
+	ok &= verify_vector( "device_near_zero",
+		DeviceStatus{{
 			.accel = AccelVec{{ 0.0f, 0.0f, 0.0f }}, .battery = 0.01f,
 		}},
-		std::array<uint8_t, {len(v_weapon_near_zero)}>{{ {hex_array(v_weapon_near_zero)} }} );
+		std::array<uint8_t, {len(v_device_near_zero)}>{{ {hex_array(v_device_near_zero)} }} );
 
-	ok &= verify_vector( "weapon_full",
-		WeaponStatus{{
-			.shot_counter = 255, .accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .ammo = 200,
-			.status_flags = 0xCAFEu, .last_shot_delta = 65535,
+	ok &= verify_vector( "device_full",
+		DeviceStatus{{
+			.event_counter = 255, .accel = AccelVec{{ -1.0f, 0.0f, 1.0f }}, .battery = 1.0f, .load_pct = 200,
+			.status_flags = 0xCAFEu, .last_event_delta = 65535,
 			.values = {{ {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }} }},
 		}},
-		std::array<uint8_t, {len(v_weapon_full)}>{{ {hex_array(v_weapon_full)} }} );
+		std::array<uint8_t, {len(v_device_full)}>{{ {hex_array(v_device_full)} }} );
 
-	ok &= verify_vector( "weapon_opt_a",
-		WeaponStatus{{
-			.shot_counter = 1, .accel = std::nullopt, .battery = 0.0f, .ammo = 0,
-			.status_flags = 0, .last_shot_delta = 0,
+	ok &= verify_vector( "device_opt_a",
+		DeviceStatus{{
+			.event_counter = 1, .accel = std::nullopt, .battery = 0.0f, .load_pct = 0,
+			.status_flags = 0, .last_event_delta = 0,
 			.values = {{ {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }} }},
 		}},
-		std::array<uint8_t, {len(v_weapon_opt_a)}>{{ {hex_array(v_weapon_opt_a)} }} );
+		std::array<uint8_t, {len(v_device_opt_a)}>{{ {hex_array(v_device_opt_a)} }} );
 
 	ok &= verify_vector( "pkt_ping",
 		Packet::make_Ping(),
@@ -661,12 +661,12 @@ internal static class Program
     {{
         uint hUnit = Bist.Commands.BistroSchema.SchemaHash;
         uint hBoot = BootloaderCommand.SchemaHash;
-        uint hWeap = WeaponStatus.SchemaHash;
+        uint hDev = DeviceStatus.SchemaHash;
         uint hPkt = Packet.SchemaHash;
         uint hComp = CompoundArrays.SchemaHash;
         if (hUnit != 0x{cmd.SCHEMA_HASH:08X}u ||
             hBoot != 0x{cmd.BootloaderCommand.SCHEMA_HASH:08X}u ||
-            hWeap != 0x{cmd.WeaponStatus.SCHEMA_HASH:08X}u ||
+            hDev != 0x{cmd.DeviceStatus.SCHEMA_HASH:08X}u ||
             hPkt != 0x{cmd.Packet.SCHEMA_HASH:08X}u ||
             hComp != 0x{cmd.CompoundArrays.SCHEMA_HASH:08X}u)
         {{
@@ -688,29 +688,29 @@ internal static class Program
             default(BootloaderCommand),
             new byte[] {{ {hex_array_cs(v_boot_zero)} }});
 
-        ok &= Verify("weapon_typical",
-            new WeaponStatus {{ ShotCounter = 42, Accel = null, Battery = 0.5f, Ammo = 17, StatusFlags = 1, LastShotDelta = 12 }},
-            new byte[] {{ {hex_array_cs(v_weapon_typical)} }});
+        ok &= Verify("device_typical",
+            new DeviceStatus {{ EventCounter = 42, Accel = null, Battery = 0.5f, LoadPct = 17, StatusFlags = 1, LastEventDelta = 12 }},
+            new byte[] {{ {hex_array_cs(v_device_typical)} }});
 
-        ok &= Verify("weapon_near_zero",
-            new WeaponStatus {{ Accel = new AccelVec {{ X = 0.0f, Y = 0.0f, Z = 0.0f }}, Battery = 0.01f }},
-            new byte[] {{ {hex_array_cs(v_weapon_near_zero)} }});
+        ok &= Verify("device_near_zero",
+            new DeviceStatus {{ Accel = new AccelVec {{ X = 0.0f, Y = 0.0f, Z = 0.0f }}, Battery = 0.01f }},
+            new byte[] {{ {hex_array_cs(v_device_near_zero)} }});
 
-        var wf = new WeaponStatus
+        var df = new DeviceStatus
         {{
-            ShotCounter = 255,
+            EventCounter = 255,
             Accel = new AccelVec {{ X = -1.0f, Y = 0.0f, Z = 1.0f }},
             Battery = 1.0f,
-            Ammo = 200,
+            LoadPct = 200,
             StatusFlags = 0xCAFE,
-            LastShotDelta = 65535,
+            LastEventDelta = 65535,
         }};
-        wf.Values.TrySet(new byte[] {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }});
-        ok &= Verify("weapon_full", wf, new byte[] {{ {hex_array_cs(v_weapon_full)} }});
+        df.Values.TrySet(new byte[] {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }});
+        ok &= Verify("device_full", df, new byte[] {{ {hex_array_cs(v_device_full)} }});
 
-        var woa = new WeaponStatus {{ ShotCounter = 1 }};
-        woa.Values.TrySet(new byte[] {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }});
-        ok &= Verify("weapon_opt_a", woa, new byte[] {{ {hex_array_cs(v_weapon_opt_a)} }});
+        var doa = new DeviceStatus {{ EventCounter = 1 }};
+        doa.Values.TrySet(new byte[] {{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 }});
+        ok &= Verify("device_opt_a", doa, new byte[] {{ {hex_array_cs(v_device_opt_a)} }});
 
         ok &= Verify("pkt_ping", Packet.FromPing(), new byte[] {{ {hex_array_cs(v_pkt_ping)} }});
         ok &= Verify("pkt_boot",
@@ -874,7 +874,7 @@ internal static class Program
             js_compat.write_text(f'''\
 import assert from "node:assert/strict";
 import {{
-  SCHEMA_HASH, MAX_VALUES, Command, SensorFlags, BootloaderCommand, WeaponStatus,
+  SCHEMA_HASH, MAX_VALUES, Command, SensorFlags, BootloaderCommand, DeviceStatus,
   Packet, DuplicateTypes, KitchenSink, NonZeroMessage, UnmaskedMessage,
   CompoundArrays, RangeFixedStruct, TextAndClamped, AlignStruct, AlignMessage,
   SparseStruct, SparseShowcase,
@@ -885,7 +885,7 @@ import {{ _floatToF16Bits, _f16BitsToFloat }} from "./bistro_runtime.js";
 
 assert.equal(SCHEMA_HASH, 0x{cmd.SCHEMA_HASH:08X});
 assert.equal(BootloaderCommand.SCHEMA_HASH, 0x{cmd.BootloaderCommand.SCHEMA_HASH:08X});
-assert.equal(WeaponStatus.SCHEMA_HASH, 0x{cmd.WeaponStatus.SCHEMA_HASH:08X});
+assert.equal(DeviceStatus.SCHEMA_HASH, 0x{cmd.DeviceStatus.SCHEMA_HASH:08X});
 assert.equal(Packet.SCHEMA_HASH, 0x{cmd.Packet.SCHEMA_HASH:08X});
 assert.equal(CompoundArrays.SCHEMA_HASH, 0x{cmd.CompoundArrays.SCHEMA_HASH:08X});
 assert.equal(MAX_VALUES, 16);
@@ -926,33 +926,33 @@ verify("boot_zero", BootloaderCommand,
   new BootloaderCommand(),
   [{hex_array_js(v_boot_zero)}]);
 
-verify("weapon_typical", WeaponStatus,
-  new WeaponStatus({{ shot_counter: 42, accel: null, battery: 0.5, ammo: 17, status_flags: 1, last_shot_delta: 12, values: [] }}),
-  [{hex_array_js(v_weapon_typical)}]);
+verify("device_typical", DeviceStatus,
+  new DeviceStatus({{ event_counter: 42, accel: null, battery: 0.5, load_pct: 17, status_flags: 1, last_event_delta: 12, values: [] }}),
+  [{hex_array_js(v_device_typical)}]);
 
-verify("weapon_near_zero", WeaponStatus,
-  new WeaponStatus({{ accel: new AccelVec({{ x: 0.0, y: 0.0, z: 0.0 }}), battery: 0.01 }}),
-  [{hex_array_js(v_weapon_near_zero)}]);
-assert.equal(new WeaponStatus({{ battery: 0.01 }}).encode().length, 1);
+verify("device_near_zero", DeviceStatus,
+  new DeviceStatus({{ accel: new AccelVec({{ x: 0.0, y: 0.0, z: 0.0 }}), battery: 0.01 }}),
+  [{hex_array_js(v_device_near_zero)}]);
+assert.equal(new DeviceStatus({{ battery: 0.01 }}).encode().length, 1);
 
-verify("weapon_full", WeaponStatus,
-  new WeaponStatus({{
-    shot_counter: 255,
+verify("device_full", DeviceStatus,
+  new DeviceStatus({{
+    event_counter: 255,
     accel: new AccelVec({{ x: -1.0, y: 0.0, z: 1.0 }}),
     battery: 1.0,
-    ammo: 200,
+    load_pct: 200,
     status_flags: 0xCAFE,
-    last_shot_delta: 65535,
+    last_event_delta: 65535,
     values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   }}),
-  [{hex_array_js(v_weapon_full)}]);
+  [{hex_array_js(v_device_full)}]);
 
-verify("weapon_opt_a", WeaponStatus,
-  new WeaponStatus({{
-    shot_counter: 1,
+verify("device_opt_a", DeviceStatus,
+  new DeviceStatus({{
+    event_counter: 1,
     values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0],
   }}),
-  [{hex_array_js(v_weapon_opt_a)}]);
+  [{hex_array_js(v_device_opt_a)}]);
 
 verify("pkt_ping", Packet, Packet.make_Ping(), [{hex_array_js(v_pkt_ping)}]);
 verify("pkt_boot", Packet,
@@ -2783,8 +2783,8 @@ vm.runInContext(
 );
 const pg = ctx.__pg;
 
-// Verify all 3 built-in presets compile & render without error
-for (const preset of ["sensor", "weapon", "varints"]) {{
+// Verify all built-in presets compile & render without error
+for (const preset of ["sensor", "device", "varints", "interop"]) {{
   pg.loadPreset(preset);
   assert.equal(pg.els.schemaError.textContent, "", `preset ${{preset}} schema error`);
   assert.equal(pg.els.payloadError.textContent, "", `preset ${{preset}} payload error`);

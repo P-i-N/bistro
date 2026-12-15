@@ -18,12 +18,12 @@ static_assert( MAX_VALUES == 16u );
 static_assert( MAX_RAW_BYTES == 8u );
 static_assert( MAC_LEN == 4u );
 static_assert( bistro::traits<BootloaderCommand>::schema_hash != 0 );
-static_assert( bistro::traits<BootloaderCommand>::schema_hash != bistro::traits<WeaponStatus>::schema_hash );
+static_assert( bistro::traits<BootloaderCommand>::schema_hash != bistro::traits<DeviceStatus>::schema_hash );
 static_assert( bistro::enum_traits<Command>::schema_hash != 0 );
 static_assert( !bistro::traits<NonZeroMessage>::can_be_zero );
 static_assert( !bistro::traits<CompoundArrays>::can_be_zero );
 // Unified maskability: optional & <=1-bit zero fields are non-maskable
-static_assert( bistro::traits<WeaponStatus>::mask_bits == 6 );
+static_assert( bistro::traits<DeviceStatus>::mask_bits == 6 );
 static_assert( bistro::traits<UnmaskedMessage>::mask_bits == 0 );
 static_assert( bistro::traits<NonZeroMessage>::mask_bits == 1 );
 // Per-type feature pruning: BootloaderCommand & AccelVec do not pull in unused 64-bit / float paths
@@ -77,27 +77,27 @@ bool test_bootloader_golden_bytes()
 	return r2 && *r2 == 2 && rx == sparse;
 }
 
-bool test_weapon_status_and_quantized_zero()
+bool test_device_status_and_quantized_zero()
 {
-	static_assert( sizeof( WeaponStatus ) == 48 ); // Schema field order by default (44 with --pack-layout)
+	static_assert( sizeof( DeviceStatus ) == 48 ); // Schema field order by default (44 with --pack-layout)
 
 	// Sparse telemetry with 16 values: Mode 1 saves 1 bit on length (4b instead of 5b)
-	WeaponStatus tx{
-		.shot_counter = 12,
+	DeviceStatus tx{
+		.event_counter = 12,
 		.accel = std::nullopt,
 		.battery = 1.0f,
-		.ammo = 30,
+		.load_pct = 30,
 		.status_flags = 0,
-		.last_shot_delta = 255,
+		.last_event_delta = 255,
 		.values = { { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
 	};
 
-	std::array<uint8_t, bistro::traits<WeaponStatus>::max_bytes> wire{};
+	std::array<uint8_t, bistro::traits<DeviceStatus>::max_bytes> wire{};
 	const auto written = bistro::encode( tx, wire );
 	if ( !written || *written != bistro::encoded_size( tx ) )
 		return false;
 
-	WeaponStatus rx{};
+	DeviceStatus rx{};
 	rx.status_flags = 0xFFFFu;
 	rx.accel = AccelVec{ 1.0f, -1.0f, 0.0f };
 	const auto read = bistro::decode( std::span<const uint8_t>( wire ).first( *written ), rx );
@@ -107,7 +107,7 @@ bool test_weapon_status_and_quantized_zero()
 	// Negative zero & near-zero quantized suppression: -0.0f and 0.01f (unorm4 q == 0) suppress to 1B (8 bits)!
 	for ( float near_zero : { -0.0f, 0.01f } )
 	{
-		WeaponStatus nz{
+		DeviceStatus nz{
 			.battery = near_zero,
 		};
 		if ( !bistro::is_zero( nz ) )
@@ -125,7 +125,7 @@ bool test_weapon_status_and_quantized_zero()
 
 	// Out-of-range unorm must NOT be treated as zero and must fail with OUT_OF_RANGE
 	{
-		WeaponStatus bad{ .battery = 1.5f };
+		DeviceStatus bad{ .battery = 1.5f };
 		if ( bistro::is_zero( bad ) )
 			return false;
 		const auto wb = bistro::encode( bad, wire );
@@ -205,7 +205,7 @@ bool test_union_packet_and_match()
 	  crx,
 	  []( bistro::union_tag<Packet::Tag::Ping> ) { return uint8_t{ 0 }; },
 	  []( const BootloaderCommand& b ) { return b.param; },
-	  []( const WeaponStatus& w ) { return w.ammo; } );
+	  []( const DeviceStatus& s ) { return s.load_pct; } );
 	if ( param != 42 )
 		return false;
 
@@ -213,7 +213,7 @@ bool test_union_packet_and_match()
 	  Packet::make_boot( BootloaderCommand{ .request_id = 3, .failed = true, .cmd = Command::HALT, .param = 77 } ),
 	  []( bistro::union_tag<Packet::Tag::Ping> ) { return uint8_t{ 0 }; },
 	  []( BootloaderCommand&& b ) { return b.param; },
-	  []( const WeaponStatus& w ) { return w.ammo; } );
+	  []( const DeviceStatus& s ) { return s.load_pct; } );
 	if ( rval_param != 77 )
 		return false;
 
@@ -710,7 +710,7 @@ bool test_reserved_align_and_permissive_decode()
 
 int main()
 {
-	return ( test_bootloader_golden_bytes() && test_weapon_status_and_quantized_zero() &&
+	return ( test_bootloader_golden_bytes() && test_device_status_and_quantized_zero() &&
 	         test_unmasked_and_m1_messages() && test_union_packet_and_match() &&
 	         test_empty_and_single_variant() && test_kitchen_sink_compound_and_errors() &&
 	         test_range_fixed_and_qnorm() && test_flags_text_clamped_truncated_sparse() &&

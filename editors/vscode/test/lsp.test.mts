@@ -188,18 +188,18 @@ describe("BISTRO LSP Server end-to-end", () => {
             /0x[0-9A-F]{8}/.test(l.command.title),
         ),
       );
-      const wsLenses = lenses.filter((l) => l.range.start.line === 31); // message WeaponStatus
-      assert.equal(wsLenses.length, 3);
-      assert.equal(wsLenses[1].command?.command, "bistro.toggleFieldHints");
-      assert.equal(wsLenses[1].command?.title, "Show field hints");
-      assert.equal(wsLenses[2].command?.command, "bistro.openInspector");
-      assert.equal(wsLenses[2].command?.title, "Inspect");
+      const dsLenses = lenses.filter((l) => l.range.start.line === 31); // message DeviceStatus
+      assert.equal(dsLenses.length, 3);
+      assert.equal(dsLenses[1].command?.command, "bistro.toggleFieldHints");
+      assert.equal(dsLenses[1].command?.title, "Show field hints");
+      assert.equal(dsLenses[2].command?.command, "bistro.openInspector");
+      assert.equal(dsLenses[2].command?.title, "Inspect");
       assert.ok(lenses.every((l) => l.command?.command !== ""));
 
-      // Toggle field hints ON for WeaponStatus and RangeFixedStruct
+      // Toggle field hints ON for DeviceStatus and RangeFixedStruct
       const toggleOn = await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
         uri: commandsUri,
-        fqn: "bist.commands.WeaponStatus",
+        fqn: "bist.commands.DeviceStatus",
       });
       assert.equal(toggleOn.expanded, true);
       await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
@@ -211,10 +211,10 @@ describe("BISTRO LSP Server end-to-end", () => {
         "textDocument/codeLens",
         { textDocument: { uri: commandsUri } },
       );
-      const wsHeaderExpanded = lensesExpanded.filter((l) => l.range.start.line === 31);
-      assert.equal(wsHeaderExpanded[1].command?.title, "Hide field hints");
+      const dsHeaderExpanded = lensesExpanded.filter((l) => l.range.start.line === 31);
+      assert.equal(dsHeaderExpanded[1].command?.title, "Hide field hints");
       const fieldHints = lensesExpanded.filter((l) => l.command?.command === "");
-      assert.equal(fieldHints.length, 14); // 7 in WeaponStatus + 7 in RangeFixedStruct
+      assert.equal(fieldHints.length, 14); // 7 in DeviceStatus + 7 in RangeFixedStruct
       // Field hints show bits only (no byte counts) and int<min, max> shows "X bits (Y values)"
       assert.ok(fieldHints.every((l) => !/\bbytes?\b/.test(l.command!.title)));
       assert.ok(fieldHints.some((l) => /\d+\.\.\d+ bits/.test(l.command!.title)));
@@ -223,7 +223,7 @@ describe("BISTRO LSP Server end-to-end", () => {
       // Toggle back OFF
       const toggleOff = await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
         uri: commandsUri,
-        fqn: "bist.commands.WeaponStatus",
+        fqn: "bist.commands.DeviceStatus",
       });
       assert.equal(toggleOff.expanded, false);
       await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
@@ -243,13 +243,13 @@ describe("BISTRO LSP Server end-to-end", () => {
       assert.equal(links.length, 1);
       assert.ok(links[0].target?.endsWith("common.bistro"));
 
-      // 6. Document symbols include WeaponStatus with child fields
+      // 6. Document symbols include DeviceStatus with child fields
       const symbols = await lsp.request<Array<{ name: string; children?: Array<{ name: string }> }>>(
         "textDocument/documentSymbol",
         { textDocument: { uri: commandsUri } },
       );
-      const ws = symbols.find((s) => s.name === "WeaponStatus");
-      assert.ok(ws && (ws.children?.length ?? 0) >= 7);
+      const ds = symbols.find((s) => s.name === "DeviceStatus");
+      assert.ok(ds && (ds.children?.length ?? 0) >= 7);
 
       // 7. Completion inside `[..` suggests visible constants
       const comp = await lsp.request<Array<{ label: string }>>("textDocument/completion", {

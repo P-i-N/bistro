@@ -132,9 +132,9 @@ internal static class Program
         }
     }
 
-    private static void TestBootloaderAndWeapon()
+    private static void TestBootloaderAndDeviceStatus()
     {
-        Span<byte> wire = stackalloc byte[WeaponStatus.MaxBytes];
+        Span<byte> wire = stackalloc byte[DeviceStatus.MaxBytes];
 
         Check(Bist.Commands.BistroSchema.MaxValues == 16 && Bist.Common.BistroSchema.MacLen == 4, "const generation");
 
@@ -169,60 +169,60 @@ internal static class Program
         ReadOnlySpan<byte> badEnumWire = stackalloc byte[] { 0x00, 0x07, 0x00 };
         Check(BootloaderCommand.Decode(badEnumWire, out _, out _) == BistroError.InvalidEnum, "invalid enum decode");
 
-        // WeaponStatus with 16 values, foreach enumeration, and 1-byte -0.0f / near-zero suppression
-        var ws = new WeaponStatus
+        // DeviceStatus with 16 values, foreach enumeration, and 1-byte -0.0f / near-zero suppression
+        var ds = new DeviceStatus
         {
-            ShotCounter = 12,
+            EventCounter = 12,
             Accel = null,
             Battery = 1.0f,
-            Ammo = 30,
+            LoadPct = 30,
             StatusFlags = 1,
-            LastShotDelta = 255,
+            LastEventDelta = 255,
         };
         for (byte i = 0; i < 16; i++)
-            Check(ws.Values.TryAdd(i), "ws add value");
+            Check(ds.Values.TryAdd(i), "ds add value");
 
         int sum = 0;
-        foreach (byte v in ws.Values)
+        foreach (byte v in ds.Values)
             sum += v;
         Check(sum == 120, "foreach on BistroRepeated");
 
-        Check(ws.Encode(wire, out written) == BistroError.Ok, "ws encode");
-        Check(WeaponStatus.Decode(wire[..written], out var wsDec, out read) == BistroError.Ok && read == written, "ws decode");
-        Check(wsDec == ws, "ws == equality");
+        Check(ds.Encode(wire, out written) == BistroError.Ok, "ds encode");
+        Check(DeviceStatus.Decode(wire[..written], out var dsDec, out read) == BistroError.Ok && read == written, "ds decode");
+        Check(dsDec == ds, "ds == equality");
 
         // Dirty buffer after Clear() + TryAdd() must compare equal to fresh buffer
-        WeaponStatus dirtyA = ws;
+        DeviceStatus dirtyA = ds;
         dirtyA.Values.Clear();
         dirtyA.Values.TryAdd(7);
-        var cleanB = ws;
+        var cleanB = ds;
         cleanB.Values = default;
         cleanB.Values.TryAdd(7);
         Check(dirtyA == cleanB && dirtyA.Equals(cleanB), "dirty BistroRepeated value equality");
 
-        var negZero = new WeaponStatus { Battery = -0.0f };
-        Check(negZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ws negZero 1B encode");
-        Check(WeaponStatus.Decode(wire[..written], out var nzDec, out read) == BistroError.Ok && read == 1, "ws negZero decode");
-        Check(BitConverter.SingleToUInt32Bits(nzDec.Battery) == 0u, "ws negZero -> +0.0f");
+        var negZero = new DeviceStatus { Battery = -0.0f };
+        Check(negZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ds negZero 1B encode");
+        Check(DeviceStatus.Decode(wire[..written], out var nzDec, out read) == BistroError.Ok && read == 1, "ds negZero decode");
+        Check(BitConverter.SingleToUInt32Bits(nzDec.Battery) == 0u, "ds negZero -> +0.0f");
 
         // Near-zero unorm4 (0.01f -> q == 0) suppressed to 1B; out-of-range 1.5f rejected with OutOfRange
-        var nearZero = new WeaponStatus { Battery = 0.01f };
-        Check(nearZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ws nearZero suppressed to 1B");
-        var outRange = new WeaponStatus { Battery = 1.5f };
-        Check(outRange.Encode(wire, out _) == BistroError.OutOfRange, "ws outRange rejected");
+        var nearZero = new DeviceStatus { Battery = 0.01f };
+        Check(nearZero.Encode(wire, out written) == BistroError.Ok && written == 1, "ds nearZero suppressed to 1B");
+        var outRange = new DeviceStatus { Battery = 1.5f };
+        Check(outRange.Encode(wire, out _) == BistroError.OutOfRange, "ds outRange rejected");
 
         // Safe bounds check on Count property in BistroRepeated / BistroBytes
         bool threw = false;
         try
         {
-            ws.Values.Count = 999;
+            ds.Values.Count = 999;
         }
         catch (ArgumentOutOfRangeException)
         {
             threw = true;
         }
         Check(threw, "Count out-of-range throws ArgumentOutOfRangeException");
-        Check(BootloaderCommand.SchemaHash != 0 && BootloaderCommand.SchemaHash != WeaponStatus.SchemaHash, "per-type SchemaHash");
+        Check(BootloaderCommand.SchemaHash != 0 && BootloaderCommand.SchemaHash != DeviceStatus.SchemaHash, "per-type SchemaHash");
     }
 
     private static void TestUnionsEmptyAndKitchenSink()
@@ -230,18 +230,18 @@ internal static class Program
         Span<byte> wire = stackalloc byte[KitchenSink.MaxBytes];
 
         // Overlapped C# union storage verification + active-variant equality + safe Kind mutation
-        Check(Unsafe.SizeOf<Packet>() < Unsafe.SizeOf<WeaponStatus>() + Unsafe.SizeOf<BootloaderCommand>() + 4,
+        Check(Unsafe.SizeOf<Packet>() < Unsafe.SizeOf<DeviceStatus>() + Unsafe.SizeOf<BootloaderCommand>() + 4,
               "Packet union uses overlapped storage");
-        var bigWs = new WeaponStatus { ShotCounter = 99, Ammo = 45 };
+        var bigDs = new DeviceStatus { EventCounter = 99, LoadPct = 45 };
         for (byte i = 0; i < 16; i++)
-            bigWs.Values.TryAdd(i);
-        Packet dirtyUnion = Packet.FromWeapon(bigWs);
+            bigDs.Values.TryAdd(i);
+        Packet dirtyUnion = Packet.FromStatus(bigDs);
         dirtyUnion.Kind = Packet.Tag.Ping;
         Check(dirtyUnion == Packet.FromPing() && dirtyUnion.Equals(Packet.FromPing()),
               "union equality ignores inactive variant bytes");
 
         // Mutating Kind directly to another payload variant clears overlapped storage (never throws on stale Count)
-        Packet mutatedUnion = Packet.FromWeapon(bigWs);
+        Packet mutatedUnion = Packet.FromStatus(bigDs);
         mutatedUnion.Kind = Packet.Tag.Boot;
         Check(mutatedUnion == Packet.FromBoot(default) && mutatedUnion.Encode(wire, out int mutBytes) == BistroError.Ok && mutBytes > 0,
               "mutating Kind clears overlapped storage safely");
@@ -352,7 +352,7 @@ internal static class Program
         Check(Packet.FromBoot(c1).GetHashCode() != Packet.FromBoot(c2).GetHashCode(), "distinct Packet union hashes");
 
         // BistroRepeated indexer bounds-checks against Count (not Capacity)
-        var emptyRep = default(BistroRepeated<byte, WeaponStatus.ValuesBuf>);
+        var emptyRep = default(BistroRepeated<byte, DeviceStatus.ValuesBuf>);
         bool idxThrew = false;
         try
         {
@@ -452,7 +452,7 @@ internal static class Program
     public static int Main()
     {
         TestBitStream();
-        TestBootloaderAndWeapon();
+        TestBootloaderAndDeviceStatus();
         TestUnionsEmptyAndKitchenSink();
         TestV1Features();
         if (_failures != 0)

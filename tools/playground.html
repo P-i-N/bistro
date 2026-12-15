@@ -1083,7 +1083,7 @@
       Preset
       <select id="presetSelect" aria-label="Schema preset">
         <option value="sensor">Sensor Node</option>
-        <option value="weapon">Weapon Telemetry</option>
+        <option value="device">Device Telemetry</option>
         <option value="varints">Varints &amp; M=1 Mask</option>
         <option value="interop">Protocol Interop</option>
       </select>
@@ -4476,8 +4476,8 @@ union Packet {
 };`,
   },
 
-  weapon: {
-    rootType: "WeaponStatus",
+  device: {
+    rootType: "DeviceStatus",
     schema: `syntax = "bistro1";
 package bist.commands;
 
@@ -4494,10 +4494,10 @@ enum Command : ubits3 {
   ERASE = 4; READ = 5; WRITE = 6;
 }
 
-flags WeaponFlags : ubits4 {
-  ARMED = 0;
-  SAFETY_ON = 1;
-  MAG_PRESENT = 2;
+flags DeviceFlags : ubits4 {
+  ENABLED = 0;
+  LOCKED = 1;
+  SENSOR_OK = 2;
   FAULT = 3;
 }
 
@@ -4508,23 +4508,23 @@ message BootloaderCommand {
   uint8 param;
 }
 
-message WeaponStatus {
-  uint8 shot_counter;
+message DeviceStatus {
+  uint8 event_counter;
   optional AccelVec accel;
   qnorm4<0.0, 1.0> battery;
-  int<0, 50> ammo;
-  WeaponFlags status_flags;
-  sparse uint16 last_shot_delta;
+  int<0, 50> queue_depth;
+  DeviceFlags status_flags;
+  sparse uint16 last_event_delta;
   ubits4 values[..MAX_VALUES];
 }`,
     js: `return {
-  "Active Burst": {
-    shot_counter: 12,
+  "Active Telemetry": {
+    event_counter: 12,
     accel: null,
     battery: 1.0,
-    ammo: 30,
-    status_flags: WeaponFlags.ARMED | WeaponFlags.MAG_PRESENT,
-    last_shot_delta: 255,
+    queue_depth: 30,
+    status_flags: DeviceFlags.ENABLED | DeviceFlags.SENSOR_OK,
+    last_event_delta: 255,
     values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   },
 
@@ -4533,12 +4533,12 @@ message WeaponStatus {
   },
 
   "With IMU Vector": {
-    shot_counter: 1,
+    event_counter: 1,
     accel: { x: -1.0, y: 0.25, z: 0.75 },
     battery: 0.5,
-    ammo: 18,
-    status_flags: WeaponFlags.SAFETY_ON | WeaponFlags.MAG_PRESENT,
-    last_shot_delta: 1200,
+    queue_depth: 18,
+    status_flags: DeviceFlags.LOCKED | DeviceFlags.SENSOR_OK,
+    last_event_delta: 1200,
     values: [9, 10],
   },
 };`,
