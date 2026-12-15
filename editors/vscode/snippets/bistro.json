@@ -1,0 +1,85 @@
+{
+  "BISTRO Schema Header": {
+    "prefix": "bistro",
+    "body": [
+      "syntax = \"bistro1\";",
+      "package ${1:my.protocol};",
+      "",
+      "$0"
+    ],
+    "description": "Insert BISTRO v1 file header (syntax + package)"
+  },
+  "BISTRO Message": {
+    "prefix": "message",
+    "body": [
+      "message ${1:MyMessage} {",
+      "  ${2:uint8} ${3:field};",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a BISTRO adaptive zero-suppressed message"
+  },
+  "BISTRO Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:MyStruct} {",
+      "  ${2:uint8} ${3:field};",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a BISTRO inline struct (0 header bits)"
+  },
+  "BISTRO Union": {
+    "prefix": "union",
+    "body": [
+      "union ${1:Packet} {",
+      "  ${2:Heartbeat};",
+      "  ${3:Command} ${4:cmd};",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a BISTRO tagged union"
+  },
+  "BISTRO Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Mode} : ${2|ubits3,ubits4,uint8,sbits4,uint16|} {",
+      "  ${3:NONE} = 0;",
+      "  ${4:ACTIVE} = 1;",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a BISTRO enum (must include value 0)"
+  },
+  "BISTRO Flags": {
+    "prefix": "flags",
+    "body": [
+      "flags ${1:StatusFlags} : ${2|ubits4,uint8,ubits16,ubits32|} {",
+      "  ${3:READY} = 0;",
+      "  ${4:FAULT} = 1;",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a BISTRO unsigned bitmask flags type"
+  },
+  "BISTRO Quantized Normalized Float": {
+    "prefix": "qnorm",
+    "body": "qnorm${1:10}<${2:-1.0}, ${3:1.0}> ${4:value};$0",
+    "description": "Quantized normalized float field qnormW<min, max>"
+  },
+  "BISTRO Linearly Scaled Fixed-Point": {
+    "prefix": "fixed",
+    "body": "fixed<${1:-40.0}, ${2:85.0}, ${3:0.25}> ${4:temp_c};$0",
+    "description": "Linearly scaled fixed-point field fixed<min, max, step>"
+  },
+  "BISTRO Constrained Integer": {
+    "prefix": "intrange",
+    "body": "int<${1:0}, ${2:100}> ${3:percent};$0",
+    "description": "Constrained range integer field int<min, max>"
+  },
+  "BISTRO Const": {
+    "prefix": "const",
+    "body": "const ${1:MAX_ITEMS} = ${2:16};$0",
+    "description": "Define a compile-time 64-bit integer constant"
+  }
+}

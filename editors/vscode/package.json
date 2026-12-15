@@ -1,0 +1,208 @@
+{
+  "name": "bistro-vscode",
+  "displayName": "BISTRO Protocol DSL",
+  "description": "Language support, real-time bit-budget CodeLens, SchemaHash, and interactive Bitstream Inspector for BISTRO (.bistro) schemas.",
+  "version": "1.0.0",
+  "publisher": "bistro",
+  "license": "BSD-3-Clause",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Visualization"
+  ],
+  "keywords": [
+    "bistro",
+    "bit-packed",
+    "serialization",
+    "protocol",
+    "embedded",
+    "idl",
+    "dsl"
+  ],
+  "activationEvents": [
+    "onLanguage:bistro",
+    "onCommand:bistro.openInspector",
+    "onCommand:bistro.compileSchema"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "bistro",
+        "aliases": ["BISTRO", "bistro"],
+        "extensions": [".bistro"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "bistro",
+        "scopeName": "source.bistro",
+        "path": "./syntaxes/bistro.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "bistro",
+        "path": "./snippets/bistro.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "bistro.openInspector",
+        "title": "BISTRO: Open Bitstream Inspector",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "bistro.copySchemaHash",
+        "title": "BISTRO: Copy SchemaHash"
+      },
+      {
+        "command": "bistro.compileSchema",
+        "title": "BISTRO: Compile Schema (bistroc)",
+        "icon": "$(play)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "bistro.openInspector",
+          "when": "resourceLangId == bistro",
+          "group": "navigation"
+        },
+        {
+          "command": "bistro.compileSchema",
+          "when": "resourceLangId == bistro",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "bistro.openInspector",
+          "when": "resourceLangId == bistro",
+          "group": "navigation"
+        },
+        {
+          "command": "bistro.compileSchema",
+          "when": "resourceLangId == bistro",
+          "group": "navigation"
+        }
+      ]
+    },
+    "taskDefinitions": [
+      {
+        "type": "bistro",
+        "required": ["schema"],
+        "properties": {
+          "schema": {
+            "type": "string",
+            "description": "Path to the .bistro schema file"
+          },
+          "includeDirs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Additional import search directories (-I)"
+          },
+          "cppOut": { "type": "string", "description": "C++23 output directory (--cpp-out)" },
+          "csharpOut": { "type": "string", "description": "C# output directory (--csharp-out)" },
+          "jsOut": { "type": "string", "description": "JavaScript ESM output directory (--js-out)" },
+          "pythonOut": { "type": "string", "description": "Python output directory (--python-out)" },
+          "packLayout": { "type": "boolean", "description": "Pass --pack-layout" },
+          "clangFormat": { "type": "boolean", "description": "Pass --clang-format" },
+          "werror": { "type": "boolean", "description": "Pass --Werror" }
+        }
+      }
+    ],
+    "configuration": {
+      "title": "BISTRO",
+      "properties": {
+        "bistro.includePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional search directories for BISTRO import statements (-I equivalent). Paths may be absolute or relative to the workspace root."
+        },
+        "bistro.namingWarnings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Report BISTRO naming convention warnings (lower_snake_case, CamelCase, UPPER_SNAKE_CASE)."
+        },
+        "bistro.codeLens.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show byte/bit size, mask width, SchemaHash, and Inspect CodeLens hints above BISTRO declarations."
+        },
+        "bistro.statusBar.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show live wire-size and mask info for the field or declaration under the cursor in the status bar."
+        },
+        "bistro.compiler.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python 3 executable used when running tools/bistroc.py."
+        },
+        "bistro.compiler.bistrocPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to tools/bistroc.py. If empty, auto-detects tools/bistroc.py in the workspace."
+        },
+        "bistro.compiler.cppOut": {
+          "type": "string",
+          "default": "",
+          "description": "Optional --cpp-out directory for BISTRO: Compile Schema."
+        },
+        "bistro.compiler.csharpOut": {
+          "type": "string",
+          "default": "",
+          "description": "Optional --csharp-out directory for BISTRO: Compile Schema."
+        },
+        "bistro.compiler.jsOut": {
+          "type": "string",
+          "default": "",
+          "description": "Optional --js-out directory for BISTRO: Compile Schema."
+        },
+        "bistro.compiler.pythonOut": {
+          "type": "string",
+          "default": "",
+          "description": "Optional --python-out directory for BISTRO: Compile Schema."
+        },
+        "bistro.compiler.packLayout": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --pack-layout when compiling with bistroc.py."
+        },
+        "bistro.compiler.clangFormat": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --clang-format when compiling C++ headers with bistroc.py."
+        },
+        "bistro.compiler.werror": {
+          "type": "boolean",
+          "default": false,
+          "description": "Treat naming warnings as errors (--Werror) when compiling with bistroc.py."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mts"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}

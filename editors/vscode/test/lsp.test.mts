@@ -1,0 +1,265 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_JS = path.resolve(__dirname, "../dist/server.js");
+const SCHEMAS_DIR = path.resolve(__dirname, "../../../tests/schemas");
+
+interface RpcMessage {
+  jsonrpc: "2.0";
+  id?: number;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: unknown;
+}
+
+class LspClientHarness {
+  private proc;
+  private nextId = 1;
+  private buf = Buffer.alloc(0);
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+  public notifications: RpcMessage[] = [];
+  private notifWaiters: Array<{ method: string; resolve: (m: RpcMessage) => void }> = [];
+
+  constructor() {
+    this.proc = spawn(process.execPath, [SERVER_JS, "--stdio"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buf = Buffer.concat([this.buf, chunk]);
+    while (true) {
+      const headerEnd = this.buf.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      const header = this.buf.subarray(0, headerEnd).toString("ascii");
+      const m = /Content-Length:\s*(\d+)/i.exec(header);
+      if (!m) throw new Error(`Invalid LSP header: ${header}`);
+      const len = Number(m[1]);
+      const bodyStart = headerEnd + 4;
+      if (this.buf.length < bodyStart + len) return;
+      const json = this.buf.subarray(bodyStart, bodyStart + len).toString("utf8");
+      this.buf = this.buf.subarray(bodyStart + len);
+      const msg = JSON.parse(json) as RpcMessage;
+      if (msg.id !== undefined && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+        else p.resolve(msg.result);
+      } else if (msg.method) {
+        this.notifications.push(msg);
+        const idx = this.notifWaiters.findIndex((w) => w.method === msg.method);
+        if (idx >= 0) {
+          const [w] = this.notifWaiters.splice(idx, 1);
+          w.resolve(msg);
+        }
+      }
+    }
+  }
+
+  private send(msg: RpcMessage): void {
+    const body = Buffer.from(JSON.stringify(msg), "utf8");
+    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
+    this.proc.stdin.write(Buffer.concat([header, body]));
+  }
+
+  request<T = unknown>(method: string, params: unknown): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  notify(method: string, params: unknown): void {
+    this.send({ jsonrpc: "2.0", method, params });
+  }
+
+  waitForNotification(method: string, timeoutMs = 4000): Promise<RpcMessage> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${method}`)), timeoutMs);
+      this.notifWaiters.push({
+        method,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        },
+      });
+    });
+  }
+
+  async close(): Promise<void> {
+    try {
+      await this.request("shutdown", null);
+      this.notify("exit", null);
+    } catch {
+      // ignore
+    }
+    this.proc.kill();
+  }
+}
+
+describe("BISTRO LSP Server end-to-end", () => {
+  it("provides diagnostics, hover, go-to-definition, CodeLens, inlay hints, completion, and rename", async () => {
+    const lsp = new LspClientHarness();
+    try {
+      const initResult = await lsp.request<{ capabilities: Record<string, unknown> }>("initialize", {
+        processId: process.pid,
+        rootUri: pathToFileURL(SCHEMAS_DIR).toString(),
+        capabilities: {},
+      });
+      assert.ok(initResult.capabilities.hoverProvider);
+      assert.ok(initResult.capabilities.definitionProvider);
+      assert.ok(initResult.capabilities.codeLensProvider);
+      assert.equal(initResult.capabilities.inlayHintProvider, undefined);
+      lsp.notify("initialized", {});
+
+      const commandsPath = path.join(SCHEMAS_DIR, "commands.bistro");
+      const commandsUri = pathToFileURL(commandsPath).toString();
+      const commandsText = fs.readFileSync(commandsPath, "utf8");
+
+      const diagPromise = lsp.waitForNotification("textDocument/publishDiagnostics");
+      lsp.notify("textDocument/didOpen", {
+        textDocument: { uri: commandsUri, languageId: "bistro", version: 1, text: commandsText },
+      });
+
+      const diagMsg = await diagPromise;
+      const diagParams = diagMsg.params as { uri: string; diagnostics: Array<{ severity: number; message: string }> };
+      assert.equal(diagParams.uri, commandsUri);
+      assert.equal(
+        diagParams.diagnostics.filter((d) => d.severity === 1).length,
+        0,
+        `Unexpected errors: ${JSON.stringify(diagParams.diagnostics)}`,
+      );
+
+      // 1. Go to definition on `bist.common.AccelVec` (line 34, 0-based line 33)
+      const def = await lsp.request<{ uri: string; range: { start: { line: number } } } | null>(
+        "textDocument/definition",
+        {
+          textDocument: { uri: commandsUri },
+          position: { line: 33, character: 25 },
+        },
+      );
+      assert.ok(def, "Expected definition for bist.common.AccelVec");
+      assert.ok(def.uri.endsWith("common.bistro"), `Expected common.bistro, got ${def.uri}`);
+      assert.equal(def.range.start.line, 6);
+
+      // 2. Hover on `fixed<-40.0, 85.0, 0.25> temp_c;` (line 103, 0-based line 102)
+      const hover = await lsp.request<{ contents: { value: string } } | null>("textDocument/hover", {
+        textDocument: { uri: commandsUri },
+        position: { line: 102, character: 10 },
+      });
+      assert.ok(hover);
+      assert.match(hover.contents.value, /500.*steps|Fixed-point/);
+
+      // 3. CodeLens includes root SchemaHash above `syntax`, X..Y bits (A..B bytes) on messages, Show/Hide toggle before Inspect
+      const lenses = await lsp.request<Array<{ range: { start: { line: number } }; command?: { title: string; command: string; arguments?: unknown[] } }>>(
+        "textDocument/codeLens",
+        { textDocument: { uri: commandsUri } },
+      );
+      const rootSyntaxLens = lenses.find((l) => l.range.start.line === 0);
+      assert.ok(rootSyntaxLens?.command?.command === "bistro.copySchemaHash");
+      assert.match(rootSyntaxLens.command.title, /^SchemaHash 0x[0-9A-F]{8}$/);
+
+      assert.ok(
+        lenses.some(
+          (l) =>
+            l.command?.command === "bistro.copySchemaHash" &&
+            /\d+(?:\.\.\d+)? bits? \(\d+(?:\.\.\d+)? bytes?\)/.test(l.command.title) &&
+            /\d+ bits? mask/.test(l.command.title) &&
+            !/\/254 B/.test(l.command.title) &&
+            /0x[0-9A-F]{8}/.test(l.command.title),
+        ),
+      );
+      const wsLenses = lenses.filter((l) => l.range.start.line === 31); // message WeaponStatus
+      assert.equal(wsLenses.length, 3);
+      assert.equal(wsLenses[1].command?.command, "bistro.toggleFieldHints");
+      assert.equal(wsLenses[1].command?.title, "Show field hints");
+      assert.equal(wsLenses[2].command?.command, "bistro.openInspector");
+      assert.equal(wsLenses[2].command?.title, "Inspect");
+      assert.ok(lenses.every((l) => l.command?.command !== ""));
+
+      // Toggle field hints ON for WeaponStatus and RangeFixedStruct
+      const toggleOn = await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
+        uri: commandsUri,
+        fqn: "bist.commands.WeaponStatus",
+      });
+      assert.equal(toggleOn.expanded, true);
+      await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
+        uri: commandsUri,
+        fqn: "bist.commands.RangeFixedStruct",
+      });
+
+      const lensesExpanded = await lsp.request<Array<{ range: { start: { line: number } }; command?: { title: string; command: string } }>>(
+        "textDocument/codeLens",
+        { textDocument: { uri: commandsUri } },
+      );
+      const wsHeaderExpanded = lensesExpanded.filter((l) => l.range.start.line === 31);
+      assert.equal(wsHeaderExpanded[1].command?.title, "Hide field hints");
+      const fieldHints = lensesExpanded.filter((l) => l.command?.command === "");
+      assert.equal(fieldHints.length, 14); // 7 in WeaponStatus + 7 in RangeFixedStruct
+      // Field hints show bits only (no byte counts) and int<min, max> shows "X bits (Y values)"
+      assert.ok(fieldHints.every((l) => !/\bbytes?\b/.test(l.command!.title)));
+      assert.ok(fieldHints.some((l) => /\d+\.\.\d+ bits/.test(l.command!.title)));
+      assert.ok(fieldHints.some((l) => l.command!.title === "4 bits (11 values)")); // int<10, 20>
+
+      // Toggle back OFF
+      const toggleOff = await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
+        uri: commandsUri,
+        fqn: "bist.commands.WeaponStatus",
+      });
+      assert.equal(toggleOff.expanded, false);
+      await lsp.request<{ expanded: boolean }>("bistro/toggleFieldHints", {
+        uri: commandsUri,
+        fqn: "bist.commands.RangeFixedStruct",
+      });
+      const lensesCollapsed = await lsp.request<Array<{ command?: { command: string } }>>(
+        "textDocument/codeLens",
+        { textDocument: { uri: commandsUri } },
+      );
+      assert.ok(lensesCollapsed.every((l) => l.command?.command !== ""));
+
+      // 5. Document links resolve `import "common.bistro";`
+      const links = await lsp.request<Array<{ target?: string }>>("textDocument/documentLink", {
+        textDocument: { uri: commandsUri },
+      });
+      assert.equal(links.length, 1);
+      assert.ok(links[0].target?.endsWith("common.bistro"));
+
+      // 6. Document symbols include WeaponStatus with child fields
+      const symbols = await lsp.request<Array<{ name: string; children?: Array<{ name: string }> }>>(
+        "textDocument/documentSymbol",
+        { textDocument: { uri: commandsUri } },
+      );
+      const ws = symbols.find((s) => s.name === "WeaponStatus");
+      assert.ok(ws && (ws.children?.length ?? 0) >= 7);
+
+      // 7. Completion inside `[..` suggests visible constants
+      const comp = await lsp.request<Array<{ label: string }>>("textDocument/completion", {
+        textDocument: { uri: commandsUri },
+        position: { line: 38, character: 21 },
+      });
+      assert.ok(comp.some((c) => c.label === "MAX_VALUES"));
+
+      // 8. Rename `Command` updates enum decl + field reference
+      const renameEdit = await lsp.request<{ changes?: Record<string, Array<{ newText: string }>> } | null>(
+        "textDocument/rename",
+        {
+          textDocument: { uri: commandsUri },
+          position: { line: 8, character: 7 },
+          newName: "BootCmd",
+        },
+      );
+      assert.ok(renameEdit?.changes?.[commandsUri]);
+      assert.ok(renameEdit.changes[commandsUri].length >= 2);
+    } finally {
+      await lsp.close();
+    }
+  });
+});

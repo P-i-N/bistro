@@ -7,3 +7,6 @@ src/Bistro.NET/obj/
 tests/Bistro.NET.Tests/bin/
 tests/Bistro.NET.Tests/obj/
 tests/Bistro.NET.Tests/generated/
+node_modules/
+editors/vscode/dist/
+editors/vscode/*.vsix

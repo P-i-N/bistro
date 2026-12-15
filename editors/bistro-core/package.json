@@ -1,0 +1,12 @@
+{
+  "name": "@bistro/core",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript compiler, analyzer, and annotated bit-stream codec for BISTRO v1 (.bistro) schemas",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "license": "BSD-3-Clause"
+}
