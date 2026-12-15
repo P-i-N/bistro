@@ -147,9 +147,9 @@ export function tokenizeBistro(text: string, file = "<memory>"): LexResult {
       const start = pos();
       let j = i;
       let isFloat = false;
-      if (ch === "0" && (text[i + 1] === "x" || text[i + 1] === "X")) {
+      if (ch === "0" && (text[i + 1] === "x" || text[i + 1] === "X" || text[i + 1] === "b" || text[i + 1] === "B")) {
         j += 2;
-        while (j < n && /[0-9a-fA-F_]/.test(text[j])) j++;
+        while (j < n && /[A-Za-z0-9_]/.test(text[j])) j++;
       } else {
         while (j < n && /[0-9_]/.test(text[j])) j++;
         if (j + 1 < n && text[j] === "." && /[0-9]/.test(text[j + 1])) {

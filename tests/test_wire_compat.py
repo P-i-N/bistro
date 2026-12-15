@@ -3434,6 +3434,605 @@ assert.equal(pg.els.payloadError.textContent, "");
 ''', encoding="utf-8")
             subprocess.run([args.node, str(js_eo_test)], check=True)
 
+        # =====================================================================
+        # Wire constant directives (`bit`, `byte`) + `0b` binary literals
+        # =====================================================================
+        const_dir_bad_cases = [
+            ("bit_gt_1", 'syntax = "bistro1"; package p; struct S { bit 2; }', "must be in 0..1"),
+            ("bit_neg", 'syntax = "bistro1"; package p; struct S { bit -1; }', "must be in 0..1"),
+            ("bit_const_range", 'syntax = "bistro1"; package p; const TWO = 2; struct S { bit TWO; }', "must be in 0..1"),
+            ("byte_gt_255", 'syntax = "bistro1"; package p; struct S { byte 256; }', "must be in 0..255"),
+            ("byte_neg", 'syntax = "bistro1"; package p; struct S { byte -1; }', "must be in 0..255"),
+            ("byte_const_range", 'syntax = "bistro1"; package p; const BIG = 0x100; struct S { byte BIG; }', "must be in 0..255"),
+            ("bin_bad_digit", 'syntax = "bistro1"; package p; const X = 0b102; struct S { uint8 a; }', "integer literal"),
+            ("bin_empty", 'syntax = "bistro1"; package p; const X = 0b; struct S { uint8 a; }', "integer literal"),
+            ("bin_in_qnorm", 'syntax = "bistro1"; package p; struct S { qnorm8<0b0, 1.0> x; }', "not allowed"),
+            ("bin_in_fixed", 'syntax = "bistro1"; package p; struct S { fixed<0.0, 10.0, 0b1> x; }', "not allowed"),
+            ("bit_empty", 'syntax = "bistro1"; package p; struct S { bit; }', "Expected"),
+            ("byte_trailing_comma", 'syntax = "bistro1"; package p; struct S { byte 0xAA,; }', "Expected"),
+            ("bit_in_union", 'syntax = "bistro1"; package p; union U { Idle; bit 1; }', "Expected"),
+            ("field_named_bit", 'syntax = "bistro1"; package p; struct S { uint8 bit; }', "reserved keyword"),
+            ("field_named_byte", 'syntax = "bistro1"; package p; struct S { uint8 byte; }', "reserved keyword"),
+            (
+                "sparse_nonzero_const_struct",
+                'syntax = "bistro1"; package p; struct Hdr { bit 1; uint16 x; } struct Outer { sparse Hdr h; }',
+                "must be zeroable",
+            ),
+        ]
+        for label, bad_src, needle in const_dir_bad_cases:
+            expect_compile_error(label, bad_src, needle)
+
+        # Leading bit/byte in message with M >= 1 emits warning (and fails under --Werror), while struct is clean
+        warn_msg_schema = tmp / "warn_leading_bit.bistro"
+        warn_msg_schema.write_text(
+            'syntax = "bistro1";\npackage warn.test;\nmessage DeviceMsg {\n  bit 1;\n  reserved 7;\n  uint16 cmd;\n}\n',
+            encoding="utf-8",
+        )
+        proc_warn = subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(warn_msg_schema), "--print-info"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "follows the 1-bit message mode header" in proc_warn.stderr, proc_warn.stderr
+        proc_werr = subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(warn_msg_schema), "--Werror"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_werr.returncode != 0
+
+        clean_struct_schema = tmp / "clean_leading_bit.bistro"
+        clean_struct_schema.write_text(
+            'syntax = "bistro1";\npackage warn.test;\n'
+            'struct DeviceStruct {\n  bit 1;\n  reserved 7;\n  uint16 cmd;\n}\n'
+            'message MidBitMsg {\n  uint16 cmd;\n  bit 1;\n}\n',
+            encoding="utf-8",
+        )
+        proc_clean = subprocess.run(
+            [sys.executable, str(repo / "tools" / "bistroc.py"), str(clean_struct_schema), "--Werror"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc_clean.stderr == "", proc_clean.stderr
+
+        # SchemaHash equivalence & distinctness for bit / byte / 0b
+        def _hash_of(name: str, body: str) -> int:
+            p = tmp / f"{name}.bistro"
+            p.write_text(body, encoding="utf-8")
+            return bistroc.compile_schema(p).schema_hash
+
+        sh_bit_lit = 'syntax = "bistro1"; package h; struct S { bit 1, 0, 1; }'
+        sh_bit_const = 'syntax = "bistro1"; package h; const ONE = 0b1; struct S { bit ONE, 0x0, 0b0_1; }'
+        sh_byte_hex = 'syntax = "bistro1"; package h; struct S { byte 0xAA, 0b0101_0101; }'
+        sh_byte_dec = 'syntax = "bistro1"; package h; const B = 85; struct S { byte 170, B; }'
+        sh_bit8 = 'syntax = "bistro1"; package h; struct S { bit 1, 0, 0, 0, 0, 0, 0, 0; }'
+        sh_byte1 = 'syntax = "bistro1"; package h; struct S { byte 0x01; }'
+        h_bit_lit = _hash_of("sh_bit_lit", sh_bit_lit)
+        h_bit_const = _hash_of("sh_bit_const", sh_bit_const)
+        h_byte_hex = _hash_of("sh_byte_hex", sh_byte_hex)
+        h_byte_dec = _hash_of("sh_byte_dec", sh_byte_dec)
+        h_bit8 = _hash_of("sh_bit8", sh_bit8)
+        h_byte1 = _hash_of("sh_byte1", sh_byte1)
+        assert h_bit_lit == h_bit_const
+        assert h_byte_hex == h_byte_dec
+        assert h_bit8 != h_byte1
+
+        const_dir_schema = tmp / "const_directives.bistro"
+        const_dir_schema_text = '''\
+syntax = "bistro1";
+package interop.consts;
+
+const BIT_HI = 0b1;
+const SYNC_A = 0xAA;
+const SYNC_B = 0b0101_0101;
+
+struct ZeroableConsts {
+  bit 0, 0;
+  byte 0x00, 0b0000_0000;
+  uint16 val;
+}
+
+struct NonZeroHeader {
+  bit BIT_HI;
+  reserved 7;
+}
+
+struct HighBitHeader {
+  reserved 7;
+  bit 1;
+}
+
+message CommandHeader {
+  ubits6 seq;
+  bool ack_required;
+  uint8 opcode;
+  uint16 arg;
+}
+
+struct DeviceCommand {
+  bit 1;
+  reserved 7;
+  CommandHeader cmd;
+}
+
+message InteropPacket {
+  ZeroableConsts zc;
+  NonZeroHeader hdr;
+  ubits3 tag;
+  bit 1, 0, 1, 1, 0;
+  byte SYNC_A, SYNC_B, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE;
+  align 8;
+  optional DeviceCommand sub;
+  uint32 tail;
+}
+'''
+        const_dir_schema.write_text(const_dir_schema_text, encoding="utf-8")
+        cd_unit = bistroc.compile_schema(const_dir_schema)
+        assert cd_unit.types["interop.consts.ZeroableConsts"].can_be_zero is True
+        assert cd_unit.types["interop.consts.NonZeroHeader"].can_be_zero is False
+        assert cd_unit.types["interop.consts.DeviceCommand"].can_be_zero is False
+        assert cd_unit.types["interop.consts.InteropPacket"].can_be_zero is False
+        # In InteropPacket: zc (zeroable, 26b), tag (3b), sub (optional, 1b -> not maskable), tail (8b) -> M = 3!
+        # hdr is NOT maskable because NonZeroHeader.can_be_zero is False!
+        assert cd_unit.types["interop.consts.InteropPacket"].mask_bits == 3
+
+        cd_cpp = tmp / "cd_cpp"
+        cd_cs = tmp / "cd_cs"
+        cd_py = tmp / "cd_py"
+        cd_js = tmp / "cd_js"
+        subprocess.run(
+            [
+                sys.executable, str(repo / "tools" / "bistroc.py"), str(const_dir_schema),
+                "--Werror",
+                "--cpp-out", str(cd_cpp),
+                "--csharp-out", str(cd_cs),
+                "--python-out", str(cd_py),
+                "--js-out", str(cd_js),
+            ],
+            check=True,
+        )
+        sys.path.insert(0, str(cd_py))
+        import const_directives_bistro as cd_mod
+
+        # Exact LSB-first bit placement checks
+        assert cd_mod.NonZeroHeader().encode() == bytes([0x01])
+        assert cd_mod.HighBitHeader().encode() == bytes([0x80])
+        assert cd_mod.NonZeroHeader.decode(bytes([0x01])) == (cd_mod.NonZeroHeader(), 1)
+        assert cd_mod.HighBitHeader.decode(bytes([0x80])) == (cd_mod.HighBitHeader(), 1)
+
+        # DeviceCommand: byte 0 is 0x01 (bit 1 + reserved 7), byte 1.. is CommandHeader
+        dc_sparse_tx = cd_mod.DeviceCommand(cmd=cd_mod.CommandHeader())
+        dc_sparse_wire = dc_sparse_tx.encode()
+        assert dc_sparse_wire[0] == 0x01
+        assert dc_sparse_wire[1:] == cd_mod.CommandHeader().encode()
+
+        dc_full_tx = cd_mod.DeviceCommand(
+            cmd=cd_mod.CommandHeader(seq=19, ack_required=True, opcode=0x5A, arg=1024)
+        )
+        dc_full_wire = dc_full_tx.encode()
+        assert dc_full_wire[0] == 0x01
+        assert dc_full_wire[1:] == dc_full_tx.cmd.encode()
+
+        ip_zero_tx = cd_mod.InteropPacket()
+        ip_zero_wire = ip_zero_tx.encode()
+        assert cd_mod.InteropPacket.decode(ip_zero_wire) == (ip_zero_tx, len(ip_zero_wire))
+
+        ip_pop_tx = cd_mod.InteropPacket(
+            zc=cd_mod.ZeroableConsts(val=777),
+            tag=5,
+            sub=dc_full_tx,
+            tail=0x12345678,
+        )
+        ip_pop_wire = ip_pop_tx.encode()
+        assert cd_mod.InteropPacket.decode(ip_pop_wire) == (ip_pop_tx, len(ip_pop_wire))
+
+        # Python INVALID_CONSTANT vs INVALID_PADDING checks
+        try:
+            cd_mod.DeviceCommand.decode(bytes([0x00, *dc_sparse_wire[1:]]))
+            raise AssertionError("Expected INVALID_CONSTANT on flipped bit 0 of DeviceCommand")
+        except cd_mod.BistroCodecError as exc:
+            assert exc.code == cd_mod.BistroErrorCode.INVALID_CONSTANT
+
+        try:
+            cd_mod.DeviceCommand.decode(bytes([0x03, *dc_sparse_wire[1:]]))
+            raise AssertionError("Expected INVALID_PADDING on non-zero reserved bit in DeviceCommand")
+        except cd_mod.BistroCodecError as exc:
+            assert exc.code == cd_mod.BistroErrorCode.INVALID_PADDING
+
+        # Corrupt bytes across low, middle, and high chunks of the 72-bit unaligned `byte` sequence in InteropPacket
+        bad_ip_wires: list[bytes] = []
+        for corrupt_byte_idx in (2, 6, 10):
+            mut = bytearray(ip_zero_wire)
+            mut[corrupt_byte_idx] ^= 0x10
+            bad_ip_wires.append(bytes(mut))
+            try:
+                cd_mod.InteropPacket.decode(mut)
+                raise AssertionError(f"Expected INVALID_CONSTANT on corrupt byte {corrupt_byte_idx}")
+            except cd_mod.BistroCodecError as exc:
+                assert exc.code == cd_mod.BistroErrorCode.INVALID_CONSTANT
+
+        # C++23 verification (including ASan + UBSan if supported by compiler, plus -O2 -Wsign-conversion)
+        cd_cpp_src = tmp / "check_const_dir.cpp"
+        cd_cpp_exe = tmp / "check_const_dir"
+        cd_cpp_src.write_text(f'''\
+#include <array>
+#include <optional>
+#include <span>
+#include "const_directives.bistro.hpp"
+
+using namespace interop::consts;
+
+static_assert( kSchemaHash == 0x{cd_mod.SCHEMA_HASH:08X}u );
+static_assert( BIT_HI == 1u );
+static_assert( SYNC_A == 0xAAu );
+static_assert( SYNC_B == 0x55u );
+
+template <typename T>
+static bool check_rt( const T& tx, std::span<const uint8_t> exp )
+{{
+	std::array<uint8_t, bistro::traits<T>::max_bytes> wire{{}};
+	const auto w = bistro::encode( tx, wire );
+	if ( !w || *w != exp.size() )
+		return false;
+	for ( size_t i = 0; i < exp.size(); ++i )
+		if ( wire[i] != exp[i] )
+			return false;
+	T rx{{}};
+	const auto r = bistro::decode( exp, rx );
+	return r && *r == exp.size() && rx == tx;
+}}
+
+int main()
+{{
+	if ( !check_rt( NonZeroHeader{{}}, std::array<uint8_t, 1>{{ 0x01u }} ) )
+		return 1;
+	if ( !check_rt( HighBitHeader{{}}, std::array<uint8_t, 1>{{ 0x80u }} ) )
+		return 2;
+
+	const std::array<uint8_t, {len(dc_sparse_wire)}> exp_dc_sp{{ {hex_array(dc_sparse_wire)} }};
+	if ( !check_rt( DeviceCommand{{}}, exp_dc_sp ) )
+		return 3;
+
+	const std::array<uint8_t, {len(dc_full_wire)}> exp_dc_full{{ {hex_array(dc_full_wire)} }};
+	const DeviceCommand dc_full{{
+		.cmd = CommandHeader{{ .seq = 19, .ack_required = true, .opcode = 0x5Au, .arg = 1024u }},
+	}};
+	if ( !check_rt( dc_full, exp_dc_full ) )
+		return 4;
+
+	const std::array<uint8_t, {len(ip_zero_wire)}> exp_ip_zero{{ {hex_array(ip_zero_wire)} }};
+	if ( !check_rt( InteropPacket{{}}, exp_ip_zero ) )
+		return 5;
+
+	const std::array<uint8_t, {len(ip_pop_wire)}> exp_ip_pop{{ {hex_array(ip_pop_wire)} }};
+	const InteropPacket ip_pop{{
+		.zc = ZeroableConsts{{ .val = 777u }},
+		.hdr = NonZeroHeader{{}},
+		.tag = 5u,
+		.sub = dc_full,
+		.tail = 0x12345678u,
+	}};
+	if ( !check_rt( ip_pop, exp_ip_pop ) )
+		return 6;
+
+	// Flipped bit 0 -> INVALID_CONSTANT; flipped reserved bit 1 -> INVALID_PADDING
+	{{
+		auto bad_const = exp_dc_sp;
+		bad_const[0] = 0x00u;
+		DeviceCommand rx{{}};
+		const auto r1 = bistro::decode( bad_const, rx );
+		if ( r1 || r1.error() != bistro::error::INVALID_CONSTANT )
+			return 7;
+
+		auto bad_pad = exp_dc_sp;
+		bad_pad[0] = 0x03u;
+		const auto r2 = bistro::decode( bad_pad, rx );
+		if ( r2 || r2.error() != bistro::error::INVALID_PADDING )
+			return 8;
+	}}
+
+	// Multi-chunk 72-bit unaligned constant corruption checks
+	for ( const size_t idx : {{ size_t{{ 2 }}, size_t{{ 6 }}, size_t{{ 10 }} }} )
+	{{
+		auto bad = exp_ip_zero;
+		bad[idx] ^= 0x10u;
+		InteropPacket rx{{}};
+		const auto r = bistro::decode( bad, rx );
+		if ( r || r.error() != bistro::error::INVALID_CONSTANT )
+			return 9;
+	}}
+
+	return 0;
+}}
+''', encoding="utf-8")
+        subprocess.run(
+            [
+                args.cxx, "-std=c++23", "-O2", "-fno-exceptions", "-fno-rtti",
+                "-Wall", "-Wextra", "-Werror", "-Wsign-conversion",
+                f"-I{repo / 'src'}", f"-I{cd_cpp}", str(cd_cpp_src), "-o", str(cd_cpp_exe),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cd_cpp_exe)], check=True)
+
+        # Also verify OP_CONST_BITS under ASan + UBSan if supported by host compiler
+        cd_cpp_san_exe = tmp / "check_const_dir_san"
+        san_compile = subprocess.run(
+            [
+                args.cxx, "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror", "-Wsign-conversion",
+                f"-I{repo / 'src'}", f"-I{cd_cpp}", str(cd_cpp_src), "-o", str(cd_cpp_san_exe),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if san_compile.returncode == 0:
+            subprocess.run([str(cd_cpp_san_exe)], check=True)
+
+        # C# verification + zero heap allocation check
+        if args.dotnet:
+            cs_cd_dir = tmp / "cs_const_dir_app"
+            cs_cd_dir.mkdir(exist_ok=True)
+            (cs_cd_dir / "CsConstDir.csproj").write_text(f'''\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>{tfm}</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="{repo / 'src' / 'Bistro.NET' / 'Bistro.NET.csproj'}" />
+    <Compile Include="{cd_cs}/*.cs" />
+  </ItemGroup>
+</Project>
+''', encoding="utf-8")
+            (cs_cd_dir / "Program.cs").write_text(f'''\
+using System;
+using Bistro;
+using Interop.Consts;
+
+internal static class Program
+{{
+    static int Main()
+    {{
+        uint sh = BistroSchema.SchemaHash;
+        if (sh != 0x{cd_mod.SCHEMA_HASH:08X}u) return 1;
+        Span<byte> buf = stackalloc byte[256];
+
+        if (default(NonZeroHeader).Encode(buf, out int n) != BistroError.Ok || n != 1 || buf[0] != 0x01) return 2;
+        if (default(HighBitHeader).Encode(buf, out n) != BistroError.Ok || n != 1 || buf[0] != 0x80) return 3;
+
+        ReadOnlySpan<byte> expDcSp = new byte[] {{ {hex_array_cs(dc_sparse_wire)} }};
+        var dcSp = default(DeviceCommand);
+        if (dcSp.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expDcSp)) return 4;
+        if (DeviceCommand.Decode(expDcSp, out var dcSpRx, out int nr) != BistroError.Ok || nr != expDcSp.Length || dcSpRx != dcSp) return 5;
+
+        ReadOnlySpan<byte> expDcFull = new byte[] {{ {hex_array_cs(dc_full_wire)} }};
+        var dcFull = new DeviceCommand
+        {{
+            Cmd = new CommandHeader {{ Seq = 19, AckRequired = true, Opcode = 0x5A, Arg = 1024 }},
+        }};
+        if (dcFull.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expDcFull)) return 6;
+        if (DeviceCommand.Decode(expDcFull, out var dcFullRx, out nr) != BistroError.Ok || nr != expDcFull.Length || dcFullRx != dcFull) return 7;
+
+        ReadOnlySpan<byte> expIpZero = new byte[] {{ {hex_array_cs(ip_zero_wire)} }};
+        var ipZero = default(InteropPacket);
+        if (ipZero.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expIpZero)) return 8;
+        if (InteropPacket.Decode(expIpZero, out var ipZeroRx, out nr) != BistroError.Ok || nr != expIpZero.Length || ipZeroRx != ipZero) return 9;
+
+        ReadOnlySpan<byte> expIpPop = new byte[] {{ {hex_array_cs(ip_pop_wire)} }};
+        var ipPop = new InteropPacket
+        {{
+            Zc = new ZeroableConsts {{ Val = 777 }},
+            Hdr = default,
+            Tag = 5,
+            Sub = dcFull,
+            Tail = 0x12345678u,
+        }};
+        if (ipPop.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expIpPop)) return 10;
+        if (InteropPacket.Decode(expIpPop, out var ipPopRx, out nr) != BistroError.Ok || nr != expIpPop.Length || ipPopRx != ipPop) return 11;
+
+        // InvalidConstant vs InvalidPadding
+        Span<byte> mutDc = stackalloc byte[expDcSp.Length];
+        expDcSp.CopyTo(mutDc);
+        mutDc[0] = 0x00;
+        if (DeviceCommand.Decode(mutDc, out _, out _) != BistroError.InvalidConstant) return 12;
+        mutDc[0] = 0x03;
+        if (DeviceCommand.Decode(mutDc, out _, out _) != BistroError.InvalidPadding) return 13;
+
+        Span<byte> mutIp = stackalloc byte[expIpZero.Length];
+        foreach (int idx in new[] {{ 2, 6, 10 }})
+        {{
+            expIpZero.CopyTo(mutIp);
+            mutIp[idx] ^= 0x10;
+            if (InteropPacket.Decode(mutIp, out _, out _) != BistroError.InvalidConstant) return 14;
+        }}
+
+        // Zero managed heap allocation check
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 64; i++)
+        {{
+            if (ipPop.Encode(buf, out n) != BistroError.Ok) return 15;
+            if (InteropPacket.Decode(buf[..n], out ipPopRx, out nr) != BistroError.Ok) return 16;
+            if (ipPopRx != ipPop) return 17;
+        }}
+        if (GC.GetAllocatedBytesForCurrentThread() - before != 0) return 18;
+        return 0;
+    }}
+}}
+''', encoding="utf-8")
+            cd_build_cmd = [
+                args.dotnet, "build", str(cs_cd_dir / "CsConstDir.csproj"),
+                "-c", "Release",
+                f"-p:BistroTargetFramework={tfm}",
+                "-p:UseAppHost=false",
+                "-p:NuGetAudit=false",
+                f"-p:CustomAfterMicrosoftCommonTargets={offline_targets}",
+            ]
+            packs_dir = Path("/usr/share/dotnet/packs")
+            if packs_dir.is_dir():
+                cd_build_cmd.append(f"-p:RestoreSources={packs_dir}")
+            subprocess.run(cd_build_cmd, check=True, env=env)
+            subprocess.run(
+                [args.dotnet, str(cs_cd_dir / "bin" / "Release" / tfm / "CsConstDir.dll")],
+                check=True,
+                env=env,
+            )
+
+        # JS ESM + Playground verification for `bit`, `byte`, `0b` literals, and `InvalidConstant`
+        if args.node:
+            (cd_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_cd_test = cd_js / "check_const_dir.mjs"
+            js_cd_test.write_text(f'''\
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import {{
+  SCHEMA_HASH, BistroCodecError, BistroErrorCode,
+  ZeroableConsts, NonZeroHeader, HighBitHeader, CommandHeader, DeviceCommand, InteropPacket,
+}} from "./const_directives.bistro.js";
+
+assert.equal(SCHEMA_HASH, 0x{cd_mod.SCHEMA_HASH:08X});
+assert.deepEqual([...new NonZeroHeader().encode()], [0x01]);
+assert.deepEqual([...new HighBitHeader().encode()], [0x80]);
+
+const expDcSp = [{hex_array_js(dc_sparse_wire)}];
+assert.deepEqual([...new DeviceCommand().encode()], expDcSp);
+assert.deepEqual(DeviceCommand.decode(new Uint8Array(expDcSp)).value, new DeviceCommand());
+
+const expDcFull = [{hex_array_js(dc_full_wire)}];
+const dcFull = new DeviceCommand({{
+  cmd: new CommandHeader({{ seq: 19, ack_required: true, opcode: 0x5A, arg: 1024 }}),
+}});
+assert.deepEqual([...dcFull.encode()], expDcFull);
+assert.deepEqual(DeviceCommand.decode(new Uint8Array(expDcFull)).value, dcFull);
+
+const expIpZero = [{hex_array_js(ip_zero_wire)}];
+assert.deepEqual([...new InteropPacket().encode()], expIpZero);
+assert.deepEqual(InteropPacket.decode(new Uint8Array(expIpZero)).value, new InteropPacket());
+
+const expIpPop = [{hex_array_js(ip_pop_wire)}];
+const ipPop = new InteropPacket({{
+  zc: new ZeroableConsts({{ val: 777 }}),
+  hdr: new NonZeroHeader(),
+  tag: 5,
+  sub: dcFull,
+  tail: 0x12345678,
+}});
+assert.deepEqual([...ipPop.encode()], expIpPop);
+assert.deepEqual(InteropPacket.decode(new Uint8Array(expIpPop)).value, ipPop);
+
+// InvalidConstant vs InvalidPadding in JS
+assert.throws(
+  () => DeviceCommand.decode(new Uint8Array([0x00, ...expDcSp.slice(1)])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_CONSTANT,
+);
+assert.throws(
+  () => DeviceCommand.decode(new Uint8Array([0x03, ...expDcSp.slice(1)])),
+  (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_PADDING,
+);
+for (const idx of [2, 6, 10]) {{
+  const mut = new Uint8Array(expIpZero);
+  mut[idx] ^= 0x10;
+  assert.throws(
+    () => InteropPacket.decode(mut),
+    (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.INVALID_CONSTANT,
+  );
+}}
+
+// Playground verification
+const html = fs.readFileSync({str(repo / 'tools' / 'playground.html')!r}, "utf8");
+const scriptMatch = /<script>([\\s\\S]*?)<\\/script>/.exec(html);
+assert.ok(scriptMatch);
+function makeDummyEl() {{
+  return {{
+    value: "", textContent: "", innerHTML: "", title: "", disabled: false,
+    scrollTop: 0, scrollLeft: 0, dataset: {{}}, style: {{ setProperty() {{}} }},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+    addEventListener() {{}}, appendChild() {{}}, append() {{}},
+    querySelectorAll() {{ return []; }}, closest() {{ return null; }},
+    get firstElementChild() {{ if (!this._fc) this._fc = {{ innerHTML: "" }}; return this._fc; }},
+  }};
+}}
+const elCache = new Map();
+const ctx = vm.createContext({{
+  console, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, DataView, BigInt, Math,
+  Number, String, Boolean, Object, Array, Map, Set, Error, SyntaxError, TypeError,
+  RangeError, RegExp, JSON, parseInt, setTimeout: () => 0, clearTimeout: () => {{}},
+  navigator: {{ clipboard: {{ writeText() {{}} }} }},
+  window: {{ addEventListener() {{}}, matchMedia: () => ({{ matches: false }}) }},
+  document: {{
+    documentElement: {{ setAttribute() {{}} }}, body: {{ style: {{}} }},
+    getElementById(id) {{ if (!elCache.has(id)) elCache.set(id, makeDummyEl()); return elCache.get(id); }},
+    createElement() {{ return makeDummyEl(); }}, querySelectorAll() {{ return []; }},
+  }},
+}});
+vm.runInContext(
+  scriptMatch[1] + "\\nglobalThis.__pg = {{ compileBistroSchema, serializeAnnotated, decodeAnnotated, loadPreset, state, els }};",
+  ctx,
+);
+const pg = ctx.__pg;
+
+const badCases = {[[src, needle] for _, src, needle in const_dir_bad_cases]!r};
+for (const [badSrc, needle] of badCases) {{
+  assert.throws(
+    () => pg.compileBistroSchema(badSrc),
+    (e) => e.message.includes(needle),
+    `Playground did not reject ${{badSrc}} with ${{needle}}`,
+  );
+}}
+
+assert.equal(pg.compileBistroSchema({sh_bit_lit!r}).schemaHash, {h_bit_lit});
+assert.equal(pg.compileBistroSchema({sh_bit_const!r}).schemaHash, {h_bit_const});
+assert.equal(pg.compileBistroSchema({sh_byte_hex!r}).schemaHash, {h_byte_hex});
+assert.equal(pg.compileBistroSchema({sh_byte_dec!r}).schemaHash, {h_byte_dec});
+assert.equal(pg.compileBistroSchema({sh_bit8!r}).schemaHash, {h_bit8});
+assert.equal(pg.compileBistroSchema({sh_byte1!r}).schemaHash, {h_byte1});
+
+const pgCd = pg.compileBistroSchema({const_dir_schema_text!r});
+assert.equal(pgCd.schemaHash, 0x{cd_mod.SCHEMA_HASH:08X});
+const pgDc = pgCd.types.get("interop.consts.DeviceCommand");
+const pgIp = pgCd.types.get("interop.consts.InteropPacket");
+assert.deepEqual([...pg.serializeAnnotated(pgDc, {{}}).wireBytes], expDcSp);
+assert.deepEqual(
+  [...pg.serializeAnnotated(pgDc, {{ cmd: {{ seq: 19, ack_required: true, opcode: 0x5A, arg: 1024 }} }}).wireBytes],
+  expDcFull,
+);
+assert.deepEqual([...pg.serializeAnnotated(pgIp, {{}}).wireBytes], expIpZero);
+assert.deepEqual(
+  [...pg.serializeAnnotated(pgIp, {{
+    zc: {{ val: 777 }},
+    hdr: {{}},
+    tag: 5,
+    sub: {{ cmd: {{ seq: 19, ack_required: true, opcode: 0x5A, arg: 1024 }} }},
+    tail: 0x12345678,
+  }}).wireBytes],
+  expIpPop,
+);
+assert.throws(
+  () => pg.decodeAnnotated(pgDc, new Uint8Array([0x00, ...expDcSp.slice(1)])),
+  /InvalidConstant:/,
+);
+for (const idx of [2, 6, 10]) {{
+  const mut = new Uint8Array(expIpZero);
+  mut[idx] ^= 0x10;
+  assert.throws(() => pg.decodeAnnotated(pgIp, mut), /InvalidConstant:/);
+}}
+
+// Verify new "interop" preset loads and encodes cleanly in Playground
+pg.loadPreset("interop");
+assert.equal(pg.els.schemaError.textContent, "");
+assert.equal(pg.els.payloadError.textContent, "");
+assert.equal(pg.state.result.wireBytes[0], 0xAA);
+assert.equal(pg.state.result.wireBytes[1], 0x55);
+assert.equal(pg.state.result.wireBytes[2], 0x01);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_cd_test)], check=True)
+
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -165,6 +165,10 @@ export function canonicalTypeSig(t: TypeRef): string {
 function canonicalMemberSig(f: StructField): string {
   if (f.kind === "reserved") return `_res:${f.reservedBits}`;
   if (f.kind === "align") return `_aln:${f.alignBits}`;
+  if (f.kind === "bit") return `_bit:${(f.constValues ?? []).join("")}`;
+  if (f.kind === "byte") {
+    return `_byte:0x${(f.constValues ?? []).map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+  }
   return `${f.name}:${canonicalTypeSig(f.type!)}`;
 }
 
@@ -249,6 +253,17 @@ export function formatFieldWireSummary(f: StructField): string {
   if (f.kind === "align") {
     const a = f.alignBits ?? 8;
     return `align ${a} bits (${formatBitRange(0, a - 1)})`;
+  }
+  if (f.kind === "bit") {
+    const vals = f.constValues ?? [];
+    const preview = vals.length <= 16 ? vals.join(", ") : `${vals.slice(0, 16).join(", ")}, …`;
+    return `const bit [${preview}] (${formatBitRange(f.constBits ?? 0, f.constBits ?? 0)})`;
+  }
+  if (f.kind === "byte") {
+    const vals = f.constValues ?? [];
+    const hexes = vals.slice(0, 8).map((v) => `0x${v.toString(16).toUpperCase().padStart(2, "0")}`);
+    const preview = vals.length <= 8 ? hexes.join(", ") : `${hexes.join(", ")}, …`;
+    return `const byte [${preview}] (${formatByteBitRange(f.constBits ?? 0, f.constBits ?? 0)})`;
   }
   const t = f.type!;
   const parts: string[] = [];
@@ -872,6 +887,50 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
           seen.add(f.name);
           validateType(f.type!, sf, visibleFiles);
         }
+        for (const f of d.fields) {
+          if (f.kind !== "bit" && f.kind !== "byte") continue;
+          const hi = f.kind === "bit" ? 1n : 255n;
+          const resolvedVals: number[] = [];
+          for (const item of f.constItems ?? []) {
+            let iv = item.val;
+            if (item.ref !== null) {
+              const c = resolveSymbol(
+                item.ref,
+                "const",
+                item.range,
+                sf,
+                allConsts,
+                constFile,
+                visibleFiles,
+              );
+              if (c) {
+                item.resolvedConst = c;
+                iv = c.value;
+              }
+            }
+            if (iv === null) {
+              resolvedVals.push(0);
+              continue;
+            }
+            if (iv < 0n || iv > hi) {
+              diagnostics.push({
+                severity: "error",
+                message: `'${f.kind}' value must be in 0..${hi}, got ${iv}`,
+                range: item.range,
+                code: `sem.${f.kind}-range`,
+              });
+              resolvedVals.push(0);
+            } else {
+              resolvedVals.push(Number(iv));
+            }
+          }
+          f.constValues = resolvedVals;
+          f.constBits = resolvedVals.length * (f.kind === "bit" ? 1 : 8);
+          f.constNonzero = resolvedVals.some((v) => v !== 0);
+          f.minBits = f.constBits;
+          f.maxBits = f.constBits;
+          f.zeroBits = f.constNonzero ? 0 : f.constBits;
+        }
       } else if (d.kind === "union") {
         if (d.variants.length === 0) {
           diagnostics.push({
@@ -1086,11 +1145,18 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
       }
     }
 
+    const memberCanBeZero = (f: StructField): boolean => {
+      if (f.kind === "bit" || f.kind === "byte") return !f.constNonzero;
+      if (f.kind !== "field") return true;
+      return typeCanBeZero(f.type!);
+    };
+
     if (d.kind === "struct") {
       d.hasAlign = d.fields.some((f) => f.kind === "align" || (f.kind === "field" && typeHasAlign(f.type!)));
-      d.canBeZero = d.fields.every((f) => (f.kind !== "field" ? true : typeCanBeZero(f.type!)));
+      d.canBeZero = d.fields.every(memberCanBeZero);
       for (const f of d.fields) {
         if (f.kind === "reserved") f.zeroBits = f.reservedBits!;
+        else if (f.kind === "bit" || f.kind === "byte") f.zeroBits = f.constNonzero ? 0 : f.constBits!;
         else if (f.kind === "align") f.zeroBits = 0;
         else f.zeroBits = typeCanBeZero(f.type!) ? typeZeroBits(f.type!) : 0;
       }
@@ -1107,6 +1173,10 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
             pMin += f.reservedBits!;
             p += f.reservedBits!;
             pz += f.reservedBits!;
+          } else if (f.kind === "bit" || f.kind === "byte") {
+            pMin += f.constBits!;
+            p += f.constBits!;
+            if (d.canBeZero) pz += f.constBits!;
           } else if (f.kind === "align") {
             const mask = f.alignBits! - 1;
             pMin += (f.alignBits! - (pMin & mask)) & mask;
@@ -1135,11 +1205,16 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
       }
     } else if (d.kind === "message") {
       d.hasAlign = d.fields.some((f) => f.kind === "align" || (f.kind === "field" && typeHasAlign(f.type!)));
-      d.canBeZero = d.fields.every((f) => (f.kind !== "field" ? true : typeCanBeZero(f.type!)));
+      d.canBeZero = d.fields.every(memberCanBeZero);
       let midx = 0;
       for (const f of d.fields) {
         if (f.kind === "reserved") {
           f.zeroBits = f.reservedBits!;
+          f.maskable = false;
+          f.maskIndex = null;
+          f.maskedNonzeroSavings = 0;
+        } else if (f.kind === "bit" || f.kind === "byte") {
+          f.zeroBits = f.constNonzero ? 0 : f.constBits!;
           f.maskable = false;
           f.maskIndex = null;
           f.maskedNonzeroSavings = 0;
@@ -1178,6 +1253,14 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
             p += f.reservedBits!;
             pz0 += f.reservedBits!;
             pz1 += f.reservedBits!;
+          } else if (f.kind === "bit" || f.kind === "byte") {
+            pMin0 += f.constBits!;
+            pMin1 += f.constBits!;
+            p += f.constBits!;
+            if (d.canBeZero) {
+              pz0 += f.constBits!;
+              pz1 += f.constBits!;
+            }
           } else if (f.kind === "align") {
             const mask = f.alignBits! - 1;
             pMin0 += (f.alignBits! - (pMin0 & mask)) & mask;
@@ -1260,6 +1343,26 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
     }
     reachable.set(d.fqn, closure);
     d.schemaHash = fnv1a32(computeCanonicalDesc(closure));
+  }
+
+  // Semantic layout warnings
+  for (const sf of files.values()) {
+    for (const d of sf.decls) {
+      if (d.kind === "message" && d.maskBits > 0) {
+        for (const f of d.fields) {
+          if (f.kind === "field") break;
+          if (f.kind === "bit" || f.kind === "byte") {
+            diagnostics.push({
+              severity: "warning",
+              message: `leading '${f.kind}' in message ${d.fqn} follows the 1-bit message mode header on the wire (not wire bit 0); use 'struct' for a fixed wire header`,
+              range: f.range,
+              code: "sem.leading-const-in-message",
+            });
+            break;
+          }
+        }
+      }
+    }
   }
 
   // Naming warnings (matching tools/bistroc.py _check_naming_warnings)

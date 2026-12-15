@@ -105,6 +105,7 @@
       "patterns": [
         { "include": "#comments" },
         { "include": "#reserved-align" },
+        { "include": "#const-bits-bytes" },
         { "include": "#unit-variant" },
         { "include": "#modifiers" },
         { "include": "#parenthesized-element-type" },
@@ -124,6 +125,28 @@
         "2": { "name": "constant.numeric.integer.bistro" },
         "3": { "name": "punctuation.terminator.statement.bistro" }
       }
+    },
+    "const-bits-bytes": {
+      "begin": "\\b(bit|byte)\\b",
+      "beginCaptures": {
+        "1": { "name": "keyword.other.layout.bistro" }
+      },
+      "end": ";",
+      "endCaptures": {
+        "0": { "name": "punctuation.terminator.statement.bistro" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#numbers" },
+        {
+          "name": "constant.other.bistro",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*\\b"
+        },
+        {
+          "name": "punctuation.separator.comma.bistro",
+          "match": ","
+        }
+      ]
     },
     "unit-variant": {
       "match": "^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(;)",
@@ -210,7 +233,7 @@
     },
     "keywords": {
       "name": "keyword.control.bistro",
-      "match": "\\b(syntax|package|import|const|enum|flags|struct|message|union|reserved|align)\\b"
+      "match": "\\b(syntax|package|import|const|enum|flags|struct|message|union|reserved|align|bit|byte)\\b"
     },
     "modifiers": {
       "name": "storage.modifier.bistro",
@@ -236,6 +259,10 @@
         {
           "name": "constant.numeric.hex.bistro",
           "match": "(?<![A-Za-z0-9_])-?0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.bistro",
+          "match": "(?<![A-Za-z0-9_])-?0[bB][01_]+\\b"
         },
         {
           "name": "constant.numeric.float.bistro",

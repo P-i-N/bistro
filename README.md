@@ -7,7 +7,7 @@ Write one `.bistro` schema. Compile it with a single zero-dependency Python scri
 * **2.6x–3.7x smaller than Protobuf** (and 9x–31x smaller than minified JSON) on real command and telemetry packets.
 * **Compile-time bit & byte bounds (`MaxBits <= 2032` / `MaxBytes <= 254`)** for every type — fits a 1-byte length prefix or a single 254-byte COBS block (`<= 256` B framed), with exact stack buffers and zero heap activity.
 * **Adaptive zero-suppression** — `message` (`<= 32` named fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter (stream-position-aware when `align` is present); individual fields can also opt into 1-bit `sparse` zero flags.
-* **Strict wire validation** — rejects out-of-range values on encode (unless `clamped` or `truncated`) and non-zero padding/reserved/align bits, invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8/ASCII, and overlong varints on decode.
+* **Strict wire validation** — rejects out-of-range values on encode (unless `clamped` or `truncated`) and non-zero padding/reserved/align bits, mismatched `bit`/`byte` wire constants (`InvalidConstant`), invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8/ASCII, and overlong varints on decode.
 * **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.5 KB Flash for a single command (`encode` + `decode`, ~0.8 KB single-direction) on Arm Cortex-M4F / Cortex-M0+.
 
 See [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar, wire encoding rules, and canonical `SchemaHash` specification, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** directly in your browser.
@@ -48,9 +48,9 @@ BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evol
 | **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
 | **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter), plus **`sparse`** 1-bit zero flags. |
 | **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii` (with `[N]`/`[..Max]` sized in UTF-8 bytes). |
-| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A`, field modifiers `optional`, `sparse`, `clamped`, `truncated`, and parenthesized element modifiers (`(optional T) items[..Max]`, `optional (optional sparse T) items[..Max]`, `MaxBits <= 2032`). |
+| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds (decimal, `0x` hex, `0b` binary), C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A` / constant wire `bit b0, ...` & `byte v0, ...` directives, field modifiers `optional`, `sparse`, `clamped`, `truncated`, and parenthesized element modifiers (`(optional T) items[..Max]`, `optional (optional sparse T) items[..Max]`, `MaxBits <= 2032`). |
 | **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
-| **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
+| **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, mismatched `bit`/`byte` constants, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
 
 ---
 
@@ -159,6 +159,10 @@ union Packet (3 variants -> ceil(log2(3)) = 2-bit tag):
   Heartbeat (unit):  [ 00 ][ 000000 pad ]                                           -> 2 bits  [ 0x00 ]
   cmd (sparse):      [ 10 ][ 14-bit NodeCommand (Mode 1) ]                          -> 16 bits [ 0x5D, 0x41 ]
   telemetry:         [ 01 ][ TelemetryFrame ... ]
+
+Constant wire directives (protocol interop / sync words, strictly verified on decode):
+  struct Frame { byte 0xAA, 0b0101_0101; bit 1; reserved 7; NodeCommand cmd; }
+  -> [ 0xAA ][ 0x55 ][ 0x01 ][ NodeCommand ... ]
 ```
 
 ---

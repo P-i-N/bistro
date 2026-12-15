@@ -567,6 +567,45 @@ function measureFieldEndBit(t: TypeRef, val: unknown, pos: number, masked: boole
   return measureElemEndBit(t, val, pos);
 }
 
+function describeConstDirective(
+  f: StructField,
+  cPath: string,
+): { expectedRaw: bigint; shortLabel: string; typeLabel: string; valueDesc: string; perBitInfo: SubBitInfo[] } {
+  const vals = f.constValues ?? [];
+  if (f.kind === "bit") {
+    let expectedRaw = 0n;
+    const perBitInfo: SubBitInfo[] = [];
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i]) expectedRaw |= 1n << BigInt(i);
+      perBitInfo.push(`${cPath}[${i}] = ${vals[i]}`);
+    }
+    return {
+      expectedRaw,
+      shortLabel: vals.length === 1 ? `bit ${vals[0]}` : `bit×${vals.length}`,
+      typeLabel: vals.length <= 8 ? `bit ${vals.join(", ")}` : `bit (${vals.length}b)`,
+      valueDesc: `[${vals.slice(0, 16).join(", ")}${vals.length > 16 ? ", …" : ""}] (${vals.length}b)`,
+      perBitInfo,
+    };
+  }
+  let expectedRaw = 0n;
+  const perBitInfo: SubBitInfo[] = [];
+  const hexList = vals.map((v) => `0x${v.toString(16).toUpperCase().padStart(2, "0")}`);
+  for (let bi = 0; bi < vals.length; bi++) {
+    const bv = vals[bi];
+    expectedRaw |= BigInt(bv) << BigInt(bi * 8);
+    for (let k = 0; k < 8; k++) {
+      perBitInfo.push(`${cPath}[${bi}] = ${hexList[bi]} (bit ${k})`);
+    }
+  }
+  return {
+    expectedRaw,
+    shortLabel: vals.length === 1 ? `byte ${hexList[0]}` : `byte×${vals.length}`,
+    typeLabel: vals.length <= 4 ? `byte ${hexList.join(", ")}` : `byte (${vals.length}B)`,
+    valueDesc: `[${hexList.slice(0, 6).join(" ")}${vals.length > 6 ? " …" : ""}] (${vals.length}B)`,
+    perBitInfo,
+  };
+}
+
 function measureDeclEndBit(decl: PacketDecl, rawVal: unknown, pos: number, forceMode: boolean | null = null): number {
   if (decl.kind === "union") {
     const { variant, payload } = resolveUnionInput(rawVal, decl, decl.name);
@@ -583,6 +622,10 @@ function measureDeclEndBit(decl: PacketDecl, rawVal: unknown, pos: number, force
     for (const f of decl.fields) {
       if (f.kind === "reserved") {
         p += f.reservedBits!;
+        continue;
+      }
+      if (f.kind === "bit" || f.kind === "byte") {
+        p += f.constBits!;
         continue;
       }
       if (f.kind === "align") {
@@ -1471,6 +1514,23 @@ export function serializeAnnotated(
           });
           continue;
         }
+        if (f.kind === "bit" || f.kind === "byte") {
+          const cPath = pathPrefix ? `${pathPrefix}.(${f.kind}#${dirIdx++})` : `(${f.kind}#${dirIdx++})`;
+          const info = describeConstDirective(f, cPath);
+          pushSegment({
+            path: cPath,
+            shortLabel: info.shortLabel,
+            role: "CONST",
+            isControl: true,
+            typeLabel: info.typeLabel,
+            bitCount: f.constBits!,
+            rawBits: info.expectedRaw,
+            valueDesc: info.valueDesc,
+            perBitInfo: info.perBitInfo,
+            color: null,
+          });
+          continue;
+        }
         if (f.kind === "align") {
           const aPath = pathPrefix ? `${pathPrefix}.(aln${f.alignBits}#${dirIdx++})` : `(aln${f.alignBits}#${dirIdx++})`;
           const pad = (f.alignBits! - (bits.length % f.alignBits!)) % f.alignBits!;
@@ -1534,6 +1594,23 @@ export function serializeAnnotated(
           bitCount: f.reservedBits!,
           rawBits: 0n,
           valueDesc: `${f.reservedBits} zero bit${f.reservedBits! > 1 ? "s" : ""}`,
+          color: null,
+        });
+        continue;
+      }
+      if (f.kind === "bit" || f.kind === "byte") {
+        const cPath = pathPrefix ? `${pathPrefix}.(${f.kind}#${dirIdx++})` : `(${f.kind}#${dirIdx++})`;
+        const info = describeConstDirective(f, cPath);
+        pushSegment({
+          path: cPath,
+          shortLabel: info.shortLabel,
+          role: "CONST",
+          isControl: true,
+          typeLabel: info.typeLabel,
+          bitCount: f.constBits!,
+          rawBits: info.expectedRaw,
+          valueDesc: info.valueDesc,
+          perBitInfo: info.perBitInfo,
           color: null,
         });
         continue;
@@ -2379,6 +2456,29 @@ export function decodeAnnotated(rootDecl: PacketDecl, wireInput: Uint8Array): De
           });
           continue;
         }
+        if (f.kind === "bit" || f.kind === "byte") {
+          const cPath = pathPrefix ? `${pathPrefix}.(${f.kind}#${dirIdx++})` : `(${f.kind}#${dirIdx++})`;
+          const info = describeConstDirective(f, cPath);
+          const raw = readRawBits(f.constBits!, cPath);
+          if (raw !== info.expectedRaw) {
+            throw new Error(
+              `InvalidConstant: constant mismatch in ${cPath} (expected 0x${info.expectedRaw.toString(16).toUpperCase()}, got 0x${raw.toString(16).toUpperCase()})`,
+            );
+          }
+          pushSegment({
+            path: cPath,
+            shortLabel: info.shortLabel,
+            role: "CONST",
+            isControl: true,
+            typeLabel: info.typeLabel,
+            bitCount: f.constBits!,
+            rawBits: raw,
+            valueDesc: info.valueDesc,
+            perBitInfo: info.perBitInfo,
+            color: null,
+          });
+          continue;
+        }
         if (f.kind === "align") {
           const aPath = pathPrefix ? `${pathPrefix}.(aln${f.alignBits}#${dirIdx++})` : `(aln${f.alignBits}#${dirIdx++})`;
           const pad = (f.alignBits! - (bitPos % f.alignBits!)) % f.alignBits!;
@@ -2449,6 +2549,29 @@ export function decodeAnnotated(rootDecl: PacketDecl, wireInput: Uint8Array): De
           bitCount: f.reservedBits!,
           rawBits: 0n,
           valueDesc: `${f.reservedBits} zero bit${f.reservedBits! > 1 ? "s" : ""}`,
+          color: null,
+        });
+        continue;
+      }
+      if (f.kind === "bit" || f.kind === "byte") {
+        const cPath = pathPrefix ? `${pathPrefix}.(${f.kind}#${dirIdx++})` : `(${f.kind}#${dirIdx++})`;
+        const info = describeConstDirective(f, cPath);
+        const raw = readRawBits(f.constBits!, cPath);
+        if (raw !== info.expectedRaw) {
+          throw new Error(
+            `InvalidConstant: constant mismatch in ${cPath} (expected 0x${info.expectedRaw.toString(16).toUpperCase()}, got 0x${raw.toString(16).toUpperCase()})`,
+          );
+        }
+        pushSegment({
+          path: cPath,
+          shortLabel: info.shortLabel,
+          role: "CONST",
+          isControl: true,
+          typeLabel: info.typeLabel,
+          bitCount: f.constBits!,
+          rawBits: raw,
+          valueDesc: info.valueDesc,
+          perBitInfo: info.perBitInfo,
           color: null,
         });
         continue;

@@ -22,6 +22,7 @@ from bistroc import (
     VARINT_BYTES,
     format_field_comment,
     max_bytes,
+    pack_const_bit_chunks,
     parse_fixed_prim,
     parse_qnorm_prim,
     write_if_changed,
@@ -57,6 +58,7 @@ class BistroErrorCode(enum.Enum):
     INVALID_TAG = "InvalidTag"
     INVALID_LENGTH = "InvalidLength"
     INVALID_VARINT = "InvalidVarint"
+    INVALID_CONSTANT = "InvalidConstant"
 
 
 class BistroCodecError(ValueError):
@@ -155,6 +157,11 @@ def _w_reserved(w: _BitWriter, n: int) -> None:
 def _r_reserved(r: _BitReader, n: int) -> None:
     if r.read_bits(n) != 0:
         raise BistroCodecError(BistroErrorCode.INVALID_PADDING)
+
+
+def _r_const_bits(r: _BitReader, n: int, expected: int) -> None:
+    if r.read_bits(n) != expected:
+        raise BistroCodecError(BistroErrorCode.INVALID_CONSTANT)
 
 
 def _w_bool(w: _BitWriter, v: bool) -> None:
@@ -1166,6 +1173,8 @@ def _emit_read_field_py(
 def _emit_measure_member_py(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}{pos_var} += {f.reserved_bits}")
+    elif f.kind in ("bit", "byte"):
+        lines.append(f"{ind}{pos_var} += {f.const_bits}")
     elif f.kind == "align":
         mask = f.align_bits - 1
         lines.append(f"{ind}{pos_var} += ({f.align_bits} - ({pos_var} & {mask})) & {mask}")
@@ -1177,6 +1186,9 @@ def _emit_measure_member_py(f, masked_var: str | None, lines: list[str], ind: st
 def _emit_write_member_py(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}_w_reserved(w, {f.reserved_bits})")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val64 in pack_const_bit_chunks(f, 64):
+            lines.append(f"{ind}w.write_bits(0x{val64:X}, {w_bits})")
     elif f.kind == "align":
         lines.append(f"{ind}_w_align(w, {f.align_bits})")
     else:
@@ -1187,6 +1199,9 @@ def _emit_write_member_py(f, masked_var: str | None, sf: SchemaFile, fbd: dict[s
 def _emit_read_member_py(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}_r_reserved(r, {f.reserved_bits})")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val64 in pack_const_bit_chunks(f, 64):
+            lines.append(f"{ind}_r_const_bits(r, {w_bits}, 0x{val64:X})")
     elif f.kind == "align":
         lines.append(f"{ind}_r_align(r, {f.align_bits})")
     else:
@@ -1237,7 +1252,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
         "    BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
         "    _ascii_codepoints_len, _is_zero_fixed, _is_zero_float, _is_zero_qnorm,",
         "    _is_zero_range, _is_zero_sbits, _is_zero_ubits,",
-        "    _r_align, _r_ascii, _r_bytes, _r_enum, _r_fixed, _r_fixed_bytes, _r_flags, _r_float,",
+        "    _r_align, _r_ascii, _r_bytes, _r_const_bits, _r_enum, _r_fixed, _r_fixed_bytes, _r_flags, _r_float,",
         "    _r_qnorm, _r_range, _r_reserved, _r_sbits, _r_string, _r_ubits, _r_varsint, _r_varuint,",
         "    _utf8_bytes_trunc, _varuint_bits,",
         "    _w_align, _w_ascii, _w_bool, _w_bytes, _w_enum, _w_fixed, _w_fixed_bytes, _w_flags, _w_float,",

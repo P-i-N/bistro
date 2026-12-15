@@ -60,6 +60,8 @@ export const KEYWORDS = new Set([
   "truncated",
   "reserved",
   "align",
+  "bit",
+  "byte",
 ]);
 
 export const MODIFIER_KEYWORDS = new Set(["optional", "sparse", "clamped", "truncated"]);
@@ -235,12 +237,23 @@ export interface TypeRef {
   fixedQZero?: number;
 }
 
+export interface ConstDirectiveItem {
+  val: bigint | null;
+  ref: string | null;
+  range: SourceRange;
+  resolvedConst?: ConstDecl | null;
+}
+
 export interface StructField {
-  kind: "field" | "reserved" | "align";
+  kind: "field" | "reserved" | "align" | "bit" | "byte";
   name: string;
   type: TypeRef | null;
   reservedBits?: number;
   alignBits?: number;
+  constItems?: ConstDirectiveItem[];
+  constValues?: number[];
+  constBits?: number;
+  constNonzero?: boolean;
   range: SourceRange;
   nameRange: SourceRange;
   doc?: string;

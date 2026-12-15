@@ -257,4 +257,101 @@ describe("bistro-core multi-file & error recovery", () => {
       );
     }
   });
+
+  it("compiles, encodes, and validates bit/byte wire constants and 0b binary literals", () => {
+    const unit = compileBistroProject(`
+      syntax = "bistro1";
+      package interop.test;
+
+      const BIT_HI = 0b1;
+      const SYNC_A = 0xAA;
+      const SYNC_B = 0b0101_0101;
+
+      struct ZeroableConsts {
+        bit 0, 0;
+        byte 0x00;
+        uint16 val;
+      }
+
+      struct NonZeroHdr {
+        bit BIT_HI;
+        reserved 7;
+      }
+
+      message CommandHeader {
+        ubits6 seq;
+        bool ack_required;
+        uint8 opcode;
+      }
+
+      struct DeviceCommand {
+        byte SYNC_A, SYNC_B;
+        bit 1;
+        reserved 7;
+        CommandHeader cmd;
+      }
+
+      message OuterFrame {
+        ZeroableConsts zc;
+        NonZeroHdr hdr;
+        uint16 tail;
+      }
+    `);
+    assert.deepEqual(unit.diagnostics, []);
+
+    const zc = unit.types.get("interop.test.ZeroableConsts")!;
+    const nzh = unit.types.get("interop.test.NonZeroHdr")!;
+    const dc = unit.types.get("interop.test.DeviceCommand")!;
+    const ofr = unit.types.get("interop.test.OuterFrame") as MessageDecl;
+    assert.equal(zc.kind === "struct" && zc.canBeZero, true);
+    assert.equal(nzh.kind === "struct" && nzh.canBeZero, false);
+    assert.equal(dc.kind === "struct" && dc.canBeZero, false);
+    assert.equal(ofr.canBeZero, false);
+    assert.equal(ofr.maskBits, 2); // zc and tail are maskable; hdr is NOT maskable
+
+    const dcEnc = serializeAnnotated(dc as MessageDecl, { cmd: { seq: 5, ack_required: false, opcode: 0 } });
+    assert.equal(dcEnc.wireBytes[0], 0xaa);
+    assert.equal(dcEnc.wireBytes[1], 0x55);
+    assert.equal(dcEnc.wireBytes[2], 0x01);
+    assert.ok(dcEnc.segments.some((s) => s.role === "CONST"));
+    assert.deepEqual(decodeAnnotated(dc as MessageDecl, dcEnc.wireBytes).decodedValue, {
+      cmd: { seq: 5, ack_required: false, opcode: 0 },
+    });
+
+    const badByte = new Uint8Array(dcEnc.wireBytes);
+    badByte[1] ^= 0x01;
+    assert.throws(() => decodeAnnotated(dc as MessageDecl, badByte), /InvalidConstant:/);
+
+    const badBit = new Uint8Array(dcEnc.wireBytes);
+    badBit[2] = 0x00;
+    assert.throws(() => decodeAnnotated(dc as MessageDecl, badBit), /InvalidConstant:/);
+
+    const badPad = new Uint8Array(dcEnc.wireBytes);
+    badPad[2] = 0x03;
+    assert.throws(() => decodeAnnotated(dc as MessageDecl, badPad), /InvalidPadding:/);
+
+    // Warning when bit/byte leads a message with M >= 1
+    const warnUnit = compileBistroProject(
+      'syntax = "bistro1"; package interop.test; message BadHdr { bit 1; reserved 7; uint16 cmd; }',
+      { namingWarnings: false },
+    );
+    assert.ok(warnUnit.diagnostics.some((d) => d.severity === "warning" && d.code === "sem.leading-const-in-message"));
+
+    // Negative cases
+    const badConsts: Array<[string, RegExp]> = [
+      ['syntax = "bistro1"; package p; struct S { bit 2; }', /must be in 0\.\.1/],
+      ['syntax = "bistro1"; package p; struct S { byte 256; }', /must be in 0\.\.255/],
+      ['syntax = "bistro1"; package p; const X = 0b102; struct S { uint8 a; }', /Invalid integer literal/],
+      ['syntax = "bistro1"; package p; struct S { qnorm8<0b0, 1.0> x; }', /Binary literal/],
+      ['syntax = "bistro1"; package p; struct S { uint8 bit; }', /reserved keyword/],
+      ['syntax = "bistro1"; package p; struct S { uint8 byte; }', /reserved keyword/],
+    ];
+    for (const [src, re] of badConsts) {
+      const u = compileBistroProject(src, { namingWarnings: false });
+      assert.ok(
+        u.diagnostics.some((d) => d.severity === "error" && re.test(d.message)),
+        `Expected ${re} on: ${src}`,
+      );
+    }
+  });
 });

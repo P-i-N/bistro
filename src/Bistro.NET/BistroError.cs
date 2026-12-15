@@ -14,6 +14,7 @@ public enum BistroError : byte
     InvalidTag,
     InvalidLength,
     InvalidVarint,
+    InvalidConstant,
 }
 
 /// Codec contract implemented by generated BISTRO structs, messages, and unions.

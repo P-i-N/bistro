@@ -183,4 +183,73 @@ describe("parity with tools/bistroc.py", () => {
       }
     }
   });
+
+  it("matches bistroc.py SchemaHash, maxBits, and maskBits on bit/byte wire constants and 0b literals", () => {
+    const src = `
+      syntax = "bistro1";
+      package interop.parity;
+
+      const BIT_HI = 0b1;
+      const SYNC_A = 0xAA;
+      const SYNC_B = 0b0101_0101;
+
+      struct ZeroableConsts {
+        bit 0, 0;
+        byte 0x00, 0b0000_0000;
+        uint16 val;
+      }
+
+      struct NonZeroHeader {
+        bit BIT_HI;
+        reserved 7;
+      }
+
+      message CommandHeader {
+        ubits6 seq;
+        bool ack_required;
+        uint8 opcode;
+      }
+
+      struct DeviceCommand {
+        byte SYNC_A, SYNC_B;
+        bit 1;
+        reserved 7;
+        CommandHeader cmd;
+      }
+
+      message InteropFrame {
+        ZeroableConsts zc;
+        NonZeroHeader hdr;
+        ubits3 tag;
+        bit 1, 0, 1, 1, 0;
+        byte SYNC_A, SYNC_B, 0x12, 0x34, 0x56, 0x78;
+        align 8;
+        optional DeviceCommand sub;
+        uint32 tail;
+      }
+    `;
+    const tmpFile = path.join("/tmp", `bistro_const_dir_parity_${process.pid}.bistro`);
+    fs.writeFileSync(tmpFile, src, "utf8");
+    let py: ReturnType<typeof runBistrocInfo>;
+    try {
+      py = runBistrocInfo(tmpFile);
+    } finally {
+      fs.unlinkSync(tmpFile);
+    }
+
+    const ts = compileBistroProject(src, { file: tmpFile });
+    assert.deepEqual(ts.diagnostics.filter((d) => d.severity === "error"), []);
+    assert.equal(hex32(ts.schemaHash), py.schemaHash);
+
+    for (const [fqn, pyType] of py.types) {
+      const tsType = ts.types.get(fqn);
+      assert.ok(tsType, `Missing ${fqn}`);
+      assert.equal(hex32(tsType.schemaHash), pyType.hash, `SchemaHash mismatch for ${fqn}`);
+      assert.equal(tsType.maxBits, pyType.maxBits, `maxBits mismatch for ${fqn}`);
+      assert.equal(tsType.maxBytes, pyType.maxBytes, `maxBytes mismatch for ${fqn}`);
+      if (tsType.kind === "message") {
+        assert.equal(tsType.maskBits, pyType.maskBits, `maskBits mismatch for ${fqn}`);
+      }
+    }
+  });
 });

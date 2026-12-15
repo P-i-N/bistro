@@ -341,6 +341,86 @@ describe("BISTRO LSP Server end-to-end", () => {
       assert.ok(!parenComp.some((c) => c.label === "truncated"));
       assert.ok(!parenComp.some((c) => c.label === "reserved"));
       assert.ok(!parenComp.some((c) => c.label === "string"));
+
+      // 11. Wire constant directives (`bit`, `byte`), `0b` literals, leading-const warning, hover, Go-to-Def & completions
+      const constUri = pathToFileURL(path.join(SCHEMAS_DIR, "const_virtual.bistro")).toString();
+      const forConstUri = (m: RpcMessage) => (m.params as { uri?: string } | undefined)?.uri === constUri;
+      const warnDiagP = lsp.waitForNotification("textDocument/publishDiagnostics", 4000, forConstUri);
+      lsp.notify("textDocument/didOpen", {
+        textDocument: {
+          uri: constUri,
+          languageId: "bistro",
+          version: 1,
+          text: [
+            'syntax = "bistro1";',
+            "package bist.const_test;",
+            "const SYNC_A = 0xAA;",
+            "const TOO_BIG = 300;",
+            "message BadHeaderMsg {",
+            "  bit 1;",
+            "  reserved 7;",
+            "  uint16 cmd;",
+            "}",
+          ].join("\n"),
+        },
+      });
+      const warnDiag = (await warnDiagP).params as { diagnostics: Array<{ severity: number; message: string }> };
+      assert.ok(
+        warnDiag.diagnostics.some(
+          (d) => d.severity === 2 && d.message.includes("follows the 1-bit message mode header"),
+        ),
+      );
+
+      const cleanConstP = lsp.waitForNotification("textDocument/publishDiagnostics", 4000, forConstUri);
+      lsp.notify("textDocument/didChange", {
+        textDocument: { uri: constUri, version: 2 },
+        contentChanges: [
+          {
+            text: [
+              'syntax = "bistro1";',
+              "package bist.const_test;",
+              "const SYNC_A = 0xAA;",
+              "const TOO_BIG = 300;",
+              "struct DeviceFrame {",
+              "  byte SYNC_A, 0b0101_0101;",
+              "  bit 1;",
+              "  reserved 7;",
+              "  uint16 cmd;",
+              "  byte ",
+              "}",
+            ].join("\n"),
+          },
+        ],
+      });
+      await cleanConstP;
+
+      // Hover on `byte` keyword (line 5, col 2) -> wire constant hover card
+      const byteHover = await lsp.request<{ contents: { value: string } } | null>("textDocument/hover", {
+        textDocument: { uri: constUri },
+        position: { line: 5, character: 3 },
+      });
+      assert.ok(byteHover);
+      assert.match(byteHover.contents.value, /byte 0xAA, 0x55;/);
+      assert.match(byteHover.contents.value, /InvalidConstant/);
+
+      // Go-to-definition on `SYNC_A` inside `byte SYNC_A, ...;` (line 5, col 9) -> line 2
+      const syncDef = await lsp.request<{ uri: string; range: { start: { line: number } } } | null>(
+        "textDocument/definition",
+        {
+          textDocument: { uri: constUri },
+          position: { line: 5, character: 9 },
+        },
+      );
+      assert.equal(syncDef?.uri, constUri);
+      assert.equal(syncDef?.range.start.line, 2);
+
+      // Completion inside `byte ` (line 9, col 7) -> includes SYNC_A (<= 255), excludes TOO_BIG (300 > 255)
+      const byteConstComp = await lsp.request<Array<{ label: string }>>("textDocument/completion", {
+        textDocument: { uri: constUri },
+        position: { line: 9, character: 7 },
+      });
+      assert.ok(byteConstComp.some((c) => c.label === "SYNC_A"));
+      assert.ok(!byteConstComp.some((c) => c.label === "TOO_BIG"));
     } finally {
       await lsp.close();
     }

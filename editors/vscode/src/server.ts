@@ -522,6 +522,27 @@ connection.onHover((params): Hover | null => {
             range: toLspRange(f.range),
           };
         }
+        if (f.kind === "bit") {
+          const vals = f.constValues ?? [];
+          return {
+            contents: {
+              kind: MarkupKind.Markdown,
+              value: `\`bit ${vals.join(", ")};\`  \nWrites **${f.constBits}** constant wire ${f.constBits === 1 ? "bit" : "bits"} LSB-first (strictly verified on decode with \`InvalidConstant\`; emits no host struct field).`,
+            },
+            range: toLspRange(f.range),
+          };
+        }
+        if (f.kind === "byte") {
+          const vals = f.constValues ?? [];
+          const hexes = vals.map((v) => `0x${v.toString(16).toUpperCase().padStart(2, "0")}`);
+          return {
+            contents: {
+              kind: MarkupKind.Markdown,
+              value: `\`byte ${hexes.join(", ")};\`  \nWrites **${vals.length}** constant wire ${vals.length === 1 ? "byte" : "bytes"} (**${f.constBits}** bits, LSB-first; strictly verified on decode with \`InvalidConstant\`; emits no host struct field).`,
+            },
+            range: toLspRange(f.range),
+          };
+        }
         if (f.type) {
           return {
             contents: { kind: MarkupKind.Markdown, value: formatTypeRefHover(f.type, f) },
@@ -833,11 +854,18 @@ connection.onCompletion((params): CompletionItem[] => {
     if (imp.resolvedFile) visibleFiles.add(imp.resolvedFile);
   }
 
-  // Inside [...] or int<...> -> suggest visible constants
-  if (/\[(?:\.\.)?\s*[A-Za-z0-9_.]*$/.test(linePrefix) || /\bint<[^>]*$/.test(linePrefix)) {
+  // Inside [...], int<...>, or bit/byte directives -> suggest visible constants
+  const constDirectiveMatch = /^\s*(bit|byte)\s+(?:[^;]*,\s*)?[A-Za-z0-9_.]*$/.exec(linePrefix);
+  if (
+    /\[(?:\.\.)?\s*[A-Za-z0-9_.]*$/.test(linePrefix) ||
+    /\bint<[^>]*$/.test(linePrefix) ||
+    constDirectiveMatch !== null
+  ) {
+    const maxConst = constDirectiveMatch ? (constDirectiveMatch[1] === "bit" ? 1n : 255n) : null;
     const items: CompletionItem[] = [];
     for (const c of unit.consts.values()) {
       if (!visibleFiles.has(c.file)) continue;
+      if (maxConst !== null && (c.value < 0n || c.value > maxConst)) continue;
       const label = c.package === unit.root.package ? c.name : c.fqn;
       items.push({
         label,
@@ -910,6 +938,20 @@ connection.onCompletion((params): CompletionItem[] => {
           kind: CompletionItemKind.Keyword,
           detail: "Align stream to 2/4/8/16/32/64 bits",
           insertText: "align ${1|2,4,8,16,32,64|};",
+          insertTextFormat: InsertTextFormat.Snippet,
+        },
+        {
+          label: "bit",
+          kind: CompletionItemKind.Keyword,
+          detail: "Emit constant wire bit(s) (0..1), verified on decode",
+          insertText: "bit ${1:1};",
+          insertTextFormat: InsertTextFormat.Snippet,
+        },
+        {
+          label: "byte",
+          kind: CompletionItemKind.Keyword,
+          detail: "Emit constant wire byte(s) (0..255), verified on decode",
+          insertText: "byte ${1:0xAA};",
           insertTextFormat: InsertTextFormat.Snippet,
         },
       );

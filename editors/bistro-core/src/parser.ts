@@ -17,6 +17,7 @@ import {
   VARINT_BYTES,
   type CommentToken,
   type ConstDecl,
+  type ConstDirectiveItem,
   type Decl,
   type Diagnostic,
   type EnumDecl,
@@ -104,7 +105,7 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
   const parseBigUInt = (): { val: bigint; range: SourceRange } => {
     const tok = expect("INT");
     const clean = tok.value.replace(/_/g, "");
-    if (!/^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$/.test(clean)) {
+    if (!/^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+|0[bB][01]+)$/.test(clean)) {
       addError(`Invalid integer literal '${tok.value}'`, tok.range, "parse.invalid-int");
       return { val: 0n, range: tok.range };
     }
@@ -139,8 +140,9 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
     }
     advance();
     const range = negTok ? spanRange(negTok.range, tok.range) : tok.range;
-    if (tok.kind === "INT" && /^0[xX]/.test(tok.value)) {
-      addError(`Hex literal '${tok.value}' not allowed here`, tok.range, "parse.hex-not-allowed");
+    if (tok.kind === "INT" && /^0[xXbB]/.test(tok.value)) {
+      const label = /^0[bB]/.test(tok.value) ? "Binary" : "Hex";
+      addError(`${label} literal '${tok.value}' not allowed here`, tok.range, "parse.hex-not-allowed");
       return { dec: { coeff: 0n, scale: 0, num: 0 }, range };
     }
     const parsed = parseDecimalExact((negTok ? "-" : "") + tok.value);
@@ -753,6 +755,8 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
         const fields: StructField[] = [];
         let resIdx = 0;
         let alnIdx = 0;
+        let bitIdx = 0;
+        let byteIdx = 0;
         while (peek().kind !== "}" && peek().kind !== "EOF") {
           try {
             if (peek().kind === "IDENT" && peek().value === "reserved") {
@@ -807,6 +811,37 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
                 zeroBits: 0,
                 minBits: 0,
                 maxBits: (VALID_ALIGNMENTS.has(abits) ? abits : 8) - 1,
+                maskedNonzeroSavings: 0,
+              });
+            } else if (peek().kind === "IDENT" && (peek().value === "bit" || peek().value === "byte")) {
+              const ckw = advance();
+              const ckind = ckw.value as "bit" | "byte";
+              const items: ConstDirectiveItem[] = [];
+              const firstItem = parseBound();
+              items.push({ val: firstItem.val, ref: firstItem.ref, range: firstItem.range });
+              while (peek().kind === ",") {
+                advance();
+                const nextItem = parseBound();
+                items.push({ val: nextItem.val, ref: nextItem.ref, range: nextItem.range });
+              }
+              const semi = expect(";");
+              const nbits = items.length * (ckind === "bit" ? 1 : 8);
+              fields.push({
+                kind: ckind,
+                name: ckind === "bit" ? `__bit_${bitIdx++}` : `__byte_${byteIdx++}`,
+                constItems: items,
+                constValues: [],
+                constBits: nbits,
+                constNonzero: false,
+                type: null,
+                range: spanRange(ckw.range, semi.range),
+                nameRange: ckw.range,
+                doc: attachDocComment(comments, ckw.range.start.line),
+                maskable: false,
+                maskIndex: null,
+                zeroBits: nbits,
+                minBits: nbits,
+                maxBits: nbits,
                 maskedNonzeroSavings: 0,
               });
             } else {

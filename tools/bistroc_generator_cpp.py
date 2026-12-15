@@ -26,6 +26,7 @@ from bistroc import (
     format_field_comment,
     int_range_host_spec,
     max_bytes,
+    pack_const_bit_chunks,
     parse_fixed_prim,
     parse_qnorm_prim,
     write_if_changed,
@@ -376,6 +377,8 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
                     feats.add(f"{prefix}FEAT_PAD_ALIGN")
                     if (f.kind == "reserved" and f.reserved_bits > 32) or (f.kind == "align" and f.align_bits > 32):
                         feats.add(f"{prefix}FEAT_BITS64")
+                elif f.kind in ("bit", "byte"):
+                    feats.add(f"{prefix}FEAT_CONST_BITS")
                 else:
                     assert f.type is not None
                     add_typeref(f.type)
@@ -775,6 +778,14 @@ def _emit_file(
                     flines.append(
                         f"    {{ detail::OP_ALIGN, 0, {f.align_bits}, 0, 0, 0, 0 }},"
                     )
+                elif f.kind in ("bit", "byte"):
+                    for w, val24 in pack_const_bit_chunks(f, 24):
+                        b0 = val24 & 0xFF
+                        b1 = (val24 >> 8) & 0xFF
+                        b2 = (val24 >> 16) & 0xFF
+                        flines.append(
+                            f"    {{ detail::OP_CONST_BITS, 0, {w}, 0x{b0:02X}u, 0x{b1:02X}u, 0x{b2:02X}u, 0 }},"
+                        )
                 else:
                     assert f.type is not None
                     op_e, fl_e, param, sidx, esz_h, bnd = _field_op_info(
@@ -825,7 +836,7 @@ def _emit_file(
 
             lines += [
                 f"  static inline constexpr detail::type_desc desc = {{ "
-                f"detail::pack_type_kind({tk}, {has_al}, {cbz}, alignof({fqn})), {mask_bits}, {len(d.fields)}, {mbytes}, "
+                f"detail::pack_type_kind({tk}, {has_al}, {cbz}, alignof({fqn})), {mask_bits}, {len(flines)}, {mbytes}, "
                 f"static_cast<uint16_t>(sizeof({fqn})), "
                 f"{d.zero_bits}, {fptr}, {sptr} }};",
                 "};",

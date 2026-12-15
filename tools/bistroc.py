@@ -47,7 +47,7 @@ RESERVED_BASES = {
 KEYWORDS = {
     "syntax", "package", "import", "const", "enum", "flags",
     "struct", "message", "union", "optional", "sparse", "clamped",
-    "truncated", "reserved", "align",
+    "truncated", "reserved", "align", "bit", "byte",
 }
 VALID_ALIGNMENTS = {2, 4, 8, 16, 32, 64}
 
@@ -218,9 +218,13 @@ class Field:
     name: str
     type: TypeRef | None
     loc: SourceLoc
-    kind: Literal["field", "reserved", "align"] = "field"
+    kind: Literal["field", "reserved", "align", "bit", "byte"] = "field"
     reserved_bits: int = 0
     align_bits: int = 0
+    const_items: list[tuple[int | None, str | None, SourceLoc]] = dataclasses.field(default_factory=list)
+    const_values: list[int] = dataclasses.field(default_factory=list)
+    const_bits: int = 0
+    const_nonzero: bool = False
     maskable: bool = False
     mask_index: int | None = None
     zero_bits: int = 0
@@ -539,12 +543,35 @@ def max_bytes(bits: int) -> int:
     return (bits + 7) // 8
 
 
+def pack_const_bit_chunks(f: Field, max_chunk_bits: int) -> list[tuple[int, int]]:
+    """Pack a 'bit' or 'byte' directive into LSB-first (bit_width, value) chunks."""
+    assert f.kind in ("bit", "byte") and 1 <= max_chunk_bits <= 64
+    step = 1 if f.kind == "bit" else 8
+    total_bits = step * len(f.const_values)
+    acc = 0
+    for idx, v in enumerate(f.const_values):
+        acc |= v << (step * idx)
+    chunks: list[tuple[int, int]] = []
+    rem = total_bits
+    cur = acc
+    while rem > 0:
+        w = min(rem, max_chunk_bits)
+        chunks.append((w, cur & ((1 << w) - 1)))
+        cur >>= w
+        rem -= w
+    return chunks
+
+
 def format_field_comment(f: Field) -> str:
     """Return a concise, informative wire comment for generated code."""
     if f.kind == "reserved":
         return f"reserved {f.reserved_bits}b (zero padding)"
     if f.kind == "align":
         return f"align {f.align_bits}b (0..{f.align_bits - 1}b zero padding)"
+    if f.kind == "bit":
+        return f"bit {', '.join(str(v) for v in f.const_values)} ({f.const_bits}b wire constant)"
+    if f.kind == "byte":
+        return f"byte {', '.join(f'0x{v:02X}' for v in f.const_values)} ({f.const_bits}b wire constant)"
     assert f.type is not None
     t = f.type
     parts: list[str] = []
@@ -699,6 +726,16 @@ def tokenize(text: str, path: Path) -> list[Token]:
                 j += 2
                 while j < n and text[j] in "0123456789abcdefABCDEF_":
                     j += 1
+                if j == i + 2 or (j < n and text[j].isalnum()):
+                    bad_end = j + 1 if j < n and text[j].isalnum() else j
+                    raise BistroError(f"Invalid integer literal {text[i:bad_end]!r}", start_loc)
+            elif ch == "0" and i + 1 < n and text[i + 1] in "bB":
+                j += 2
+                while j < n and text[j] in "01_":
+                    j += 1
+                if j == i + 2 or (j < n and text[j].isalnum()):
+                    bad_end = j + 1 if j < n and text[j].isalnum() else j
+                    raise BistroError(f"Invalid binary integer literal {text[i:bad_end]!r}", start_loc)
             else:
                 while j < n and (text[j].isdigit() or text[j] == "_"):
                     j += 1
@@ -790,8 +827,8 @@ class Parser:
             raise BistroError(f"Expected number, got {tok.kind} ({tok.value!r})", tok.loc)
         self.advance()
         raw = tok.value.replace("_", "")
-        if tok.kind == "INT" and raw.lower().startswith("0x"):
-            raise BistroError(f"Hex integer {tok.value!r} not allowed as numeric parameter here", tok.loc)
+        if tok.kind == "INT" and raw.lower().startswith(("0x", "0b")):
+            raise BistroError(f"Hex/binary integer {tok.value!r} not allowed as numeric parameter here", tok.loc)
         use_loc = loc if neg else tok.loc
         return parse_exact_decimal(neg, raw, use_loc), use_loc
 
@@ -1141,6 +1178,15 @@ class Parser:
             if abits not in VALID_ALIGNMENTS:
                 raise BistroError(f"align must be one of 2, 4, 8, 16, 32, 64, got {abits}", aloc)
             return Field(name="", type=None, loc=kw.loc, kind="align", align_bits=abits)
+        if tok.kind == "IDENT" and tok.value in ("bit", "byte"):
+            kw = self.advance()
+            dkind: Literal["bit", "byte"] = "bit" if kw.value == "bit" else "byte"
+            items: list[tuple[int | None, str | None, SourceLoc]] = [self.parse_bound()]
+            while self.peek().kind == ",":
+                self.advance()
+                items.append(self.parse_bound())
+            self.expect(";")
+            return Field(name="", type=None, loc=kw.loc, kind=dkind, const_items=items)
 
         t = self.parse_type(allow_sparse=True)
         name_tok = self.expect("IDENT")
@@ -1429,6 +1475,10 @@ def _canonical_member_sig(f: Field) -> str:
         return f"_res:{f.reserved_bits}"
     if f.kind == "align":
         return f"_aln:{f.align_bits}"
+    if f.kind == "bit":
+        return "_bit:" + "".join(str(b) for b in f.const_values)
+    if f.kind == "byte":
+        return "_byte:0x" + "".join(f"{b:02x}" for b in f.const_values)
     assert f.type is not None
     return f"{f.name}:{_canonical_type_sig(f.type)}"
 
@@ -1486,6 +1536,16 @@ def _check_naming_warnings(files: dict[Path, SchemaFile]) -> list[str]:
                     if not _UPPER_SNAKE_RE.match(it.name):
                         warnings.append(f"{it.loc}: flag {it.name!r} in {d.fqn} should be UPPER_SNAKE_CASE")
             elif isinstance(d, (StructDecl, MessageDecl)):
+                if isinstance(d, MessageDecl) and d.mask_bits > 0:
+                    for f in d.fields:
+                        if f.kind == "field":
+                            break
+                        if f.kind in ("bit", "byte"):
+                            warnings.append(
+                                f"{f.loc}: leading {f.kind!r} in message {d.fqn} follows the 1-bit message mode header "
+                                f"on the wire (not wire bit 0); use 'struct' for a fixed wire header"
+                            )
+                            break
                 for f in d.named_fields:
                     if not _LOWER_SNAKE_RE.match(f.name):
                         warnings.append(f"{f.loc}: field {f.name!r} in {d.fqn} should be lower_snake_case")
@@ -1609,6 +1669,23 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                     raise BistroError(f"{kind_lbl} {d.fqn} has {len(d.fields)} members (max {MAX_MEMBERS})", d.loc)
                 seen_fields: set[str] = set()
                 for f in d.fields:
+                    if f.kind in ("bit", "byte"):
+                        hi = 1 if f.kind == "bit" else 255
+                        vals: list[int] = []
+                        for raw_v, ref, iloc in f.const_items:
+                            if ref is not None:
+                                c = _resolve_symbol(ref, "const", iloc, sf, all_consts, const_file, visible_files)
+                                v = c.value
+                            else:
+                                assert raw_v is not None
+                                v = raw_v
+                            if not (0 <= v <= hi):
+                                raise BistroError(f"'{f.kind}' value must be in 0..{hi}, got {v}", iloc)
+                            vals.append(v)
+                        f.const_values = vals
+                        f.const_bits = len(vals) if f.kind == "bit" else 8 * len(vals)
+                        f.const_nonzero = any(v != 0 for v in vals)
+                        continue
                     if f.kind != "field":
                         continue
                     assert f.type is not None
@@ -1745,18 +1822,25 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 if v.type is not None and v.type.array_kind != "none" and base_max_bits(v.type) == 0:
                     raise BistroError(f"Array element type {v.type.base!r} cannot have 0 wire bits", v.loc)
 
+        def _member_can_be_zero(f: Field) -> bool:
+            if f.kind in ("bit", "byte"):
+                return not f.const_nonzero
+            if f.kind != "field":
+                return True
+            assert f.type is not None
+            return _type_can_be_zero(f.type)
+
         if isinstance(d, StructDecl):
             d.has_align = any(
                 f.kind == "align" or (f.kind == "field" and f.type is not None and type_has_align(f.type))
                 for f in d.fields
             )
-            d.can_be_zero = all(
-                True if f.kind != "field" else _type_can_be_zero(f.type)  # type: ignore[arg-type]
-                for f in d.fields
-            )
+            d.can_be_zero = all(_member_can_be_zero(f) for f in d.fields)
             for f in d.fields:
                 if f.kind == "reserved":
                     f.zero_bits = f.reserved_bits
+                elif f.kind in ("bit", "byte"):
+                    f.zero_bits = 0 if f.const_nonzero else f.const_bits
                 elif f.kind == "align":
                     f.zero_bits = 0
                 else:
@@ -1771,6 +1855,9 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                     if f.kind == "reserved":
                         p += f.reserved_bits
                         pz += f.reserved_bits
+                    elif f.kind in ("bit", "byte"):
+                        p += f.const_bits
+                        pz += f.const_bits
                     elif f.kind == "align":
                         mask = f.align_bits - 1
                         p += (f.align_bits - (p & mask)) & mask
@@ -1796,14 +1883,15 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                 f.kind == "align" or (f.kind == "field" and f.type is not None and type_has_align(f.type))
                 for f in d.fields
             )
-            d.can_be_zero = all(
-                True if f.kind != "field" else _type_can_be_zero(f.type)  # type: ignore[arg-type]
-                for f in d.fields
-            )
+            d.can_be_zero = all(_member_can_be_zero(f) for f in d.fields)
             m_idx = 0
             for f in d.fields:
                 if f.kind == "reserved":
                     f.zero_bits = f.reserved_bits
+                    f.maskable = False
+                    f.mask_index = None
+                elif f.kind in ("bit", "byte"):
+                    f.zero_bits = 0 if f.const_nonzero else f.const_bits
                     f.maskable = False
                     f.mask_index = None
                 elif f.kind == "align":
@@ -1834,6 +1922,10 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         p += f.reserved_bits
                         pz0 += f.reserved_bits
                         pz1 += f.reserved_bits
+                    elif f.kind in ("bit", "byte"):
+                        p += f.const_bits
+                        pz0 += f.const_bits
+                        pz1 += f.const_bits
                     elif f.kind == "align":
                         mask = f.align_bits - 1
                         p += (f.align_bits - (p & mask)) & mask

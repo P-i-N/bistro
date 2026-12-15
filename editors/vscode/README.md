@@ -4,7 +4,7 @@ Full IDE support for **BISTRO v1** (`.bistro`) schemas — powered by the zero-d
 
 ## Features
 
-- **Phase 1 — Language Support:** TextMate syntax highlighting (including parenthesized element modifiers like `optional (optional sparse T) items[..Max]`), bracket/comment configuration, folding, and schema snippets (`bistro`, `message`, `struct`, `union`, `enum`, `flags`, `qnorm`, `fixed`, `intrange`, `optarray`, `const`).
+- **Phase 1 — Language Support:** TextMate syntax highlighting (including `bit` / `byte` wire constant directives, `0b...` binary literals, and parenthesized element modifiers like `optional (optional sparse T) items[..Max]`), bracket/comment configuration, folding, and schema snippets (`bistro`, `message`, `struct`, `union`, `enum`, `flags`, `qnorm`, `fixed`, `intrange`, `optarray`, `bit`, `byte`, `const`).
 - **Phase 2 — Multi-File Language Server (LSP):**
   - Live diagnostics across multi-file `import`s (with unsaved-buffer propagation), packet-cap (`<= 254` B / `2032` b) enforcement, and `bistroc.py`-compatible naming warnings.
   - Go to Definition, Find All References, Rename Symbol, Document Links (clickable `import "..."`), Document Outline, Semantic Tokens, and context-aware Autocomplete.

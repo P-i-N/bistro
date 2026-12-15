@@ -22,6 +22,7 @@ from bistroc import (
     format_field_comment,
     int_range_host_spec,
     max_bytes,
+    pack_const_bit_chunks,
     parse_fixed_prim,
     parse_qnorm_prim,
     write_if_changed,
@@ -947,6 +948,8 @@ def _emit_equatable_tail(name: str, hash_lines: list[str], lines: list[str]) -> 
 def _emit_measure_member(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str, uid: int) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}{pos_var} += {f.reserved_bits};")
+    elif f.kind in ("bit", "byte"):
+        lines.append(f"{ind}{pos_var} += {f.const_bits};")
     elif f.kind == "align":
         mask = f.align_bits - 1
         lines.append(f"{ind}{pos_var} += ({f.align_bits} - ({pos_var} & {mask})) & {mask};")
@@ -958,6 +961,9 @@ def _emit_measure_member(f, masked_var: str | None, lines: list[str], ind: str, 
 def _emit_write_member(f, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str, uid: int) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}if ((_err = w.WriteReserved({f.reserved_bits})) != BistroError.Ok) return _err;")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val64 in pack_const_bit_chunks(f, 64):
+            lines.append(f"{ind}if ((_err = w.WriteBits(0x{val64:X}UL, {w_bits})) != BistroError.Ok) return _err;")
     elif f.kind == "align":
         lines.append(f"{ind}if ((_err = w.WriteAlign({f.align_bits})) != BistroError.Ok) return _err;")
     else:
@@ -968,6 +974,9 @@ def _emit_write_member(f, masked_var: str | None, cur_pkg: str, lines: list[str]
 def _emit_read_member(f, masked_var: str | None, cur_pkg: str, lines: list[str], ind: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}if ((_err = r.ReadReserved({f.reserved_bits})) != BistroError.Ok) return _err;")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val64 in pack_const_bit_chunks(f, 64):
+            lines.append(f"{ind}if ((_err = r.ReadConstBits({w_bits}, 0x{val64:X}UL)) != BistroError.Ok) return _err;")
     elif f.kind == "align":
         lines.append(f"{ind}if ((_err = r.ReadAlign({f.align_bits})) != BistroError.Ok) return _err;")
     else:

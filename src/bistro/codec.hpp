@@ -41,38 +41,40 @@ enum feature : uint32_t
 	FEAT_SPARSE    = 1u << 20,
 	FEAT_CLAMPED   = 1u << 21,
 	FEAT_TRUNCATED = 1u << 22,
-	FEAT_PAD_ALIGN = 1u << 23,
-	FEAT_ELEM_OPT  = 1u << 24,
-	FEAT_ALL       = 0x01FFFFFFu,
+	FEAT_PAD_ALIGN  = 1u << 23,
+	FEAT_ELEM_OPT   = 1u << 24,
+	FEAT_CONST_BITS = 1u << 25,
+	FEAT_ALL        = 0x03FFFFFFu,
 };
 
 namespace detail {
 
 enum op_kind : uint8_t
 {
-	OP_UNIT     = 0,
-	OP_BOOL     = 1,
-	OP_UBITS    = 2,
-	OP_SBITS    = 3,
-	OP_VARUINT  = 4,
-	OP_VARSINT  = 5,
-	OP_QNORM    = 6,
-	OP_FIXED    = 7,
-	OP_F16      = 8,
-	OP_F32      = 9,
-	OP_F64      = 10,
-	OP_ENUM     = 11,
-	OP_NESTED   = 12,
-	OP_ENUM_S   = 13,
-	OP_ENUM_VU  = 14,
-	OP_ENUM_VS  = 15,
-	OP_FLAGS    = 16,
-	OP_RANGE_U  = 17,
-	OP_RANGE_S  = 18,
-	OP_STRING   = 19,
-	OP_ASCII    = 20,
-	OP_RESERVED = 21,
-	OP_ALIGN    = 22,
+	OP_UNIT       = 0,
+	OP_BOOL       = 1,
+	OP_UBITS      = 2,
+	OP_SBITS      = 3,
+	OP_VARUINT    = 4,
+	OP_VARSINT    = 5,
+	OP_QNORM      = 6,
+	OP_FIXED      = 7,
+	OP_F16        = 8,
+	OP_F32        = 9,
+	OP_F64        = 10,
+	OP_ENUM       = 11,
+	OP_NESTED     = 12,
+	OP_ENUM_S     = 13,
+	OP_ENUM_VU    = 14,
+	OP_ENUM_VS    = 15,
+	OP_FLAGS      = 16,
+	OP_RANGE_U    = 17,
+	OP_RANGE_S    = 18,
+	OP_STRING     = 19,
+	OP_ASCII      = 20,
+	OP_RESERVED   = 21,
+	OP_ALIGN      = 22,
+	OP_CONST_BITS = 23,
 };
 
 inline constexpr uint8_t FL_MASKABLE  = 0x01u;
@@ -155,11 +157,17 @@ struct field_desc
 {
 	uint8_t op;       // op_kind
 	uint8_t flags;    // FL_*
-	uint8_t param;    // bit width W (1..64), varint max_bytes (2,4,8), or align A (2..64)
-	uint8_t sub_idx;  // index into type_desc::subs
-	uint8_t bound;    // N for fixed / Max for bounded (1..254)
-	uint8_t esz_hint; // scalar element byte size (0,1,2,4,8)
-	uint16_t offset;  // byte offset (0..65535)
+	uint8_t param;    // bit width W (1..64), varint max_bytes (2,4,8), align A (2..64), or OP_CONST_BITS width (1..24)
+	uint8_t sub_idx;  // index into type_desc::subs (or OP_CONST_BITS bits 0..7)
+	uint8_t bound;    // N for fixed / Max for bounded (1..254) (or OP_CONST_BITS bits 8..15)
+	uint8_t esz_hint; // scalar element byte size (0,1,2,4,8) (or OP_CONST_BITS bits 16..23)
+	uint16_t offset;  // byte offset (0..65535; 0 for layout directives)
+
+	[[nodiscard]] constexpr uint32_t const_bits24() const noexcept
+	{
+		return static_cast<uint32_t>( sub_idx ) | ( static_cast<uint32_t>( bound ) << 8u ) |
+		       ( static_cast<uint32_t>( esz_hint ) << 16u );
+	}
 };
 
 static_assert( sizeof( field_desc ) == 8, "bistro: field_desc must pack into 8 bytes" );
@@ -750,6 +758,9 @@ struct engine
 		if constexpr ( ( F & FEAT_PAD_ALIGN ) != 0 )
 			if ( fd.op == OP_RESERVED || fd.op == OP_ALIGN )
 				return true;
+		if constexpr ( ( F & FEAT_CONST_BITS ) != 0 )
+			if ( fd.op == OP_CONST_BITS )
+				return fd.const_bits24() == 0u;
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 				return p[optional_flag_offset( td, fd )] == 0;
@@ -909,6 +920,12 @@ struct engine
 				return;
 			}
 		}
+		if constexpr ( ( F & FEAT_CONST_BITS ) != 0 )
+			if ( fd.op == OP_CONST_BITS )
+			{
+				bit_pos += fd.param;
+				return;
+			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{
@@ -1285,6 +1302,12 @@ struct engine
 				return ok_sentinel();
 			}
 		}
+		if constexpr ( ( F & FEAT_CONST_BITS ) != 0 )
+			if ( fd.op == OP_CONST_BITS )
+			{
+				w.write_bits24( fd.const_bits24(), fd.param );
+				return ok_sentinel();
+			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{
@@ -1444,6 +1467,9 @@ struct engine
 	{
 		if constexpr ( ( F & FEAT_PAD_ALIGN ) != 0 )
 			if ( fd.op == OP_RESERVED || fd.op == OP_ALIGN )
+				return;
+		if constexpr ( ( F & FEAT_CONST_BITS ) != 0 )
+			if ( fd.op == OP_CONST_BITS )
 				return;
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
@@ -1702,6 +1728,14 @@ struct engine
 				return ok_sentinel();
 			}
 		}
+		if constexpr ( ( F & FEAT_CONST_BITS ) != 0 )
+			if ( fd.op == OP_CONST_BITS )
+			{
+				const uint32_t raw = r.read_bits24( fd.param );
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
+				return ( raw == fd.const_bits24() ) ? ok_sentinel() : error::INVALID_CONSTANT;
+			}
 		if constexpr ( ( F & FEAT_OPTIONAL ) != 0 )
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 			{

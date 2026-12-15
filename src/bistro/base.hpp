@@ -36,6 +36,8 @@ enum class error : uint8_t
 	INVALID_LENGTH,
 	/// decode: a bounded LEB128 varint is non-canonical (final chunk is zero on multi-chunk encoding).
 	INVALID_VARINT,
+	/// decode: a wire `bit` or `byte` constant did not match its schema value.
+	INVALID_CONSTANT,
 };
 
 ////////////////////////////////////////////////////////////////////////////////

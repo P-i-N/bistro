@@ -22,6 +22,7 @@ from bistroc import (
     VARINT_BYTES,
     format_field_comment,
     max_bytes,
+    pack_const_bit_chunks,
     parse_fixed_prim,
     parse_qnorm_prim,
     write_if_changed,
@@ -63,6 +64,7 @@ export const BistroErrorCode = Object.freeze({
   INVALID_TAG: "InvalidTag",
   INVALID_LENGTH: "InvalidLength",
   INVALID_VARINT: "InvalidVarint",
+  INVALID_CONSTANT: "InvalidConstant",
 });
 
 export class BistroCodecError extends Error {
@@ -261,6 +263,12 @@ export function _wReserved(w, n) {
 export function _rReserved(r, n) {
   const v = n <= 32 ? BigInt(r.readBits(n)) : r.readBitsBig(n);
   if (v !== 0n) throw new BistroCodecError(BistroErrorCode.INVALID_PADDING);
+}
+
+export function _rConstBits(r, n, expected) {
+  if (r.readBits(n) !== (expected >>> 0)) {
+    throw new BistroCodecError(BistroErrorCode.INVALID_CONSTANT);
+  }
 }
 
 export function _wAlign(w, a) {
@@ -1626,6 +1634,8 @@ def _emit_read_field_js(
 def _emit_measure_member_js(f, masked_var: str | None, lines: list[str], ind: str, pos_var: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}{pos_var} += {f.reserved_bits};")
+    elif f.kind in ("bit", "byte"):
+        lines.append(f"{ind}{pos_var} += {f.const_bits};")
     elif f.kind == "align":
         mask = f.align_bits - 1
         lines.append(f"{ind}{pos_var} += ({f.align_bits} - ({pos_var} & {mask})) & {mask};")
@@ -1637,6 +1647,9 @@ def _emit_measure_member_js(f, masked_var: str | None, lines: list[str], ind: st
 def _emit_write_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}_wReserved(w, {f.reserved_bits});")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val32 in pack_const_bit_chunks(f, 32):
+            lines.append(f"{ind}w.writeBits(0x{val32:X}, {w_bits});")
     elif f.kind == "align":
         lines.append(f"{ind}_wAlign(w, {f.align_bits});")
     else:
@@ -1647,6 +1660,9 @@ def _emit_write_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[s
 def _emit_read_member_js(f, masked_var: str | None, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str) -> None:
     if f.kind == "reserved":
         lines.append(f"{ind}_rReserved(r, {f.reserved_bits});")
+    elif f.kind in ("bit", "byte"):
+        for w_bits, val32 in pack_const_bit_chunks(f, 32):
+            lines.append(f"{ind}_rConstBits(r, {w_bits}, 0x{val32:X});")
     elif f.kind == "align":
         lines.append(f"{ind}_rAlign(r, {f.align_bits});")
     else:
@@ -1700,7 +1716,7 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
         "  BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
         "  _asciiCodepointsLen, _countCodepoints, _isZeroF16, _isZeroF32, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
         "  _isZeroRange, _isZeroRangeBig, _isZeroUbits, _isZeroUbitsBig, _leb128Bits,",
-        "  _rAlign, _rAscii, _rBytes, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
+        "  _rAlign, _rAscii, _rBytes, _rConstBits, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
         "  _rQNorm, _rRange, _rRangeBig, _rReserved, _rSbits, _rSbitsBig, _rSbitsSafe, _rString,",
         "  _rUbits, _rUbitsBig, _rUbitsSafe, _rVarSInt, _rVarSInt64, _rVarUInt, _rVarUInt64,",
         "  _utf8BytesTrunc,",

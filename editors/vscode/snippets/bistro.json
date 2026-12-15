@@ -82,6 +82,16 @@
     "body": "(optional ${1:uint8}) ${2:items}[..${3:8}];$0",
     "description": "Array with per-element 1-bit optional presence flags"
   },
+  "BISTRO Wire Constant Bits": {
+    "prefix": "bit",
+    "body": "bit ${1:1};$0",
+    "description": "Emit constant wire bit(s) (0..1), verified on decode"
+  },
+  "BISTRO Wire Constant Bytes": {
+    "prefix": "byte",
+    "body": "byte ${1:0xAA, 0x55};$0",
+    "description": "Emit constant wire byte(s) (0..255), verified on decode"
+  },
   "BISTRO Const": {
     "prefix": "const",
     "body": "const ${1:MAX_ITEMS} = ${2:16};$0",

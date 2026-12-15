@@ -276,6 +276,16 @@ public ref struct BitReader
         return pad == 0UL ? BistroError.Ok : BistroError.InvalidPadding;
     }
 
+    public BistroError ReadConstBits(int nBits, ulong expected)
+    {
+        if (nBits < 1 || nBits > 64)
+            return BistroError.OutOfRange;
+        var err = ReadBits(nBits, out ulong raw);
+        if (err != BistroError.Ok)
+            return err;
+        return raw == expected ? BistroError.Ok : BistroError.InvalidConstant;
+    }
+
     public BistroError ReadAlign(int alignBits)
     {
         if (alignBits < 2 || alignBits > 64 || !BitOperations.IsPow2(alignBits))
