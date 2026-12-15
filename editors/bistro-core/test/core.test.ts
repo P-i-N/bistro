@@ -171,4 +171,90 @@ describe("bistro-core multi-file & error recovery", () => {
     const starterEnc = serializeAnnotated(cmd, starter);
     assert.ok(starterEnc.wireBytes.length > 0);
   });
+
+  it("supports parenthesized element modifiers and element-level optional arrays", () => {
+    const unit = compileBistroProject(`
+      syntax = "bistro1";
+      package elem.opt;
+
+      union NonZeroUnion {
+        Ping;
+        uint16 code;
+      }
+
+      struct SingleSparseOpt {
+        (optional sparse ubits7) items[..8];
+      }
+
+      message ElemOptPacket {
+        (optional ubits7) b_opt[..8];
+        (optional sparse ubits7) b_opt_sparse[..8];
+        optional (optional ubits7) opt_b_opt[..8];
+        optional truncated (optional sparse clamped ubits7) full_combo[..4];
+        (optional NonZeroUnion) fixed_opt_union[3];
+        (optional int<10, 20>) fixed_nonzero_int[2];
+      }
+    `);
+    assert.deepEqual(unit.diagnostics, []);
+
+    const sso = unit.types.get("elem.opt.SingleSparseOpt") as MessageDecl;
+    const ssoEnc = serializeAnnotated(sso, { items: [null, 0, 42] });
+    assert.deepEqual([...ssoEnc.wireBytes], [0xa3, 0x55]);
+    assert.deepEqual(decodeAnnotated(sso, ssoEnc.wireBytes).decodedValue, { items: [null, 0, 42] });
+
+    const eop = unit.types.get("elem.opt.ElemOptPacket") as MessageDecl;
+    assert.equal(eop.maskBits, 4); // b_opt (4b), b_opt_sparse (4b), fixed_opt_union (3b), fixed_nonzero_int (2b)
+    assert.equal(eop.minBits, 7); // Mode 1: 1 hdr + 4 mask + 2 inline optionals
+
+    const zeroEnc = serializeAnnotated(eop, {});
+    assert.equal(zeroEnc.modeSummary?.useMasked, true);
+    assert.equal(zeroEnc.payloadBits, 7);
+    assert.deepEqual(decodeAnnotated(eop, zeroEnc.wireBytes).decodedValue, {
+      b_opt: [],
+      b_opt_sparse: [],
+      opt_b_opt: null,
+      full_combo: null,
+      fixed_opt_union: [null, null, null],
+      fixed_nonzero_int: [null, null],
+    });
+
+    const popEnc = serializeAnnotated(eop, {
+      b_opt: [null, 0, 127],
+      b_opt_sparse: [null, 0, 42],
+      opt_b_opt: [],
+      full_combo: [null, -5, 0, 200, 99],
+      fixed_opt_union: [null, "Ping", { code: 0x1234 }],
+      fixed_nonzero_int: [15, null],
+    });
+    assert.deepEqual(decodeAnnotated(eop, popEnc.wireBytes).decodedValue, {
+      b_opt: [null, 0, 127],
+      b_opt_sparse: [null, 0, 42],
+      opt_b_opt: [],
+      full_combo: [null, 0, 0, 127],
+      fixed_opt_union: [null, "Ping", { code: 0x1234 }],
+      fixed_nonzero_int: [15, null],
+    });
+
+    const starter = JSON.parse(generateStarterJson(eop));
+    assert.ok(serializeAnnotated(eop, starter).wireBytes.length > 0);
+
+    // Negative diagnostics for invalid modifier combinations
+    const badCases: Array<[string, RegExp]> = [
+      ['syntax = "bistro1"; package p; struct S { optional optional ubits7 a[..8]; }', /optional \(optional T\)/],
+      ['syntax = "bistro1"; package p; struct S { optional sparse (optional ubits7) a[..8]; }', /'sparse' is an element modifier/],
+      ['syntax = "bistro1"; package p; struct S { clamped (ubits7) a[..8]; }', /'clamped' is an element modifier/],
+      ['syntax = "bistro1"; package p; struct S { (truncated ubits7) a[..8]; }', /'truncated' applies to the bounded array/],
+      ['syntax = "bistro1"; package p; struct S { (optional optional ubits7) a[..8]; }', /Duplicate element modifier/],
+      ['syntax = "bistro1"; package p; struct S { (optional ubits7) scalar; }', /requires an array bound/],
+      ['syntax = "bistro1"; package p; struct S { (optional string) s[..8]; }', /not allowed on 'string'/],
+      ['syntax = "bistro1"; package p; union U { (optional sparse ubits7) v[..4]; }', /not allowed on union variants/],
+    ];
+    for (const [src, re] of badCases) {
+      const u = compileBistroProject(src, { namingWarnings: false });
+      assert.ok(
+        u.diagnostics.some((d) => d.severity === "error" && re.test(d.message)),
+        `Expected ${re} on: ${src}, got: ${u.diagnostics.map((d) => d.message).join("; ")}`,
+      );
+    }
+  });
 });

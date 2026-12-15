@@ -122,4 +122,65 @@ describe("parity with tools/bistroc.py", () => {
     `);
     assert.ok(unit.diagnostics.some((d) => d.code === "sem.packet-limit"));
   });
+
+  it("matches bistroc.py SchemaHash, maxBits, and maskBits on parenthesized element modifiers", () => {
+    const src = `
+      syntax = "bistro1";
+      package elem.parity;
+
+      union NonZeroUnion {
+        Ping;
+        uint16 code;
+      }
+
+      union ArrayVariantUnion {
+        Idle;
+        (optional ubits7) opt_elems[..4];
+        optional (optional uint16) opt_arr_opt_elems[..4];
+        (optional NonZeroUnion) fixed_opt_u[2];
+      }
+
+      struct FlatEquivA {
+        optional sparse clamped ubits7 items[..8];
+      }
+
+      struct FlatEquivB {
+        optional (sparse clamped ubits7) items[..8];
+      }
+
+      message ElemOptPacket {
+        (optional ubits7) b_opt[..8];
+        (optional sparse ubits7) b_opt_sparse[..8];
+        optional (optional ubits7) opt_b_opt[..8];
+        optional truncated (optional sparse clamped ubits7) full_combo[..4];
+        (optional NonZeroUnion) fixed_opt_union[3];
+        optional (optional double) opt_fixed_f64[2];
+        (optional int<10, 20>) fixed_nonzero_int[2];
+        ArrayVariantUnion avu;
+      }
+    `;
+    const tmpFile = path.join("/tmp", `bistro_elem_opt_parity_${process.pid}.bistro`);
+    fs.writeFileSync(tmpFile, src, "utf8");
+    let py: ReturnType<typeof runBistrocInfo>;
+    try {
+      py = runBistrocInfo(tmpFile);
+    } finally {
+      fs.unlinkSync(tmpFile);
+    }
+
+    const ts = compileBistroProject(src, { file: tmpFile });
+    assert.deepEqual(ts.diagnostics.filter((d) => d.severity === "error"), []);
+    assert.equal(hex32(ts.schemaHash), py.schemaHash);
+
+    for (const [fqn, pyType] of py.types) {
+      const tsType = ts.types.get(fqn);
+      assert.ok(tsType, `Missing ${fqn}`);
+      assert.equal(hex32(tsType.schemaHash), pyType.hash, `SchemaHash mismatch for ${fqn}`);
+      assert.equal(tsType.maxBits, pyType.maxBits, `maxBits mismatch for ${fqn}`);
+      assert.equal(tsType.maxBytes, pyType.maxBytes, `maxBytes mismatch for ${fqn}`);
+      if (tsType.kind === "message") {
+        assert.equal(tsType.maskBits, pyType.maskBits, `maskBits mismatch for ${fqn}`);
+      }
+    }
+  });
 });

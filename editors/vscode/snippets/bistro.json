@@ -77,6 +77,11 @@
     "body": "int<${1:0}, ${2:100}> ${3:percent};$0",
     "description": "Constrained range integer field int<min, max>"
   },
+  "BISTRO Optional-Element Array": {
+    "prefix": "optarray",
+    "body": "(optional ${1:uint8}) ${2:items}[..${3:8}];$0",
+    "description": "Array with per-element 1-bit optional presence flags"
+  },
   "BISTRO Const": {
     "prefix": "const",
     "body": "const ${1:MAX_ITEMS} = ${2:16};$0",

@@ -24,7 +24,11 @@ class LspClientHarness {
   private buf = Buffer.alloc(0);
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   public notifications: RpcMessage[] = [];
-  private notifWaiters: Array<{ method: string; resolve: (m: RpcMessage) => void }> = [];
+  private notifWaiters: Array<{
+    method: string;
+    predicate?: (m: RpcMessage) => boolean;
+    resolve: (m: RpcMessage) => void;
+  }> = [];
 
   constructor() {
     this.proc = spawn(process.execPath, [SERVER_JS, "--stdio"], {
@@ -54,7 +58,9 @@ class LspClientHarness {
         else p.resolve(msg.result);
       } else if (msg.method) {
         this.notifications.push(msg);
-        const idx = this.notifWaiters.findIndex((w) => w.method === msg.method);
+        const idx = this.notifWaiters.findIndex(
+          (w) => w.method === msg.method && (!w.predicate || w.predicate(msg)),
+        );
         if (idx >= 0) {
           const [w] = this.notifWaiters.splice(idx, 1);
           w.resolve(msg);
@@ -81,11 +87,16 @@ class LspClientHarness {
     this.send({ jsonrpc: "2.0", method, params });
   }
 
-  waitForNotification(method: string, timeoutMs = 4000): Promise<RpcMessage> {
+  waitForNotification(
+    method: string,
+    timeoutMs = 4000,
+    predicate?: (m: RpcMessage) => boolean,
+  ): Promise<RpcMessage> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${method}`)), timeoutMs);
       this.notifWaiters.push({
         method,
+        predicate,
         resolve: (m) => {
           clearTimeout(timer);
           resolve(m);
@@ -258,6 +269,78 @@ describe("BISTRO LSP Server end-to-end", () => {
       );
       assert.ok(renameEdit?.changes?.[commandsUri]);
       assert.ok(renameEdit.changes[commandsUri].length >= 2);
+
+      // 9. Parenthesized element modifiers: diagnostics hint, go-to-definition, hover, and context-aware completion
+      const elemUri = pathToFileURL(path.join(SCHEMAS_DIR, "elem_opt_virtual.bistro")).toString();
+      const forElemUri = (m: RpcMessage): boolean => (m.params as { uri?: string })?.uri === elemUri;
+      const badDiagP = lsp.waitForNotification("textDocument/publishDiagnostics", 4000, forElemUri);
+      lsp.notify("textDocument/didOpen", {
+        textDocument: {
+          uri: elemUri,
+          languageId: "bistro",
+          version: 1,
+          text: [
+            'syntax = "bistro1";',
+            "package bist.elem_test;",
+            'import "common.bistro";',
+            "message ElemTest {",
+            "  optional optional ubits7 bad[..4];",
+            "}",
+          ].join("\n"),
+        },
+      });
+      const badDiag = (await badDiagP).params as { diagnostics: Array<{ severity: number; message: string }> };
+      assert.ok(badDiag.diagnostics.some((d) => d.severity === 1 && d.message.includes("optional (optional T)")));
+
+      const okDiagP = lsp.waitForNotification("textDocument/publishDiagnostics", 4000, forElemUri);
+      lsp.notify("textDocument/didChange", {
+        textDocument: { uri: elemUri, version: 2 },
+        contentChanges: [
+          {
+            text: [
+              'syntax = "bistro1";',
+              "package bist.elem_test;",
+              'import "common.bistro";',
+              "message ElemTest {",
+              "  optional (optional sparse ubits7) readings[..8];",
+              "  (optional bist.common.AccelVec) samples[4];",
+              "  (optional ",
+              "}",
+            ].join("\n"),
+          },
+        ],
+      });
+      await okDiagP;
+
+      // Hover on `optional (optional sparse ubits7) readings[..8];` (line 4)
+      const elemHover = await lsp.request<{ contents: { value: string } } | null>("textDocument/hover", {
+        textDocument: { uri: elemUri },
+        position: { line: 4, character: 15 },
+      });
+      assert.ok(elemHover);
+      assert.match(elemHover.contents.value, /optional \(optional sparse ubits7\)\[\.\.8\] readings;/);
+      assert.match(elemHover.contents.value, /Element presence/);
+
+      // Go-to-definition on `bist.common.AccelVec` inside `(...)` (line 5)
+      const elemDef = await lsp.request<{ uri: string; range: { start: { line: number } } } | null>(
+        "textDocument/definition",
+        {
+          textDocument: { uri: elemUri },
+          position: { line: 5, character: 22 },
+        },
+      );
+      assert.ok(elemDef?.uri.endsWith("common.bistro"));
+
+      // Context-aware completion inside `(optional ` (line 6): includes element modifiers (`sparse`, `clamped`), excludes `truncated`, `reserved`, `string`
+      const parenComp = await lsp.request<Array<{ label: string; detail?: string }>>("textDocument/completion", {
+        textDocument: { uri: elemUri },
+        position: { line: 6, character: 12 },
+      });
+      assert.ok(parenComp.some((c) => c.label === "sparse" && c.detail === "element modifier"));
+      assert.ok(parenComp.some((c) => c.label === "clamped" && c.detail === "element modifier"));
+      assert.ok(!parenComp.some((c) => c.label === "truncated"));
+      assert.ok(!parenComp.some((c) => c.label === "reserved"));
+      assert.ok(!parenComp.some((c) => c.label === "string"));
     } finally {
       await lsp.close();
     }

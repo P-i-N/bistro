@@ -199,9 +199,49 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
         addError("'sparse' modifier is not allowed on union variants", m.range, "parse.sparse-in-union");
       }
       if (mods.has(m.value)) {
-        addError(`Duplicate modifier '${m.value}'`, m.range, "parse.duplicate-modifier");
+        const hint =
+          m.value === "optional"
+            ? " (use 'optional (optional T) name[..Max];' for an optional array of optional elements)"
+            : "";
+        addError(`Duplicate modifier '${m.value}'${hint}`, m.range, "parse.duplicate-modifier");
       }
       mods.add(m.value);
+    }
+    let parenthesized = false;
+    const elemMods = new Set<string>();
+    if (peek().kind === "(") {
+      const parenTok = advance();
+      parenthesized = true;
+      if (!firstRange) firstRange = parenTok.range;
+      if (mods.has("sparse")) {
+        addError(
+          "'sparse' is an element modifier; place it inside '(...)' (e.g. 'optional (optional sparse T) name[..Max];')",
+          parenTok.range,
+          "parse.outer-sparse",
+        );
+      }
+      if (mods.has("clamped")) {
+        addError("'clamped' is an element modifier; place it inside '(...)'", parenTok.range, "parse.outer-clamped");
+      }
+      while (
+        peek().kind === "IDENT" &&
+        MODIFIER_KEYWORDS.has(peek().value) &&
+        peek(1).kind !== "."
+      ) {
+        const em = advance();
+        if (em.value === "truncated") {
+          addError(
+            "'truncated' applies to the bounded array '[..Max]'; place it before '(...)'",
+            em.range,
+            "parse.inner-truncated",
+          );
+        } else if (em.value === "sparse" && !allowSparse) {
+          addError("'sparse' modifier is not allowed on union variants", em.range, "parse.sparse-in-union");
+        } else if (elemMods.has(em.value)) {
+          addError(`Duplicate element modifier '${em.value}'`, em.range, "parse.duplicate-modifier");
+        }
+        elemMods.add(em.value);
+      }
     }
     const q = parseQualIdent();
     if (!firstRange) firstRange = q.range;
@@ -217,9 +257,11 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
       boundRef: null,
       boundRange: null,
       optional: mods.has("optional"),
-      sparse: mods.has("sparse"),
-      clamped: mods.has("clamped"),
+      elemOptional: elemMods.has("optional"),
+      sparse: parenthesized ? elemMods.has("sparse") : mods.has("sparse"),
+      clamped: parenthesized ? elemMods.has("clamped") : mods.has("clamped"),
       truncated: mods.has("truncated"),
+      parenthesizedElem: parenthesized,
       resolved: null,
     };
 
@@ -357,6 +399,20 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
         }
       }
       t.rawBase = `fixed<${t.fixedMinDec}, ${t.fixedMaxDec}, ${t.fixedStepDec}>`;
+    }
+
+    if (parenthesized) {
+      if (peek().kind === "[") {
+        addError(
+          "Array bounds must follow the field name, outside '(...)' (e.g. '(optional uint8) items[..8];')",
+          peek().range,
+          "parse.array-placement",
+        );
+        while (peek().kind !== "]" && peek().kind !== ")" && peek().kind !== ";" && peek().kind !== "EOF") advance();
+        if (peek().kind === "]") advance();
+      }
+      const closeParen = expect(")");
+      endRange = closeParen.range;
     }
 
     if (peek().kind === "[") {

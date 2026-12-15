@@ -48,7 +48,7 @@ export function baseMinBits(t: TypeRef): number {
 export function typeMinBits(t: TypeRef): number {
   if (t.optional) return 1;
   if (t.arrayKind === "bounded") return typeLenBits(t, false);
-  const e = t.sparse ? 1 : baseMinBits(t);
+  const e = t.elemOptional || t.sparse ? 1 : baseMinBits(t);
   if (t.arrayKind === "fixed" && t.arraySize !== null) return t.arraySize * e;
   return e;
 }
@@ -68,7 +68,7 @@ export function baseMaxBits(t: TypeRef): number {
 }
 
 export function typeMaxBits(t: TypeRef): number {
-  const e = baseMaxBits(t) + (t.sparse ? 1 : 0);
+  const e = baseMaxBits(t) + (t.sparse ? 1 : 0) + (t.elemOptional ? 1 : 0);
   let b = e;
   if (t.arrayKind === "fixed" && t.arraySize !== null) b = t.arraySize * e;
   else if (t.arrayKind === "bounded" && t.arraySize !== null) b = typeLenBits(t, false) + t.arraySize * e;
@@ -84,7 +84,7 @@ export function typeHasAlign(t: TypeRef): boolean {
 }
 
 export function typeCanBeZero(t: TypeRef): boolean {
-  if (t.optional || t.sparse || t.arrayKind === "bounded") return true;
+  if (t.optional || t.elemOptional || t.sparse || t.arrayKind === "bounded") return true;
   if (t.base === "ascii") return false;
   if (t.base === "int") {
     return t.rangeMin !== null && t.rangeMin !== undefined && t.rangeMax !== null && t.rangeMax !== undefined
@@ -126,7 +126,7 @@ export function baseZeroBits(t: TypeRef): number {
 export function typeZeroBits(t: TypeRef): number {
   if (t.optional) return 1;
   if (t.arrayKind === "bounded") return typeLenBits(t, false);
-  const e = t.sparse ? 1 : baseZeroBits(t);
+  const e = t.elemOptional || t.sparse ? 1 : baseZeroBits(t);
   return t.arrayKind === "fixed" && t.arraySize !== null ? t.arraySize * e : e;
 }
 
@@ -155,6 +155,7 @@ export function canonicalTypeSig(t: TypeRef): string {
     sig = fp ? `${fp.kind === "ubits" ? "u" : "s"}${fp.width}` : `?(${t.base})`;
   }
   if (t.sparse) sig = `~${sig}`;
+  if (t.elemOptional) sig = `(?${sig})`;
   if (t.arrayKind === "fixed") sig += `[${t.arraySize}]`;
   else if (t.arrayKind === "bounded") sig += `[..${t.arraySize}]`;
   if (t.optional) sig = `?${sig}`;
@@ -194,16 +195,27 @@ export function computeCanonicalDesc(typeMap: Map<string, Decl>): string {
 }
 
 export function formatTypeDisplay(t: TypeRef): string {
-  const mods: string[] = [];
-  if (t.optional) mods.push("optional");
-  if (t.sparse) mods.push("sparse");
-  if (t.clamped) mods.push("clamped");
-  if (t.truncated) mods.push("truncated");
   let base = t.rawBase || t.base;
   if (t.resolved) base = t.resolved.name;
   let arr = "";
   if (t.arrayKind === "fixed") arr = `[${t.arraySize}]`;
   else if (t.arrayKind === "bounded") arr = `[..${t.arraySize}]`;
+  if (t.elemOptional || (t.parenthesizedElem && (t.sparse || t.clamped))) {
+    const emods: string[] = [];
+    if (t.elemOptional) emods.push("optional");
+    if (t.sparse) emods.push("sparse");
+    if (t.clamped) emods.push("clamped");
+    const inner = emods.length ? `(${emods.join(" ")} ${base})` : `(${base})`;
+    const omods: string[] = [];
+    if (t.optional) omods.push("optional");
+    if (t.truncated) omods.push("truncated");
+    return (omods.length ? omods.join(" ") + " " : "") + inner + arr;
+  }
+  const mods: string[] = [];
+  if (t.optional) mods.push("optional");
+  if (t.sparse) mods.push("sparse");
+  if (t.clamped) mods.push("clamped");
+  if (t.truncated) mods.push("truncated");
   return (mods.length ? mods.join(" ") + " " : "") + base + arr;
 }
 
@@ -251,7 +263,7 @@ export function formatFieldWireSummary(f: StructField): string {
     parts.push(`${t.fixedSteps} steps`);
   } else if (parseQnormPrim(t.base) !== null && t.qnormWidth) {
     parts.push(t.qnormSymmetric ? "sym" : "asym");
-  } else if (t.base in LEB128_MAX_BITS && t.arrayKind === "none" && !t.optional && !t.sparse) {
+  } else if (t.base in LEB128_MAX_BITS && t.arrayKind === "none" && !t.optional && !t.elemOptional && !t.sparse) {
     parts.push("LEB128");
   }
   if (t.arrayKind === "bounded") {
@@ -532,6 +544,24 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
           });
         }
         t.arraySize = Math.max(1, Math.min(MAX_ARRAY_BOUND, t.arraySize ?? 1));
+      }
+    }
+
+    if (t.parenthesizedElem) {
+      if (t.arrayKind === "none") {
+        diagnostics.push({
+          severity: "error",
+          message: "Parenthesized element type requires an array bound ('[N]' or '[..Max]')",
+          range: t.range,
+          code: "sem.paren-requires-array",
+        });
+      } else if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+        diagnostics.push({
+          severity: "error",
+          message: `Parenthesized element type is not allowed on '${t.base}'`,
+          range: t.range,
+          code: "sem.paren-invalid-base",
+        });
       }
     }
 
@@ -931,7 +961,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
   const minEndType = (t: TypeRef, p: number): number => {
     if (t.optional) return p + 1;
     if (t.arrayKind === "bounded") return p + typeLenBits(t, false);
-    if (t.sparse) return p + (t.arrayKind === "fixed" ? (t.arraySize ?? 1) : 1);
+    if (t.elemOptional || t.sparse) return p + (t.arrayKind === "fixed" ? (t.arraySize ?? 1) : 1);
     if (t.arrayKind === "fixed") {
       const sz = t.arraySize ?? 0;
       if (typeHasAlign(t)) {
@@ -956,7 +986,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
 
   const maxEndType = (t: TypeRef, p: number): number => {
     if (t.optional) p += 1;
-    const sp = t.sparse ? 1 : 0;
+    const sp = (t.elemOptional ? 1 : 0) + (t.sparse ? 1 : 0);
     if (t.arrayKind === "bounded") {
       const sz = t.arraySize ?? 0;
       p += typeLenBits(t, false);
@@ -993,7 +1023,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
   const zeroEndType = (t: TypeRef, p: number): number => {
     if (t.optional) return p + 1;
     if (t.arrayKind === "bounded") return p + typeLenBits(t, false);
-    if (t.sparse) return p + (t.arrayKind === "fixed" ? (t.arraySize ?? 1) : 1);
+    if (t.elemOptional || t.sparse) return p + (t.arrayKind === "fixed" ? (t.arraySize ?? 1) : 1);
     if (t.arrayKind === "fixed") {
       const sz = t.arraySize ?? 0;
       if (typeHasAlign(t)) {
@@ -1026,6 +1056,8 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
             arraySize: null,
             boundRef: null,
             optional: false,
+            elemOptional: false,
+            parenthesizedElem: false,
             sparse: false,
             truncated: false,
           };

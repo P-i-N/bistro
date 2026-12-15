@@ -194,9 +194,11 @@ export interface TypeRef {
   boundRef: string | null;
   boundRange: SourceRange | null;
   optional: boolean;
+  elemOptional: boolean;
   sparse: boolean;
   clamped: boolean;
   truncated: boolean;
+  parenthesizedElem: boolean;
   resolved: Decl | null;
   resolvedBoundConst?: ConstDecl | null;
 

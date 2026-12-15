@@ -227,7 +227,7 @@ function defaultFieldVal(t: TypeRef): unknown {
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(sz) : "";
   if (t.base === "ascii") return t.arrayKind === "fixed" ? " ".repeat(sz) : "";
   if (t.arrayKind === "bounded") return [];
-  if (t.arrayKind === "fixed") return Array.from({ length: sz }, () => defaultBaseVal(t));
+  if (t.arrayKind === "fixed") return t.elemOptional ? Array(sz).fill(null) : Array.from({ length: sz }, () => defaultBaseVal(t));
   return defaultBaseVal(t);
 }
 
@@ -246,7 +246,7 @@ function zeroDecodedField(t: TypeRef): unknown {
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(sz) : "";
   if (t.base === "ascii") return "";
   if (t.arrayKind === "bounded") return [];
-  if (t.arrayKind === "fixed") return Array.from({ length: sz }, () => zeroDecodedBase(t));
+  if (t.arrayKind === "fixed") return t.elemOptional ? Array(sz).fill(null) : Array.from({ length: sz }, () => zeroDecodedBase(t));
   return zeroDecodedBase(t);
 }
 
@@ -443,6 +443,7 @@ function isZeroFieldVal(t: TypeRef, val: unknown, path: string): boolean {
   if (t.arrayKind === "fixed") {
     const arr = val ?? defaultFieldVal(t);
     if (!Array.isArray(arr) || arr.length !== sz) return false;
+    if (t.elemOptional) return arr.every((el) => el === null || el === undefined);
     return arr.every((el, idx) => isZeroBaseVal(t, el, `${path}[${idx}]`));
   }
   return isZeroBaseVal(t, val, path);
@@ -506,6 +507,11 @@ function measureBaseEndBit(t: TypeRef, val: unknown, pos: number): number {
 }
 
 function measureElemEndBit(t: TypeRef, val: unknown, pos: number): number {
+  if (t.elemOptional) {
+    pos += 1;
+    if (val === null || val === undefined) return pos;
+    return measureElemEndBit({ ...t, elemOptional: false }, val, pos);
+  }
   if (t.sparse) {
     const z = isZeroBaseVal(t, val, "");
     pos += 1;
@@ -1019,6 +1025,24 @@ export function serializeAnnotated(
 
   const writeElem = (t: TypeRef, val: unknown, path: string, colorKey: string, shortLabel: string): void => {
     const color = colorForKey(colorKey, colorMap);
+    if (t.elemOptional) {
+      const present = val !== null && val !== undefined;
+      const elemName = `${t.sparse ? "sparse " : ""}${t.clamped ? "clamped " : ""}${t.resolved ? t.resolved.name : t.rawBase}`;
+      pushSegment({
+        path,
+        shortLabel: `${shortLabel}?`,
+        role: "OPT",
+        isControl: true,
+        typeLabel: `optional ${elemName}`,
+        bitCount: 1,
+        rawBits: present ? 1n : 0n,
+        valueDesc: present ? "1 (Some)" : "0 (None)",
+        color,
+      });
+      if (!present) return;
+      writeElem({ ...t, elemOptional: false }, val, path, colorKey, shortLabel);
+      return;
+    }
     if (t.sparse) {
       const isZero = isZeroBaseVal(t, val, path);
       pushSegment({
@@ -1988,6 +2012,24 @@ export function decodeAnnotated(rootDecl: PacketDecl, wireInput: Uint8Array): De
 
   const readElem = (t: TypeRef, path: string, colorKey: string, shortLabel: string): unknown => {
     const color = colorForKey(colorKey, colorMap);
+    if (t.elemOptional) {
+      const raw = readRawBits(1, `${path}?`);
+      const present = raw !== 0n;
+      const elemName = `${t.sparse ? "sparse " : ""}${t.clamped ? "clamped " : ""}${t.resolved ? t.resolved.name : t.rawBase}`;
+      pushSegment({
+        path,
+        shortLabel: `${shortLabel}?`,
+        role: "OPT",
+        isControl: true,
+        typeLabel: `optional ${elemName}`,
+        bitCount: 1,
+        rawBits: raw,
+        valueDesc: present ? "1 (Some)" : "0 (None)",
+        color,
+      });
+      if (!present) return null;
+      return readElem({ ...t, elemOptional: false }, path, colorKey, shortLabel);
+    }
     if (t.sparse) {
       const raw = readRawBits(1, `${path}~`);
       const nonZero = raw !== 0n;
@@ -2547,11 +2589,19 @@ function sampleLiteralForField(t: TypeRef, idx = 0): string {
     return JSON.stringify("ok01".repeat(Math.ceil(n / 4)).slice(0, n));
   }
   if (t.arrayKind === "fixed") {
-    return `[${Array.from({ length: sz }, (_, i) => (t.sparse && i !== 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+    return `[${Array.from({ length: sz }, (_, i) => {
+      if (t.elemOptional && i === 0) return "null";
+      if (t.sparse && i !== (t.elemOptional ? 2 : 1)) return "0";
+      return sampleLiteralForBase(t, i);
+    }).join(", ")}]`;
   }
   if (t.arrayKind === "bounded") {
     const n = Math.min(3, sz);
-    return `[${Array.from({ length: n }, (_, i) => (t.sparse && i < n - 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+    return `[${Array.from({ length: n }, (_, i) => {
+      if (t.elemOptional && i === 0) return "null";
+      if (t.sparse && i < n - 1) return "0";
+      return sampleLiteralForBase(t, i);
+    }).join(", ")}]`;
   }
   return sampleLiteralForBase(t, idx);
 }
@@ -2625,11 +2675,19 @@ function sampleJsonForField(t: TypeRef, idx = 0): unknown {
     return "ok01".repeat(Math.ceil(n / 4)).slice(0, n);
   }
   if (t.arrayKind === "fixed") {
-    return Array.from({ length: sz }, (_, i) => (t.sparse && i !== 1 ? 0 : sampleJsonForBase(t, i)));
+    return Array.from({ length: sz }, (_, i) => {
+      if (t.elemOptional && i === 0) return null;
+      if (t.sparse && i !== (t.elemOptional ? 2 : 1)) return 0;
+      return sampleJsonForBase(t, i);
+    });
   }
   if (t.arrayKind === "bounded") {
     const n = Math.min(3, sz);
-    return Array.from({ length: n }, (_, i) => (t.sparse && i < n - 1 ? 0 : sampleJsonForBase(t, i)));
+    return Array.from({ length: n }, (_, i) => {
+      if (t.elemOptional && i === 0) return null;
+      if (t.sparse && i < n - 1) return 0;
+      return sampleJsonForBase(t, i);
+    });
   }
   return sampleJsonForBase(t, idx);
 }

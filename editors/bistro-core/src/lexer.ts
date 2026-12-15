@@ -87,7 +87,7 @@ export function tokenizeBistro(text: string, file = "<memory>"): LexResult {
       i += 2;
       col += 2;
       tokens.push({ kind: "DOTDOT", value: "..", range: makeRange(start, pos()) });
-    } else if (";.:={}[]-<>, ".includes(ch) && ch !== " ") {
+    } else if (";.:={}[]-<>(), ".includes(ch) && ch !== " ") {
       const start = pos();
       i++;
       col++;

@@ -242,7 +242,7 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
       documentSymbolProvider: true,
       documentLinkProvider: { resolveProvider: false },
       completionProvider: {
-        triggerCharacters: [".", "<", "[", ":", '"'],
+        triggerCharacters: [".", "<", "[", ":", '"', "("],
       },
       codeLensProvider: { resolveProvider: false },
       semanticTokensProvider: {
@@ -421,6 +421,12 @@ function formatTypeRefHover(t: TypeRef, field?: StructField): string {
     );
   } else if (t.arrayKind === "fixed" && t.arraySize !== null) {
     details.push(`**Fixed array:** \`${t.arraySize}\` elements inline (0 length bits)`);
+  }
+
+  if (t.elemOptional) {
+    details.push(
+      `**Element presence:** \`1b\` per-element optional flag (\`0\` = absent${t.sparse ? ", `10` = zero (`2b`), `11` + payload = non-zero" : ", `1` + payload = present"})`,
+    );
   }
 
   if (field) {
@@ -871,18 +877,26 @@ connection.onCompletion((params): CompletionItem[] => {
   // Inside struct / message / union body
   if (enclosing && (enclosing.kind === "struct" || enclosing.kind === "message" || enclosing.kind === "union")) {
     const items: CompletionItem[] = [];
+    const insideElemParen = linePrefix.lastIndexOf("(") > linePrefix.lastIndexOf(")");
 
     // Modifiers
-    const mods =
-      enclosing.kind === "union"
+    const mods = insideElemParen
+      ? enclosing.kind === "union"
+        ? ["optional", "clamped"]
+        : ["optional", "sparse", "clamped"]
+      : enclosing.kind === "union"
         ? ["optional", "clamped", "truncated"]
         : ["optional", "sparse", "clamped", "truncated"];
     for (const m of mods) {
-      items.push({ label: m, kind: CompletionItemKind.Keyword, detail: "field modifier" });
+      items.push({
+        label: m,
+        kind: CompletionItemKind.Keyword,
+        detail: insideElemParen ? "element modifier" : "field modifier",
+      });
     }
 
-    // Layout directives (struct/message only)
-    if (enclosing.kind !== "union") {
+    // Layout directives (struct/message only, outside parenthesized element type)
+    if (!insideElemParen && enclosing.kind !== "union") {
       items.push(
         {
           label: "reserved",
@@ -901,8 +915,21 @@ connection.onCompletion((params): CompletionItem[] => {
       );
     }
 
-    // Built-in types
+    if (!insideElemParen) {
+      items.push({
+        label: "(optional T)",
+        kind: CompletionItemKind.Snippet,
+        detail: "Array with per-element optional presence bits",
+        insertText: "(optional ${1:uint8}) ${2:items}[..${3:8}];",
+        insertTextFormat: InsertTextFormat.Snippet,
+      });
+    }
+
+    // Built-in types (bytes/string/ascii cannot be wrapped in parenthesized element type)
     for (const bt of BUILTIN_TYPE_COMPLETIONS) {
+      if (insideElemParen && (bt.label === "bytes" || bt.label === "string" || bt.label === "ascii")) {
+        continue;
+      }
       items.push({
         label: bt.label,
         kind: CompletionItemKind.TypeParameter,
