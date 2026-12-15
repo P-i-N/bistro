@@ -157,6 +157,8 @@ def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
         )
     else:
         elem = _base_cpp_type(t, cur_pkg)
+        if t.elem_optional:
+            elem = f"bistro::optional<{elem}>"
         if t.array_kind == "fixed":
             inner = f"std::array<{elem}, {t.array_size}>"
         elif t.array_kind == "bounded":
@@ -209,10 +211,11 @@ def _field_cpp_size(t: TypeRef, decl_align: dict[str, int], decl_size: dict[str,
     else:
         esz = ea
     assert t.array_size is not None or t.array_kind == "none"
+    stride = _align_up(esz + 1, ea) if t.elem_optional else esz
     if t.array_kind == "fixed":
-        inner_sz = esz * (t.array_size or 1)
+        inner_sz = stride * (t.array_size or 1)
     elif t.array_kind == "bounded":
-        inner_sz = _align_up(esz * (t.array_size or 1) + 1, ea)
+        inner_sz = _align_up(stride * (t.array_size or 1) + 1, ea)
     else:
         inner_sz = esz
     if t.optional:
@@ -294,6 +297,8 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
     def add_typeref(t: TypeRef) -> None:
         if t.optional:
             feats.add(f"{prefix}FEAT_OPTIONAL")
+        if t.elem_optional:
+            feats.add(f"{prefix}FEAT_ELEM_OPT")
         if t.sparse:
             feats.add(f"{prefix}FEAT_SPARSE")
         if t.clamped:
@@ -395,6 +400,8 @@ def _field_op_info(
         flags.append("detail::FL_MASKABLE")
     if t.optional:
         flags.append("detail::FL_OPTIONAL")
+    if t.elem_optional:
+        flags.append("detail::FL_ELEM_OPT")
     if t.sparse:
         flags.append("detail::FL_SPARSE")
     if t.clamped:

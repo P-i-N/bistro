@@ -1539,7 +1539,7 @@ function tokenizeBistro(text) {
     } else if (ch === "." && text[i + 1] === ".") {
       tokens.push({ kind: "DOTDOT", value: "..", loc: { line, col } });
       i += 2; col += 2;
-    } else if (";.:={}[]-<>, ".includes(ch) && ch !== " ") {
+    } else if (";.:={}[]-<>(), ".includes(ch) && ch !== " ") {
       tokens.push({ kind: ch, value: ch, loc: { line, col } });
       i++; col++;
     } else if (ch === '"') {
@@ -1677,16 +1677,52 @@ function compileBistroSchema(text) {
       if (m.value === "sparse" && !allowSparse) {
         throw new BistroCompileError("'sparse' modifier is not allowed on union variants", m.loc);
       }
-      if (mods.has(m.value)) throw new BistroCompileError(`Duplicate modifier '${m.value}'`, m.loc);
+      if (mods.has(m.value)) {
+        const hint = m.value === "optional"
+          ? " (use 'optional (optional T) name[..Max];' for an optional array of optional elements)"
+          : "";
+        throw new BistroCompileError(`Duplicate modifier '${m.value}'${hint}`, m.loc);
+      }
       mods.add(m.value);
     }
+    let parenthesized = false;
+    const elemMods = new Set();
+    if (peek().kind === "(") {
+      const pTok = advance();
+      parenthesized = true;
+      if (mods.size === 0) loc = pTok.loc;
+      if (mods.has("sparse")) {
+        throw new BistroCompileError(
+          "'sparse' is an element modifier; place it inside '(...)' (e.g. 'optional (optional sparse T) name[..Max];')",
+          pTok.loc,
+        );
+      }
+      if (mods.has("clamped")) {
+        throw new BistroCompileError("'clamped' is an element modifier; place it inside '(...)'", pTok.loc);
+      }
+      while (peek().kind === "IDENT" && modWords.has(peek().value) && peek(1).kind !== ".") {
+        const em = advance();
+        if (em.value === "truncated") {
+          throw new BistroCompileError("'truncated' applies to the bounded array '[..Max]'; place it before '(...)'", em.loc);
+        }
+        if (em.value === "sparse" && !allowSparse) {
+          throw new BistroCompileError("'sparse' modifier is not allowed on union variants", em.loc);
+        }
+        if (elemMods.has(em.value)) throw new BistroCompileError(`Duplicate element modifier '${em.value}'`, em.loc);
+        elemMods.add(em.value);
+      }
+    }
     const q = parseQualIdent();
-    if (mods.size === 0) loc = q.loc;
+    if (mods.size === 0 && !parenthesized) loc = q.loc;
     const t = {
       base: q.name, rawBase: q.name,
       arrayKind: "none", arraySize: null, boundRef: null, boundLoc: null,
-      optional: mods.has("optional"), sparse: mods.has("sparse"),
-      clamped: mods.has("clamped"), truncated: mods.has("truncated"),
+      optional: mods.has("optional"),
+      elemOptional: elemMods.has("optional"),
+      sparse: parenthesized ? elemMods.has("sparse") : mods.has("sparse"),
+      clamped: parenthesized ? elemMods.has("clamped") : mods.has("clamped"),
+      truncated: mods.has("truncated"),
+      parenthesizedElem: parenthesized,
       loc, resolved: null,
     };
     if (q.name === "int") {
@@ -1770,6 +1806,7 @@ function compileBistroSchema(text) {
       }
       t.rawBase = `fixed<${t.fixedMinDec}, ${t.fixedMaxDec}, ${t.fixedStepDec}>`;
     }
+    if (parenthesized) expect(")");
     if (peek().kind === "[") {
       throw new BistroCompileError("Array bounds must follow the field name (e.g. 'uint8 items[..8];')", peek().loc);
     }
@@ -1982,6 +2019,14 @@ function compileBistroSchema(text) {
         throw new BistroCompileError(`Array bound must be in 1..${MAX_ARRAY_BOUND}`, t.boundLoc || t.loc);
       }
     }
+    if (t.parenthesizedElem) {
+      if (t.arrayKind === "none") {
+        throw new BistroCompileError("Parenthesized element type requires an array bound ('[N]' or '[..Max]')", t.loc);
+      }
+      if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+        throw new BistroCompileError(`Parenthesized element type is not allowed on '${t.base}'`, t.loc);
+      }
+    }
     if (t.truncated && t.arrayKind !== "bounded") {
       throw new BistroCompileError("'truncated' is only allowed on bounded '[..Max]' arrays/strings", t.loc);
     }
@@ -2123,7 +2168,7 @@ function compileBistroSchema(text) {
   };
   const lenBits = (t, masked) => (t.arrayKind === "bounded" ? (masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1)) : 0);
   const typeMaxBits = (t) => {
-    const e = baseMaxBits(t) + (t.sparse ? 1 : 0);
+    const e = baseMaxBits(t) + (t.sparse ? 1 : 0) + (t.elemOptional ? 1 : 0);
     let b = e;
     if (t.arrayKind === "fixed") b = t.arraySize * e;
     else if (t.arrayKind === "bounded") b = lenBits(t, false) + t.arraySize * e;
@@ -2136,7 +2181,7 @@ function compileBistroSchema(text) {
   };
   const maxEndType = (t, p) => {
     if (t.optional) p += 1;
-    const sp = t.sparse ? 1 : 0;
+    const sp = (t.elemOptional ? 1 : 0) + (t.sparse ? 1 : 0);
     if (t.arrayKind === "bounded") {
       p += lenBits(t, false);
       if (typeHasAlign(t)) {
@@ -2165,7 +2210,7 @@ function compileBistroSchema(text) {
   const zeroEndType = (t, p) => {
     if (t.optional) return p + 1;
     if (t.arrayKind === "bounded") return p + lenBits(t, false);
-    if (t.sparse) return p + (t.arrayKind === "fixed" ? t.arraySize : 1);
+    if (t.elemOptional || t.sparse) return p + (t.arrayKind === "fixed" ? t.arraySize : 1);
     if (t.arrayKind === "fixed") {
       if (typeHasAlign(t)) {
         for (let i = 0; i < t.arraySize; i++) p = zeroEndBase(t, p);
@@ -2176,7 +2221,7 @@ function compileBistroSchema(text) {
     return zeroEndBase(t, p);
   };
   const typeCanBeZero = (t) => {
-    if (t.optional || t.sparse || t.arrayKind === "bounded") return true;
+    if (t.optional || t.elemOptional || t.sparse || t.arrayKind === "bounded") return true;
     if (t.base === "ascii") return false;
     if (t.base === "int") return t.rangeMin <= 0n && t.rangeMax >= 0n;
     if (parseQnormPrim(t.base) !== null) return t.qnormMin <= 0 && t.qnormMax >= 0;
@@ -2207,7 +2252,7 @@ function compileBistroSchema(text) {
   const typeZeroBits = (t) => {
     if (t.optional) return 1;
     if (t.arrayKind === "bounded") return lenBits(t, false);
-    const e = t.sparse ? 1 : baseZeroBits(t);
+    const e = (t.elemOptional || t.sparse) ? 1 : baseZeroBits(t);
     return t.arrayKind === "fixed" ? t.arraySize * e : e;
   };
 
@@ -2230,6 +2275,7 @@ function compileBistroSchema(text) {
       sig = `${fp.kind === "ubits" ? "u" : "s"}${fp.width}`;
     }
     if (t.sparse) sig = `~${sig}`;
+    if (t.elemOptional) sig = `(?${sig})`;
     if (t.arrayKind === "fixed") sig += `[${t.arraySize}]`;
     else if (t.arrayKind === "bounded") sig += `[..${t.arraySize}]`;
     if (t.optional) sig = `?${sig}`;
@@ -2272,7 +2318,7 @@ function compileBistroSchema(text) {
           throw new BistroCompileError(`Array element type '${f.type.base}' cannot have 0 wire bits`, f.loc);
         }
         if (f.type.sparse) {
-          const baseT = { ...f.type, arrayKind: "none", arraySize: null, boundRef: null, optional: false, sparse: false, truncated: false };
+          const baseT = { ...f.type, arrayKind: "none", arraySize: null, boundRef: null, optional: false, elemOptional: false, parenthesizedElem: false, sparse: false, truncated: false };
           if (!typeCanBeZero(baseT) || baseZeroBits(baseT) < 2) {
             throw new BistroCompileError(`'sparse' element type in ${d.fqn}.${f.name} must be zeroable with >= 2 zero-form bits`, f.loc);
           }
@@ -2437,8 +2483,19 @@ function colorForKey(key, map) {
 
 function formatTypeDisplay(t) {
   let b = t.resolved ? t.resolved.name : t.rawBase;
-  if (t.arrayKind === "fixed") b += `[${t.arraySize}]`;
-  else if (t.arrayKind === "bounded") b += `[..${t.arraySize}]`;
+  const suffix = t.arrayKind === "fixed" ? `[${t.arraySize}]` : t.arrayKind === "bounded" ? `[..${t.arraySize}]` : "";
+  if (t.elemOptional || (t.parenthesizedElem && (t.sparse || t.clamped))) {
+    const emods = [];
+    if (t.elemOptional) emods.push("optional");
+    if (t.sparse) emods.push("sparse");
+    if (t.clamped) emods.push("clamped");
+    const inner = emods.length ? `(${emods.join(" ")} ${b})` : `(${b})`;
+    const omods = [];
+    if (t.optional) omods.push("optional");
+    if (t.truncated) omods.push("truncated");
+    return omods.length ? `${omods.join(" ")} ${inner}${suffix}` : `${inner}${suffix}`;
+  }
+  b += suffix;
   const mods = [];
   if (t.optional) mods.push("optional");
   if (t.sparse) mods.push("sparse");
@@ -2536,7 +2593,7 @@ function defaultFieldVal(t) {
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(t.arraySize) : "";
   if (t.base === "ascii") return t.arrayKind === "fixed" ? " ".repeat(t.arraySize) : "";
   if (t.arrayKind === "bounded") return [];
-  if (t.arrayKind === "fixed") return Array.from({ length: t.arraySize }, () => defaultBaseVal(t));
+  if (t.arrayKind === "fixed") return t.elemOptional ? Array(t.arraySize).fill(null) : Array.from({ length: t.arraySize }, () => defaultBaseVal(t));
   return defaultBaseVal(t);
 }
 
@@ -2553,7 +2610,7 @@ function zeroDecodedField(t) {
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(t.arraySize) : "";
   if (t.base === "ascii") return "";
   if (t.arrayKind === "bounded") return [];
-  if (t.arrayKind === "fixed") return Array.from({ length: t.arraySize }, () => zeroDecodedBase(t));
+  if (t.arrayKind === "fixed") return t.elemOptional ? Array(t.arraySize).fill(null) : Array.from({ length: t.arraySize }, () => zeroDecodedBase(t));
   return zeroDecodedBase(t);
 }
 function zeroDecodedBase(t) {
@@ -2734,6 +2791,7 @@ function isZeroFieldVal(t, val, path) {
   if (t.arrayKind === "fixed") {
     const arr = val ?? defaultFieldVal(t);
     if (!Array.isArray(arr) || arr.length !== t.arraySize) return false;
+    if (t.elemOptional) return arr.every((el) => el === null || el === undefined);
     return arr.every((el, idx) => isZeroBaseVal(t, el, `${path}[${idx}]`));
   }
   return isZeroBaseVal(t, val, path);
@@ -2797,6 +2855,11 @@ function measureBaseEndBit(t, val, pos) {
 }
 
 function measureElemEndBit(t, val, pos) {
+  if (t.elemOptional) {
+    pos += 1;
+    if (val === null || val === undefined) return pos;
+    return measureElemEndBit({ ...t, elemOptional: false }, val, pos);
+  }
   if (t.sparse) {
     const z = isZeroBaseVal(t, val, "");
     pos += 1;
@@ -3178,6 +3241,18 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
 
   const writeElem = (t, val, path, colorKey, shortLabel) => {
     const color = colorForKey(colorKey, colorMap);
+    if (t.elemOptional) {
+      const present = val !== null && val !== undefined;
+      const elemName = `${t.sparse ? "sparse " : ""}${t.clamped ? "clamped " : ""}${t.resolved ? t.resolved.name : t.rawBase}`;
+      pushSegment({
+        path, shortLabel: `${shortLabel}?`, role: "OPT", isControl: true,
+        typeLabel: `optional ${elemName}`, bitCount: 1, rawBits: present ? 1n : 0n,
+        valueDesc: present ? "1 (Some)" : "0 (None)", color,
+      });
+      if (!present) return;
+      writeElem({ ...t, elemOptional: false }, val, path, colorKey, shortLabel);
+      return;
+    }
     if (t.sparse) {
       const isZero = isZeroBaseVal(t, val, path);
       pushSegment({
@@ -3830,6 +3905,18 @@ function decodeAnnotated(rootDecl, wireInput) {
 
   const readElem = (t, path, colorKey, shortLabel) => {
     const color = colorForKey(colorKey, colorMap);
+    if (t.elemOptional) {
+      const raw = readRawBits(1, `${path}?`);
+      const present = raw !== 0n;
+      const elemName = `${t.sparse ? "sparse " : ""}${t.clamped ? "clamped " : ""}${t.resolved ? t.resolved.name : t.rawBase}`;
+      pushSegment({
+        path, shortLabel: `${shortLabel}?`, role: "OPT", isControl: true,
+        typeLabel: `optional ${elemName}`, bitCount: 1, rawBits: raw,
+        valueDesc: present ? "1 (Some)" : "0 (None)", color,
+      });
+      if (!present) return null;
+      return readElem({ ...t, elemOptional: false }, path, colorKey, shortLabel);
+    }
     if (t.sparse) {
       const raw = readRawBits(1, `${path}~`);
       const nonZero = raw !== 0n;
@@ -4444,11 +4531,19 @@ function sampleLiteralForField(t, idx = 0) {
     return JSON.stringify("ok01".repeat(Math.ceil(n / 4)).slice(0, n));
   }
   if (t.arrayKind === "fixed") {
-    return `[${Array.from({ length: t.arraySize }, (_, i) => (t.sparse && i !== 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+    return `[${Array.from({ length: t.arraySize }, (_, i) => {
+      if (t.elemOptional && i === 0) return "null";
+      if (t.sparse && i !== (t.elemOptional ? 2 : 1)) return "0";
+      return sampleLiteralForBase(t, i);
+    }).join(", ")}]`;
   }
   if (t.arrayKind === "bounded") {
     const n = Math.min(3, t.arraySize);
-    return `[${Array.from({ length: n }, (_, i) => (t.sparse && i < n - 1 ? "0" : sampleLiteralForBase(t, i))).join(", ")}]`;
+    return `[${Array.from({ length: n }, (_, i) => {
+      if (t.elemOptional && i === 0) return "null";
+      if (t.sparse && i < n - 1) return "0";
+      return sampleLiteralForBase(t, i);
+    }).join(", ")}]`;
   }
   return sampleLiteralForBase(t, idx);
 }

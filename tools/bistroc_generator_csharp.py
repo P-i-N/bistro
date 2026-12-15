@@ -258,6 +258,13 @@ def _buf_name(field_name: str) -> str:
     return f"{_pascal(field_name)}Buf"
 
 
+def _elem_cs_type(
+    t: TypeRef, cur_pkg: str, *, full_qual: bool = False, nested_names: set[str] | None = None
+) -> str:
+    base_t = _base_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)
+    return f"{base_t}?" if t.elem_optional else base_t
+
+
 def _field_cs_type(
     t: TypeRef, field_name: str, cur_pkg: str, *, full_qual: bool = False, nested_names: set[str] | None = None
 ) -> str:
@@ -268,7 +275,7 @@ def _field_cs_type(
     elif t.array_kind == "fixed":
         inner = _buf_name(field_name)
     elif t.array_kind == "bounded":
-        inner = f"global::Bistro.BistroRepeated<{_base_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)}, {_buf_name(field_name)}>"
+        inner = f"global::Bistro.BistroRepeated<{_elem_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)}, {_buf_name(field_name)}>"
     else:
         inner = _base_cs_type(t, cur_pkg, full_qual=full_qual, nested_names=nested_names)
     return f"{inner}?" if t.optional else inner
@@ -341,10 +348,11 @@ def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], in
             lines.append(f"{ind}bool {var_name} = false;")
             return
         assert t.array_size is not None
+        elem_zero = f"!{expr}[_i].HasValue" if t.elem_optional else _is_zero_base(t, f"{expr}[_i]")
         lines += [
             f"{ind}bool {var_name} = true;",
             f"{ind}for (int _i = 0; _i < {t.array_size}; _i++) {{",
-            f"{ind}    if (!{_is_zero_base(t, f'{expr}[_i]')}) {{ {var_name} = false; break; }}",
+            f"{ind}    if (!({elem_zero})) {{ {var_name} = false; break; }}",
             f"{ind}}}",
         ]
         return
@@ -402,6 +410,14 @@ def _bounded_len_exprs(t: TypeRef, masked_var: str | None) -> tuple[str, str]:
 
 
 def _emit_measure_elem(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if ({expr}.HasValue) {{")
+        lines.append(f"{ind}    var _ev = {expr}.GetValueOrDefault();")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_measure_elem(inner, "_ev", lines, ind + "    ", pos_var)
+        lines.append(f"{ind}}}")
+        return
     if t.sparse:
         lines.append(f"{ind}{pos_var} += 1;")
         lines.append(f"{ind}if (!({_is_zero_base(t, expr)})) {pos_var} += {_measure_base(t, expr, pos_var)};")
@@ -559,6 +575,14 @@ def _emit_write_base(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind:
 
 
 def _emit_write_elem(t: TypeRef, expr: str, cur_pkg: str, lines: list[str], ind: str) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}if ((_err = w.WriteBool({expr}.HasValue)) != BistroError.Ok) return _err;")
+        lines.append(f"{ind}if ({expr}.HasValue) {{")
+        lines.append(f"{ind}    var _ev = {expr}.GetValueOrDefault();")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_write_elem(inner, "_ev", cur_pkg, lines, ind + "    ")
+        lines.append(f"{ind}}}")
+        return
     if t.sparse:
         lines.append(f"{ind}if ({_is_zero_base(t, expr)}) {{")
         lines.append(f"{ind}    if ((_err = w.WriteBool(false)) != BistroError.Ok) return _err;")
@@ -745,6 +769,20 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
 
 
 def _emit_read_elem(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind: str) -> None:
+    if t.elem_optional:
+        base_t = _base_cs_type(t, cur_pkg, full_qual=True)
+        inner = dataclasses.replace(t, elem_optional=False)
+        lines.append(f"{ind}{{")
+        lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _ehas)) != BistroError.Ok) return _err;")
+        lines.append(f"{ind}    if (_ehas) {{")
+        lines.append(f"{ind}        {base_t} _etmp = default;")
+        _emit_read_elem(inner, "_etmp", cur_pkg, lines, ind + "        ")
+        lines.append(f"{ind}        {target} = _etmp;")
+        lines.append(f"{ind}    }} else {{")
+        lines.append(f"{ind}        {target} = null;")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}}}")
+        return
     if t.sparse:
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    if ((_err = r.ReadBool(out bool _nz)) != BistroError.Ok) return _err;")
@@ -859,7 +897,7 @@ def _emit_inline_buffers(fields: list[tuple[str, TypeRef]], cur_pkg: str, lines:
         if t.array_kind != "none":
             assert t.array_size is not None
             bname = _buf_name(fname)
-            elem_t = _base_cs_type(t, cur_pkg, nested_names=nested_names)
+            elem_t = _elem_cs_type(t, cur_pkg, nested_names=nested_names)
             lines += [
                 f"    [InlineArray({t.array_size})]",
                 f"    public struct {bname} : IEquatable<{bname}>",

@@ -42,7 +42,8 @@ enum feature : uint32_t
 	FEAT_CLAMPED   = 1u << 21,
 	FEAT_TRUNCATED = 1u << 22,
 	FEAT_PAD_ALIGN = 1u << 23,
-	FEAT_ALL       = 0x00FFFFFFu,
+	FEAT_ELEM_OPT  = 1u << 24,
+	FEAT_ALL       = 0x01FFFFFFu,
 };
 
 namespace detail {
@@ -81,6 +82,7 @@ inline constexpr uint8_t FL_CLAMPED   = 0x08u;
 inline constexpr uint8_t FL_TRUNCATED = 0x10u;
 inline constexpr uint8_t FL_FIXED     = 0x20u;
 inline constexpr uint8_t FL_BOUNDED   = 0x40u;
+inline constexpr uint8_t FL_ELEM_OPT  = 0x80u;
 
 enum type_kind : uint8_t
 {
@@ -261,13 +263,13 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 [[nodiscard]] inline size_t optional_flag_offset( const type_desc& td, const field_desc& fd ) noexcept
 {
 	const size_t esz = elem_size( td, fd );
+	const size_t ealign = elem_align( td, fd );
+	const size_t stride =
+	  ( ( fd.flags & FL_ELEM_OPT ) != 0u ) ? ( ( esz + 1u + ealign - 1u ) & ~( ealign - 1u ) ) : esz;
 	if ( ( fd.flags & FL_FIXED ) != 0 )
-		return esz * fd.bound;
+		return stride * fd.bound;
 	if ( ( fd.flags & FL_BOUNDED ) != 0 )
-	{
-		const size_t ealign = elem_align( td, fd );
-		return ( esz * fd.bound + 1u + ealign - 1u ) & ~( ealign - 1u );
-	}
+		return ( stride * fd.bound + 1u + ealign - 1u ) & ~( ealign - 1u );
 	return esz;
 }
 
@@ -630,6 +632,19 @@ struct engine
 		return fd.esz_hint;
 	}
 
+	[[nodiscard]] static size_t elem_stride( const type_desc& td, const field_desc& fd, size_t esz ) noexcept
+	{
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+			{
+				const size_t ealign = elem_align( td, fd );
+				return ( esz + 1u + ealign - 1u ) & ~( ealign - 1u );
+			}
+		static_cast<void>( td );
+		static_cast<void>( fd );
+		return esz;
+	}
+
 	static void write_u( fast_writer& w, uint64_t v, uint8_t count ) noexcept
 	{
 		if constexpr ( !Has64 )
@@ -739,12 +754,21 @@ struct engine
 			if ( ( fd.flags & FL_OPTIONAL ) != 0u )
 				return p[optional_flag_offset( td, fd )] == 0;
 		const size_t esz = elem_sz( td, fd );
+		const size_t stride = elem_stride( td, fd, esz );
 		if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 			if ( ( fd.flags & FL_BOUNDED ) != 0u )
-				return p[esz * fd.bound] == 0;
+				return p[stride * fd.bound] == 0;
 		if constexpr ( ( F & FEAT_FIXED ) != 0 )
 			if ( ( fd.flags & FL_FIXED ) != 0u )
 			{
+				if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+					if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+					{
+						for ( uint8_t i = 0; i < fd.bound; ++i )
+							if ( ( p + i * stride )[esz] != 0u )
+								return false;
+						return true;
+					}
 				for ( uint8_t i = 0; i < fd.bound; ++i )
 					if ( !is_zero_base( td, fd, esz, p + i * esz ) )
 						return false;
@@ -776,6 +800,9 @@ struct engine
 			if ( ( fd.flags & FL_BOUNDED ) != 0u )
 				return ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
 		size_t base_z = fd.param;
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+				base_z = 1u;
 		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
 			if ( ( fd.flags & FL_SPARSE ) != 0u )
 				base_z = 1u;
@@ -848,6 +875,13 @@ struct engine
 
 	static void measure_elem_at( const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p, size_t& bit_pos ) noexcept
 	{
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+			{
+				bit_pos += 1u;
+				if ( p[esz] == 0u )
+					return;
+			}
 		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
 			if ( ( fd.flags & FL_SPARSE ) != 0u )
 			{
@@ -888,11 +922,12 @@ struct engine
 				return;
 			}
 		const size_t esz = elem_sz( td, fd );
+		const size_t stride = elem_stride( td, fd, esz );
 		if constexpr ( HasArray )
 			if ( ( fd.flags & ( FL_FIXED | FL_BOUNDED ) ) != 0u )
 			{
 				const bool bounded = ( fd.flags & FL_BOUNDED ) != 0u;
-				size_t n = bounded ? p[esz * fd.bound] : fd.bound;
+				size_t n = bounded ? p[stride * fd.bound] : fd.bound;
 				if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 					if ( bounded )
 					{
@@ -908,12 +943,13 @@ struct engine
 						bit_pos += masked ? ceil_log2_u32( fd.bound )
 						                  : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
 					}
+				const bool elem_opt = ( ( F & FEAT_ELEM_OPT ) != 0 ) && ( ( fd.flags & FL_ELEM_OPT ) != 0u );
 				const bool sparse_elem = ( ( F & FEAT_SPARSE ) != 0 ) && ( ( fd.flags & FL_SPARSE ) != 0u );
-				if ( sparse_elem || fd.op == OP_NESTED || fd.op == OP_VARUINT || fd.op == OP_VARSINT ||
+				if ( elem_opt || sparse_elem || fd.op == OP_NESTED || fd.op == OP_VARUINT || fd.op == OP_VARSINT ||
 				     fd.op == OP_ENUM_VU || fd.op == OP_ENUM_VS )
 				{
 					for ( size_t i = 0; i < n; ++i )
-						measure_elem_at( td, fd, esz, p + i * esz, bit_pos );
+						measure_elem_at( td, fd, esz, p + i * stride, bit_pos );
 				}
 				else
 				{
@@ -1212,6 +1248,14 @@ struct engine
 
 	[[nodiscard]] static error write_elem( fast_writer& w, const type_desc& td, const field_desc& fd, size_t esz, const uint8_t* p ) noexcept
 	{
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+			{
+				const bool present = p[esz] != 0u;
+				w.write_bits32( present ? 1u : 0u, 1u );
+				if ( !present )
+					return ok_sentinel();
+			}
 		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
 			if ( ( fd.flags & FL_SPARSE ) != 0u )
 			{
@@ -1253,6 +1297,7 @@ struct engine
 				return write_field( w, td, inner, p, false );
 			}
 		const size_t esz = elem_sz( td, fd );
+		const size_t stride = elem_stride( td, fd, esz );
 		if constexpr ( HasArray )
 			if ( ( fd.flags & ( FL_FIXED | FL_BOUNDED ) ) != 0u )
 			{
@@ -1261,7 +1306,7 @@ struct engine
 				if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 					if ( bounded )
 					{
-						n = p[esz * fd.bound];
+						n = p[stride * fd.bound];
 						if ( n > fd.bound )
 							return error::OUT_OF_RANGE;
 					}
@@ -1336,14 +1381,14 @@ struct engine
 						if ( lb > 0u )
 							w.write_bits32( static_cast<uint32_t>( masked ? n - 1u : n ), lb );
 					}
-				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & FL_SPARSE ) == 0u )
+				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & ( FL_SPARSE | FL_ELEM_OPT ) ) == 0u )
 				{
 					w.write_bytes( p, n );
 					return ok_sentinel();
 				}
 				for ( size_t i = 0; i < n; ++i )
 				{
-					const error err = write_elem( w, td, fd, esz, p + i * esz );
+					const error err = write_elem( w, td, fd, esz, p + i * stride );
 					if ( !is_ok( err ) )
 						return err;
 				}
@@ -1407,16 +1452,24 @@ struct engine
 				return;
 			}
 		const size_t esz = elem_sz( td, fd );
+		const size_t stride = elem_stride( td, fd, esz );
 		if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 			if ( ( fd.flags & FL_BOUNDED ) != 0u )
 			{
-				p[esz * fd.bound] = 0;
+				p[stride * fd.bound] = 0;
 				return;
 			}
 		size_t n = 1u;
 		if constexpr ( ( F & FEAT_FIXED ) != 0 )
 			if ( ( fd.flags & FL_FIXED ) != 0u )
 				n = fd.bound;
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+			{
+				for ( size_t i = 0; i < n; ++i )
+					( p + i * stride )[esz] = 0u;
+				return;
+			}
 		for ( size_t i = 0; i < n; ++i )
 			zero_base( td, fd, esz, p + i * esz );
 	}
@@ -1596,6 +1649,16 @@ struct engine
 
 	[[nodiscard]] static error read_elem( fast_reader& r, const type_desc& td, const field_desc& fd, size_t esz, uint8_t* p ) noexcept
 	{
+		if constexpr ( ( F & FEAT_ELEM_OPT ) != 0 )
+			if ( ( fd.flags & FL_ELEM_OPT ) != 0u )
+			{
+				const bool present = ( r.read_bits32( 1u ) != 0u );
+				if ( r.eof )
+					return error::UNEXPECTED_EOF;
+				p[esz] = present ? 1u : 0u;
+				if ( !present )
+					return ok_sentinel();
+			}
 		if constexpr ( ( F & FEAT_SPARSE ) != 0 )
 			if ( ( fd.flags & FL_SPARSE ) != 0u )
 			{
@@ -1654,6 +1717,7 @@ struct engine
 				return read_field( r, td, inner, p, false );
 			}
 		const size_t esz = elem_sz( td, fd );
+		const size_t stride = elem_stride( td, fd, esz );
 		if constexpr ( HasArray )
 			if ( ( fd.flags & ( FL_FIXED | FL_BOUNDED ) ) != 0u )
 			{
@@ -1670,7 +1734,7 @@ struct engine
 							++n;
 						if ( n > fd.bound )
 							return error::INVALID_LENGTH;
-						p[esz * fd.bound] = static_cast<uint8_t>( n );
+						p[stride * fd.bound] = static_cast<uint8_t>( n );
 					}
 				if constexpr ( ( F & FEAT_STRING ) != 0 )
 					if ( fd.op == OP_STRING )
@@ -1696,14 +1760,14 @@ struct engine
 						}
 						return ok_sentinel();
 					}
-				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & FL_SPARSE ) == 0u )
+				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & ( FL_SPARSE | FL_ELEM_OPT ) ) == 0u )
 				{
 					r.read_bytes( p, n );
 					return r.eof ? error::UNEXPECTED_EOF : ok_sentinel();
 				}
 				for ( uint32_t i = 0; i < n; ++i )
 				{
-					const error err = read_elem( r, td, fd, esz, p + i * esz );
+					const error err = read_elem( r, td, fd, esz, p + i * stride );
 					if ( r.eof )
 						return error::UNEXPECTED_EOF;
 					if ( !is_ok( err ) )

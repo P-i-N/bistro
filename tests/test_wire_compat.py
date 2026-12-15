@@ -2878,6 +2878,562 @@ assert.equal(
 ''', encoding="utf-8")
             subprocess.run([args.node, str(js_reg_test)], check=True)
 
+        # -------------------------------------------------------------------
+        # Parenthesized element-type & element-level optional array matrix
+        # (Python, C++23, C#, JS ESM, and Playground)
+        # -------------------------------------------------------------------
+        elem_opt_bad_cases = [
+            (
+                "dup_flat_opt",
+                'syntax = "bistro1"; package p; struct S { optional optional ubits7 foo[..8]; }',
+                "optional (optional T)",
+            ),
+            (
+                "dup_flat_opt_sparse",
+                'syntax = "bistro1"; package p; struct S { optional optional sparse ubits7 foo[..8]; }',
+                "optional (optional T)",
+            ),
+            (
+                "outer_sparse_before_paren",
+                'syntax = "bistro1"; package p; struct S { optional sparse (optional ubits7) foo[..8]; }',
+                "'sparse' is an element modifier",
+            ),
+            (
+                "outer_clamped_before_paren",
+                'syntax = "bistro1"; package p; struct S { clamped (ubits7) foo[..8]; }',
+                "'clamped' is an element modifier",
+            ),
+            (
+                "inner_truncated_in_paren",
+                'syntax = "bistro1"; package p; struct S { (truncated ubits7) foo[..8]; }',
+                "'truncated' applies to the bounded array",
+            ),
+            (
+                "dup_inner_opt",
+                'syntax = "bistro1"; package p; struct S { (optional optional ubits7) foo[..8]; }',
+                "Duplicate element modifier",
+            ),
+            (
+                "paren_scalar_no_array",
+                'syntax = "bistro1"; package p; struct S { (optional ubits7) scalar; }',
+                "requires an array bound",
+            ),
+            (
+                "paren_on_string",
+                'syntax = "bistro1"; package p; struct S { (optional string) s[..8]; }',
+                "not allowed on",
+            ),
+            (
+                "paren_on_bytes",
+                'syntax = "bistro1"; package p; struct S { (optional bytes) b[..8]; }',
+                "not allowed on",
+            ),
+            (
+                "paren_on_ascii",
+                'syntax = "bistro1"; package p; struct S { (clamped ascii) a[..8]; }',
+                "not allowed on",
+            ),
+            (
+                "union_elem_sparse",
+                'syntax = "bistro1"; package p; union U { (optional sparse ubits7) v[..4]; }',
+                "'sparse' modifier is not allowed on union variants",
+            ),
+        ]
+        for label, bad_src, needle in elem_opt_bad_cases:
+            expect_compile_error(label, bad_src, needle)
+
+        # Verify SchemaHash equivalence for flat vs parenthesized sparse/clamped & distinctness for elem_optional
+        sh_flat = tmp / "sh_flat.bistro"
+        sh_paren_same = tmp / "sh_paren_same.bistro"
+        sh_elem_opt = tmp / "sh_elem_opt.bistro"
+        sh_both_opt = tmp / "sh_both_opt.bistro"
+        sh_both_opt_sparse = tmp / "sh_both_opt_sparse.bistro"
+        sh_flat_src = 'syntax = "bistro1"; package sh.test; struct S { optional sparse clamped ubits7 a[..8]; }\n'
+        sh_paren_same_src = 'syntax = "bistro1"; package sh.test; struct S { optional (sparse clamped ubits7) a[..8]; }\n'
+        sh_elem_opt_src = 'syntax = "bistro1"; package sh.test; struct S { (optional clamped ubits7) a[..8]; }\n'
+        sh_both_opt_src = 'syntax = "bistro1"; package sh.test; struct S { optional (optional clamped ubits7) a[..8]; }\n'
+        sh_both_opt_sparse_src = 'syntax = "bistro1"; package sh.test; struct S { optional (optional sparse clamped ubits7) a[..8]; }\n'
+        sh_flat.write_text(sh_flat_src, encoding="utf-8")
+        sh_paren_same.write_text(sh_paren_same_src, encoding="utf-8")
+        sh_elem_opt.write_text(sh_elem_opt_src, encoding="utf-8")
+        sh_both_opt.write_text(sh_both_opt_src, encoding="utf-8")
+        sh_both_opt_sparse.write_text(sh_both_opt_sparse_src, encoding="utf-8")
+
+        h_flat = bistroc.compile_schema(sh_flat).schema_hash
+        h_paren_same = bistroc.compile_schema(sh_paren_same).schema_hash
+        h_elem_opt = bistroc.compile_schema(sh_elem_opt).schema_hash
+        h_both_opt = bistroc.compile_schema(sh_both_opt).schema_hash
+        h_both_opt_sparse = bistroc.compile_schema(sh_both_opt_sparse).schema_hash
+        assert h_flat == h_paren_same
+        assert len({h_flat, h_elem_opt, h_both_opt, h_both_opt_sparse}) == 4
+
+        elem_opt_schema_text = '''\
+syntax = "bistro1";
+package elem.opt;
+
+union NonZeroUnion {
+  Ping;
+  uint16 code;
+}
+
+struct SingleSparseOpt {
+  (optional sparse ubits7) items[..8];
+}
+
+union ArrayVariantUnion {
+  Idle;
+  (optional ubits7) opt_elems[..4];
+  optional (optional uint16) opt_arr_opt_elems[..4];
+  (optional NonZeroUnion) fixed_opt_u[2];
+}
+
+message ElemOptPacket {
+  (optional ubits7) b_opt[..8];
+  (optional sparse ubits7) b_opt_sparse[..8];
+  optional (optional ubits7) opt_b_opt[..8];
+  optional truncated (optional sparse clamped ubits7) full_combo[..4];
+  (optional NonZeroUnion) fixed_opt_union[3];
+  optional (optional double) opt_fixed_f64[2];
+  (optional int<10, 20>) fixed_nonzero_int[2];
+  ArrayVariantUnion avu;
+}
+'''
+        eo_schema = tmp / "elem_opt.bistro"
+        eo_schema.write_text(elem_opt_schema_text, encoding="utf-8")
+        eo_cpp = tmp / "eo_cpp"
+        eo_py = tmp / "eo_py"
+        eo_cs = tmp / "eo_cs"
+        eo_js = tmp / "eo_js"
+        eo_args = [str(eo_schema), "--cpp-out", str(eo_cpp), "--python-out", str(eo_py)]
+        if args.dotnet:
+            eo_args += ["--csharp-out", str(eo_cs)]
+        if args.node:
+            eo_args += ["--js-out", str(eo_js)]
+        assert bistroc.main(eo_args) == 0
+
+        sys.path.insert(0, str(eo_py))
+        import elem_opt_bistro as eo_mod
+
+        # Exact bit-level check: SingleSparseOpt([None, 0, 42])
+        # len=3 (4b: 0b0011) | None (1b: 0) | Some(0) (2b: 1,0) | Some(42) (9b: 1,1,0x2A) = 16 bits = [0xA3, 0x55]
+        sso_wire = eo_mod.SingleSparseOpt(items=[None, 0, 42]).encode()
+        assert sso_wire == bytes([0xA3, 0x55]), f"Expected [0xA3, 0x55], got {list(sso_wire)}"
+        assert eo_mod.SingleSparseOpt.decode(sso_wire)[0].items == [None, 0, 42]
+
+        # Vector A: all-zero ElemOptPacket (tests Mode 1 masking of fixed (optional NonZeroUnion)[3] & (optional int<10,20>)[2])
+        eop_zero = eo_mod.ElemOptPacket()
+        eop_zero_wire = eop_zero.encode()
+        assert len(eop_zero_wire) == 2  # 1 (mode=1) + 4 (mask=0) + 3 (inline opt=0) + 2 (avu=Idle) = 10 bits = 2 bytes
+        assert eo_mod.ElemOptPacket.decode(eop_zero_wire) == (eop_zero, 2)
+
+        # Vector B: populated combo (None vs Some(0) vs Some(non-zero), outer Some([]) vs None, truncated+clamped+sparse+optional, 8B double alignment)
+        eop_raw = eo_mod.ElemOptPacket(
+            b_opt=[None, 0, 127],
+            b_opt_sparse=[None, 0, 42],
+            opt_b_opt=[],
+            full_combo=[None, -5, 0, 200, 99],  # truncates to 4 items -> [None, 0, 0, 127]
+            fixed_opt_union=[None, eo_mod.NonZeroUnion.make_Ping(), eo_mod.NonZeroUnion.make_code(0x1234)],
+            opt_fixed_f64=[None, 3.25],
+            fixed_nonzero_int=[15, None],
+            avu=eo_mod.ArrayVariantUnion.make_opt_arr_opt_elems([None, 500]),
+        )
+        eop_canon = eo_mod.ElemOptPacket(
+            b_opt=[None, 0, 127],
+            b_opt_sparse=[None, 0, 42],
+            opt_b_opt=[],
+            full_combo=[None, 0, 0, 127],
+            fixed_opt_union=[None, eo_mod.NonZeroUnion.make_Ping(), eo_mod.NonZeroUnion.make_code(0x1234)],
+            opt_fixed_f64=[None, 3.25],
+            fixed_nonzero_int=[15, None],
+            avu=eo_mod.ArrayVariantUnion.make_opt_arr_opt_elems([None, 500]),
+        )
+        eop_pop_wire = eop_raw.encode()
+        assert eop_pop_wire == eop_canon.encode()
+        assert eo_mod.ElemOptPacket.decode(eop_pop_wire) == (eop_canon, len(eop_pop_wire))
+
+        # Vector C: Mode 1 sparse message where b_opt=[None] (non-empty bounded array of None -> len-1=0!) and avu=fixed_opt_u
+        eop_sparse = eo_mod.ElemOptPacket(
+            b_opt=[None],
+            avu=eo_mod.ArrayVariantUnion.make_fixed_opt_u([eo_mod.NonZeroUnion.make_Ping(), None]),
+        )
+        eop_sparse_wire = eop_sparse.encode()
+        assert eo_mod.ElemOptPacket.decode(eop_sparse_wire) == (eop_sparse, len(eop_sparse_wire))
+
+        # C++23 verification at -O2 (including 8-byte aligned optional<array<optional<double>, 2>> stride & flag offset!)
+        eo_cpp_src = tmp / "check_elem_opt.cpp"
+        eo_cpp_exe = tmp / "check_elem_opt"
+        eo_cpp_src.write_text(f'''\
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <span>
+#include "elem_opt.bistro.hpp"
+
+int main()
+{{
+	using namespace elem::opt;
+	static_assert( kSchemaHash == 0x{eo_mod.SCHEMA_HASH:08X}u );
+
+	// 1. SingleSparseOpt([None, 0, 42]) == [0xA3, 0x55]
+	{{
+		constexpr std::array<uint8_t, 2> exp_sso{{ 0xA3u, 0x55u }};
+		SingleSparseOpt tx{{}};
+		static_cast<void>( tx.items.push_back( std::nullopt ) );
+		static_cast<void>( tx.items.push_back( uint8_t{{ 0 }} ) );
+		static_cast<void>( tx.items.push_back( uint8_t{{ 42 }} ) );
+		std::array<uint8_t, bistro::traits<SingleSparseOpt>::max_bytes> wire{{}};
+		const auto w = bistro::encode( tx, wire );
+		if ( !w || *w != 2 || !std::equal( exp_sso.begin(), exp_sso.end(), wire.begin() ) ) return 1;
+		SingleSparseOpt rx{{}};
+		const auto r = bistro::decode( exp_sso, rx );
+		if ( !r || *r != 2 || !( rx == tx ) ) return 2;
+	}}
+
+	// 2. Vector A: all-zero ElemOptPacket
+	{{
+		constexpr std::array<uint8_t, {len(eop_zero_wire)}> exp_zero{{ {hex_array(eop_zero_wire)} }};
+		const ElemOptPacket tx{{}};
+		std::array<uint8_t, bistro::traits<ElemOptPacket>::max_bytes> wire{{}};
+		const auto w = bistro::encode( tx, wire );
+		if ( !w || *w != exp_zero.size() || !std::equal( exp_zero.begin(), exp_zero.end(), wire.begin() ) ) return 3;
+		ElemOptPacket rx{{}};
+		rx.opt_b_opt.emplace(); // pre-dirty rx to prove decode clears non-zero state in Mode 1!
+		rx.fixed_opt_union[1] = NonZeroUnion::make_Ping();
+		rx.fixed_nonzero_int[0] = uint8_t{{ 17 }};
+		const auto r = bistro::decode( exp_zero, rx );
+		if ( !r || *r != exp_zero.size() || !( rx == tx ) ) return 4;
+	}}
+
+	// 3. Vector B: populated combo (including assign_truncated + clamped 200->127 + 8B aligned double)
+	{{
+		constexpr std::array<uint8_t, {len(eop_pop_wire)}> exp_pop{{ {hex_array(eop_pop_wire)} }};
+		ElemOptPacket tx{{}};
+		static_cast<void>( tx.b_opt.push_back( std::nullopt ) );
+		static_cast<void>( tx.b_opt.push_back( uint8_t{{ 0 }} ) );
+		static_cast<void>( tx.b_opt.push_back( uint8_t{{ 127 }} ) );
+		static_cast<void>( tx.b_opt_sparse.push_back( std::nullopt ) );
+		static_cast<void>( tx.b_opt_sparse.push_back( uint8_t{{ 0 }} ) );
+		static_cast<void>( tx.b_opt_sparse.push_back( uint8_t{{ 42 }} ) );
+		tx.opt_b_opt.emplace(); // Some(empty repeated)
+		const std::array<bistro::optional<uint8_t>, 5> raw_combo{{
+			std::nullopt, uint8_t{{ 0 }}, uint8_t{{ 0 }}, uint8_t{{ 200 }}, uint8_t{{ 99 }}
+		}};
+		tx.full_combo.emplace().assign_truncated( raw_combo );
+		tx.fixed_opt_union[0] = std::nullopt;
+		tx.fixed_opt_union[1] = NonZeroUnion::make_Ping();
+		tx.fixed_opt_union[2] = NonZeroUnion::make_code( 0x1234u );
+		tx.opt_fixed_f64 = std::array<bistro::optional<double>, 2>{{ std::nullopt, 3.25 }};
+		tx.fixed_nonzero_int = {{ uint8_t{{ 15 }}, std::nullopt }};
+		bistro::repeated<bistro::optional<uint16_t>, 4> u_items{{}};
+		static_cast<void>( u_items.push_back( std::nullopt ) );
+		static_cast<void>( u_items.push_back( uint16_t{{ 500 }} ) );
+		tx.avu = ArrayVariantUnion::make_opt_arr_opt_elems( bistro::optional<bistro::repeated<bistro::optional<uint16_t>, 4>>{{ u_items }} );
+
+		std::array<uint8_t, bistro::traits<ElemOptPacket>::max_bytes> wire{{}};
+		const auto w = bistro::encode( tx, wire );
+		if ( !w || *w != exp_pop.size() || !std::equal( exp_pop.begin(), exp_pop.end(), wire.begin() ) ) return 5;
+		ElemOptPacket rx{{}};
+		const auto r = bistro::decode( exp_pop, rx );
+		if ( !r || *r != exp_pop.size() ) return 6;
+		if ( !rx.full_combo || rx.full_combo->size() != 4 || ( *rx.full_combo )[0].has_value() || *( *rx.full_combo )[3] != 127u ) return 7;
+		if ( !rx.opt_fixed_f64 || ( *rx.opt_fixed_f64 )[0].has_value() || *( *rx.opt_fixed_f64 )[1] != 3.25 ) return 8;
+	}}
+
+	// 4. Vector C: Mode 1 b_opt=[None] (len-1 = 0) + union fixed_opt_u
+	{{
+		constexpr std::array<uint8_t, {len(eop_sparse_wire)}> exp_sp{{ {hex_array(eop_sparse_wire)} }};
+		ElemOptPacket tx{{}};
+		static_cast<void>( tx.b_opt.push_back( std::nullopt ) );
+		tx.avu = ArrayVariantUnion::make_fixed_opt_u( std::array<bistro::optional<NonZeroUnion>, 2>{{
+			NonZeroUnion::make_Ping(), std::nullopt
+		}} );
+		std::array<uint8_t, bistro::traits<ElemOptPacket>::max_bytes> wire{{}};
+		const auto w = bistro::encode( tx, wire );
+		if ( !w || *w != exp_sp.size() || !std::equal( exp_sp.begin(), exp_sp.end(), wire.begin() ) ) return 9;
+		ElemOptPacket rx{{}};
+		const auto r = bistro::decode( exp_sp, rx );
+		if ( !r || *r != exp_sp.size() || !( rx == tx ) ) return 10;
+	}}
+
+	return 0;
+}}
+''', encoding="utf-8")
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-O2", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror", "-Wsign-conversion",
+             f"-I{repo / 'src'}", f"-I{eo_cpp}", str(eo_cpp_src), "-o", str(eo_cpp_exe)],
+            check=True,
+        )
+        subprocess.run([str(eo_cpp_exe)], check=True)
+        eo_cpp_san = tmp / "check_elem_opt_san"
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror", "-Wsign-conversion",
+             f"-I{repo / 'src'}", f"-I{eo_cpp}", str(eo_cpp_src), "-o", str(eo_cpp_san)],
+            check=True,
+        )
+        subprocess.run([str(eo_cpp_san)], check=True)
+
+        # C# verification (wire parity + overlapped union with Nullable/InlineArray + 0 heap allocations!)
+        if args.dotnet:
+            cs_eo_dir = tmp / "cs_eo_proj"
+            cs_eo_dir.mkdir(parents=True, exist_ok=True)
+            for g in eo_cs.glob("*.cs"):
+                shutil.copy2(g, cs_eo_dir / g.name)
+            (cs_eo_dir / "CsElemOpt.csproj").write_text(f'''\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <BistroTargetFramework>{tfm}</BistroTargetFramework>
+    <TargetFramework>$(BistroTargetFramework)</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="{repo / 'src' / 'Bistro.NET' / 'Bistro.NET.csproj'}" />
+  </ItemGroup>
+</Project>
+''', encoding="utf-8")
+            (cs_eo_dir / "Program.cs").write_text(f'''\
+using System;
+using Bistro;
+using Elem.Opt;
+
+internal static class Program
+{{
+    static int Main()
+    {{
+        uint sh = BistroSchema.SchemaHash;
+        if (sh != 0x{eo_mod.SCHEMA_HASH:08X}u) return 1;
+        Span<byte> buf = stackalloc byte[256];
+
+        // 1. SingleSparseOpt([null, 0, 42]) == [0xA3, 0x55]
+        ReadOnlySpan<byte> expSso = new byte[] {{ 0xA3, 0x55 }};
+        var sso = default(SingleSparseOpt);
+        sso.Items.TryAdd(null);
+        sso.Items.TryAdd(0);
+        sso.Items.TryAdd(42);
+        if (sso.Encode(buf, out int n) != BistroError.Ok || !buf[..n].SequenceEqual(expSso)) return 2;
+        if (SingleSparseOpt.Decode(expSso, out var ssoRx, out int nr) != BistroError.Ok || nr != 2 || ssoRx != sso) return 3;
+
+        // 2. Vector A: all-zero ElemOptPacket
+        ReadOnlySpan<byte> expZero = new byte[] {{ {hex_array_cs(eop_zero_wire)} }};
+        var zeroTx = default(ElemOptPacket);
+        if (zeroTx.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expZero)) return 4;
+        if (ElemOptPacket.Decode(expZero, out var zeroRx, out nr) != BistroError.Ok || nr != expZero.Length || zeroRx != zeroTx) return 5;
+
+        // 3. Vector B: populated combo
+        ReadOnlySpan<byte> expPop = new byte[] {{ {hex_array_cs(eop_pop_wire)} }};
+        var popTx = default(ElemOptPacket);
+        popTx.BOpt.TrySet(new byte?[] {{ null, 0, 127 }});
+        popTx.BOptSparse.TrySet(new byte?[] {{ null, 0, 42 }});
+        popTx.OptBOpt = default(BistroRepeated<byte?, ElemOptPacket.OptBOptBuf>);
+        var combo = default(BistroRepeated<byte?, ElemOptPacket.FullComboBuf>);
+        combo.SetTruncated(new byte?[] {{ null, 0, 0, 200, 99 }});
+        popTx.FullCombo = combo;
+        popTx.FixedOptUnion[0] = null;
+        popTx.FixedOptUnion[1] = NonZeroUnion.FromPing();
+        popTx.FixedOptUnion[2] = NonZeroUnion.FromCode(0x1234);
+        var f64Buf = default(ElemOptPacket.OptFixedF64Buf);
+        f64Buf[0] = null;
+        f64Buf[1] = 3.25;
+        popTx.OptFixedF64 = f64Buf;
+        popTx.FixedNonzeroInt[0] = 15;
+        popTx.FixedNonzeroInt[1] = null;
+        var avuArr = default(BistroRepeated<ushort?, ArrayVariantUnion.OptArrOptElemsBuf>);
+        avuArr.TryAdd(null);
+        avuArr.TryAdd(500);
+        popTx.Avu = ArrayVariantUnion.FromOptArrOptElems(avuArr);
+
+        if (popTx.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expPop)) return 6;
+        if (ElemOptPacket.Decode(expPop, out var popRx, out nr) != BistroError.Ok || nr != expPop.Length) return 7;
+        if (!popRx.FullCombo.HasValue || popRx.FullCombo.GetValueOrDefault().Count != 4 || popRx.FullCombo.GetValueOrDefault()[3] != 127) return 8;
+        if (!popRx.OptFixedF64.HasValue || popRx.OptFixedF64.GetValueOrDefault()[0] != null || popRx.OptFixedF64.GetValueOrDefault()[1] != 3.25) return 9;
+
+        // 4. Vector C + 0-heap-allocation check
+        ReadOnlySpan<byte> expSp = new byte[] {{ {hex_array_cs(eop_sparse_wire)} }};
+        var spTx = default(ElemOptPacket);
+        spTx.BOpt.TryAdd(null);
+        var fixedU = default(ArrayVariantUnion.FixedOptUBuf);
+        fixedU[0] = NonZeroUnion.FromPing();
+        fixedU[1] = null;
+        spTx.Avu = ArrayVariantUnion.FromFixedOptU(fixedU);
+        // Warmup JIT
+        if (spTx.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expSp)) return 10;
+        if (ElemOptPacket.Decode(expSp, out var spRx, out nr) != BistroError.Ok || nr != expSp.Length || spRx != spTx) return 11;
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 64; i++)
+        {{
+            if (spTx.Encode(buf, out n) != BistroError.Ok) return 12;
+            if (ElemOptPacket.Decode(buf[..n], out spRx, out nr) != BistroError.Ok) return 13;
+            if (spRx != spTx) return 14;
+        }}
+        long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (alloc != 0)
+        {{
+            Console.Error.WriteLine($"Unexpected heap allocation: {{alloc}} bytes");
+            return 15;
+        }}
+        return 0;
+    }}
+}}
+''', encoding="utf-8")
+            eo_build_cmd = [
+                args.dotnet, "build", str(cs_eo_dir / "CsElemOpt.csproj"),
+                "-c", "Release",
+                f"-p:BistroTargetFramework={tfm}",
+                "-p:UseAppHost=false",
+                "-p:NuGetAudit=false",
+                f"-p:CustomAfterMicrosoftCommonTargets={offline_targets}",
+            ]
+            packs_dir = Path("/usr/share/dotnet/packs")
+            if packs_dir.is_dir():
+                eo_build_cmd.append(f"-p:RestoreSources={packs_dir}")
+            subprocess.run(eo_build_cmd, check=True, env=env)
+            subprocess.run(
+                [args.dotnet, str(cs_eo_dir / "bin" / "Release" / tfm / "CsElemOpt.dll")],
+                check=True,
+                env=env,
+            )
+
+        # JS ESM + Playground verification for parenthesized element types & element-level optional arrays
+        if args.node:
+            (eo_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_eo_test = eo_js / "check_elem_opt.mjs"
+            js_eo_test.write_text(f'''\
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import {{
+  SCHEMA_HASH, NonZeroUnion, SingleSparseOpt, ArrayVariantUnion, ElemOptPacket,
+}} from "./elem_opt.bistro.js";
+
+assert.equal(SCHEMA_HASH, 0x{eo_mod.SCHEMA_HASH:08X});
+
+const expSso = [0xA3, 0x55];
+assert.deepEqual([...new SingleSparseOpt({{ items: [null, 0, 42] }}).encode()], expSso);
+assert.deepEqual(SingleSparseOpt.decode(new Uint8Array(expSso)).value.items, [null, 0, 42]);
+
+const expZero = [{hex_array_js(eop_zero_wire)}];
+const jsZero = new ElemOptPacket();
+assert.deepEqual([...jsZero.encode()], expZero);
+assert.deepEqual(ElemOptPacket.decode(new Uint8Array(expZero)).value, jsZero);
+
+const expPop = [{hex_array_js(eop_pop_wire)}];
+const jsPop = new ElemOptPacket({{
+  b_opt: [null, 0, 127],
+  b_opt_sparse: [null, 0, 42],
+  opt_b_opt: [],
+  full_combo: [null, -5, 0, 200, 99],
+  fixed_opt_union: [null, NonZeroUnion.make_Ping(), NonZeroUnion.make_code(0x1234)],
+  opt_fixed_f64: [null, 3.25],
+  fixed_nonzero_int: [15, null],
+  avu: ArrayVariantUnion.make_opt_arr_opt_elems([null, 500]),
+}});
+assert.deepEqual([...jsPop.encode()], expPop);
+const jsPopRx = ElemOptPacket.decode(new Uint8Array(expPop)).value;
+assert.deepEqual(jsPopRx.full_combo, [null, 0, 0, 127]);
+assert.deepEqual(jsPopRx.opt_fixed_f64, [null, 3.25]);
+assert.deepEqual(jsPopRx.avu, ArrayVariantUnion.make_opt_arr_opt_elems([null, 500]));
+
+const expSp = [{hex_array_js(eop_sparse_wire)}];
+const jsSp = new ElemOptPacket({{
+  b_opt: [null],
+  avu: ArrayVariantUnion.make_fixed_opt_u([NonZeroUnion.make_Ping(), null]),
+}});
+assert.deepEqual([...jsSp.encode()], expSp);
+assert.deepEqual(ElemOptPacket.decode(new Uint8Array(expSp)).value, jsSp);
+
+// Playground compiler, SchemaHash, starter sample generator, serializer, and decoder verification
+const html = fs.readFileSync({str(repo / 'tools' / 'playground.html')!r}, "utf8");
+const scriptMatch = /<script>([\\s\\S]*?)<\\/script>/.exec(html);
+assert.ok(scriptMatch);
+function makeDummyEl() {{
+  return {{
+    value: "", textContent: "", innerHTML: "", title: "", disabled: false,
+    scrollTop: 0, scrollLeft: 0, dataset: {{}}, style: {{ setProperty() {{}} }},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+    addEventListener() {{}}, appendChild() {{}}, append() {{}},
+    querySelectorAll() {{ return []; }}, closest() {{ return null; }},
+    get firstElementChild() {{ if (!this._fc) this._fc = {{ innerHTML: "" }}; return this._fc; }},
+  }};
+}}
+const elCache = new Map();
+const ctx = vm.createContext({{
+  console, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, DataView, BigInt, Math,
+  Number, String, Boolean, Object, Array, Map, Set, Error, SyntaxError, TypeError,
+  RangeError, RegExp, JSON, parseInt, setTimeout: () => 0, clearTimeout: () => {{}},
+  navigator: {{ clipboard: {{ writeText() {{}} }} }},
+  window: {{ addEventListener() {{}}, matchMedia: () => ({{ matches: false }}) }},
+  document: {{
+    documentElement: {{ setAttribute() {{}} }}, body: {{ style: {{}} }},
+    getElementById(id) {{ if (!elCache.has(id)) elCache.set(id, makeDummyEl()); return elCache.get(id); }},
+    createElement() {{ return makeDummyEl(); }}, querySelectorAll() {{ return []; }},
+  }},
+}});
+vm.runInContext(
+  scriptMatch[1] + "\\nglobalThis.__pg = {{ compileBistroSchema, serializeAnnotated, decodeAnnotated, state, els, compileAndRun }};",
+  ctx,
+);
+const pg = ctx.__pg;
+
+// Negative compiler cases in Playground
+const badCases = {[[src, needle] for _, src, needle in elem_opt_bad_cases]!r};
+for (const [badSrc, needle] of badCases) {{
+  assert.throws(
+    () => pg.compileBistroSchema(badSrc),
+    (e) => e.message.includes(needle),
+    `Playground did not reject ${{badSrc}} with ${{needle}}`,
+  );
+}}
+
+// SchemaHash parity between bistroc.py and Playground
+assert.equal(pg.compileBistroSchema({sh_flat_src!r}).schemaHash, {h_flat});
+assert.equal(pg.compileBistroSchema({sh_paren_same_src!r}).schemaHash, {h_paren_same});
+assert.equal(pg.compileBistroSchema({sh_elem_opt_src!r}).schemaHash, {h_elem_opt});
+assert.equal(pg.compileBistroSchema({sh_both_opt_src!r}).schemaHash, {h_both_opt});
+assert.equal(pg.compileBistroSchema({sh_both_opt_sparse_src!r}).schemaHash, {h_both_opt_sparse});
+
+const pgEo = pg.compileBistroSchema({elem_opt_schema_text!r});
+assert.equal(pgEo.schemaHash, 0x{eo_mod.SCHEMA_HASH:08X});
+
+const pgSso = pgEo.types.get("elem.opt.SingleSparseOpt");
+const pgEop = pgEo.types.get("elem.opt.ElemOptPacket");
+assert.deepEqual([...pg.serializeAnnotated(pgSso, {{ items: [null, 0, 42] }}).wireBytes], expSso);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(pg.decodeAnnotated(pgSso, new Uint8Array(expSso)).decodedValue.items)),
+  [null, 0, 42],
+);
+
+assert.deepEqual([...pg.serializeAnnotated(pgEop, {{}}).wireBytes], expZero);
+const pgPopEnc = pg.serializeAnnotated(pgEop, {{
+  b_opt: [null, 0, 127],
+  b_opt_sparse: [null, 0, 42],
+  opt_b_opt: [],
+  full_combo: [null, -5, 0, 200, 99],
+  fixed_opt_union: [null, "Ping", {{ code: 0x1234 }}],
+  opt_fixed_f64: [null, 3.25],
+  fixed_nonzero_int: [15, null],
+  avu: {{ opt_arr_opt_elems: [null, 500] }},
+}});
+assert.deepEqual([...pgPopEnc.wireBytes], expPop);
+const pgPopDec = JSON.parse(JSON.stringify(pg.decodeAnnotated(pgEop, pgPopEnc.wireBytes).decodedValue));
+assert.deepEqual(pgPopDec.full_combo, [null, 0, 0, 127]);
+assert.deepEqual(pgPopDec.opt_fixed_f64, [null, 3.25]);
+assert.deepEqual(pgPopDec.avu, {{ opt_arr_opt_elems: [null, 500] }});
+
+// Verify Playground starter sample generator runs cleanly on ElemOptPacket
+pg.els.schemaInput.value = {elem_opt_schema_text!r};
+pg.state.jsByType.clear();
+pg.state.rootTypeName = "";
+pg.compileAndRun();
+assert.equal(pg.els.schemaError.textContent, "");
+assert.equal(pg.els.payloadError.textContent, "");
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_eo_test)], check=True)
+
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

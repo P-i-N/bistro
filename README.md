@@ -48,7 +48,7 @@ BISTRO uses a Protobuf-inspired schema syntax, but trades wire-level schema evol
 | **Alignment & framing** | Byte-aligned; every populated field pays at least a 1-byte tag + payload (plus length prefixes on nested messages). | **Bit-packed LSB-first stream** (`MaxBytes <= 254`) with zero alignment padding; fits single-block COBS (`<= 256` B framed) or a 1-byte length header. |
 | **Zero omission** | Per-field tags omit zero scalars; nested messages pay length prefixes. | Explicit **`struct`** (0 header bits, `<= 32` fields) vs. **`message`** (1-bit header + `<= 32`-bit mask choosing full Mode `0` or masked Mode `1` only when strictly shorter), plus **`sparse`** 1-bit zero flags. |
 | **Numeric & text types** | Byte-oriented (`int32`/`64`, `float`, `double`); LEB128 varints (up to 10 B for 64-bit). | Fixed bit-widths (`ubits1..64`, `sbits2..64`), bounded integers (`int<min, max>`), quantized floats (`qnorm2..24<min, max>`, `fixed<min, max, step>`), bitmask `flags`, `float16`, **Bounded LEB128** (`uint16`: 8/16/18b, `uint32`: 8..36b, `uint64`: 8..72b), UTF-8 `string`, and 7-bit printable `ascii` (with `[N]`/`[..Max]` sized in UTF-8 bytes). |
-| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A`, and field modifiers `optional`, `sparse`, `clamped`, `truncated` (`MaxBits <= 2032`). |
+| **Bounds & modifiers** | Unbounded in `.proto` (needs external `.options` sidecar for embedded capacities). | Named `const` bounds, C-style fixed (`T items[N]`) and bounded (`T items[..Max]`) lengths (`1..254`), `reserved N` / `align A`, field modifiers `optional`, `sparse`, `clamped`, `truncated`, and parenthesized element modifiers (`(optional T) items[..Max]`, `optional (optional sparse T) items[..Max]`, `MaxBits <= 2032`). |
 | **Sum types** | `oneof` (always nullable, shares parent tag space). | Named **`union`** (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants; wrap in `optional` for nullable semantics. |
 | **Validation** | Permissive on unknown enums, non-canonical varints, and out-of-range values. | **Strict validation with permissive Mode 1/`sparse` decode:** rejects out-of-range values on encode (or applies `clamped`/`truncated`) and rejects non-zero padding/reserved/align bits, invalid enums/flags/tags/lengths/UTF-8, and overlong LEB128 on decode. |
 
@@ -147,6 +147,9 @@ optional T (1-bit field presence flag):
 sparse T / sparse T[..Max] (1-bit per-element zero flag):
   scalar T zero:     [ 0 ]     scalar T non-zero:  [ 1 ][ encoded T ]
   array element i=0: [ 0 ]     element i != 0:     [ 1 ][ encoded elem_i ]
+
+(optional T)[..Max] / optional (optional sparse T)[..Max] (per-element presence & sparse zero):
+  elem None:         [ 0 ]     elem Some(0):       [ 1 ][ 0 ]     elem Some(x!=0): [ 1 ][ 1 ][ encoded x ]
 
 Bounded array ubits4 rssi_hist[..16] (17 possible lengths 0..16):
   Mode 0 / struct / optional:       [ len   (5b: 0..16) ][ e0 (4b) ] ... [ eN-1 ]

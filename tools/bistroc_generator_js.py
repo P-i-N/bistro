@@ -1140,6 +1140,8 @@ def _field_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], im
     if t.array_kind == "bounded":
         return "[]"
     if t.array_kind == "fixed":
+        if t.elem_optional:
+            return f"Array({t.array_size}).fill(null)"
         bd = _base_default_js(t, sf, fbd, imp_alias)
         return f"Array.from({{ length: {t.array_size} }}, () => {bd})"
     return _base_default_js(t, sf, fbd, imp_alias)
@@ -1225,7 +1227,8 @@ def _is_zero_field_js(t: TypeRef, expr: str) -> str:
     if t.array_kind == "bounded":
         return f"(Array.isArray({expr}) && {expr}.length === 0)"
     if t.array_kind == "fixed":
-        return f"(Array.isArray({expr}) && {expr}.length === {t.array_size} && {expr}.every((_e) => {_is_zero_base_js(t, '_e')}))"
+        ez = "(_e === null || _e === undefined)" if t.elem_optional else _is_zero_base_js(t, "_e")
+        return f"(Array.isArray({expr}) && {expr}.length === {t.array_size} && {expr}.every((_e) => {ez}))"
     return _is_zero_base_js(t, expr)
 
 
@@ -1287,6 +1290,13 @@ def _measure_base_js(t: TypeRef, expr: str, bit_pos_var: str) -> str:
 
 
 def _emit_measure_elem_js(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}{pos_var} += 1;")
+        lines.append(f"{ind}if ({expr} !== null && {expr} !== undefined) {{")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_measure_elem_js(inner, expr, lines, ind + "  ", pos_var)
+        lines.append(f"{ind}}}")
+        return
     if t.sparse:
         lines.append(f"{ind}{pos_var} += 1;")
         lines.append(f"{ind}if (!({_is_zero_base_js(t, expr)})) {{ {pos_var} += {_measure_base_js(t, expr, pos_var)}; }}")
@@ -1405,6 +1415,15 @@ def _write_base_js(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
 def _emit_write_elem_js(
     t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str], lines: list[str], ind: str
 ) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}if ({expr} === null || {expr} === undefined) {{")
+        lines.append(f"{ind}  w.writeBits(0, 1);")
+        lines.append(f"{ind}}} else {{")
+        lines.append(f"{ind}  w.writeBits(1, 1);")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_write_elem_js(inner, expr, sf, fbd, imp_alias, lines, ind + "  ")
+        lines.append(f"{ind}}}")
+        return
     if t.sparse:
         lines.append(f"{ind}if ({_is_zero_base_js(t, expr)}) {{")
         lines.append(f"{ind}  w.writeBits(0, 1);")
@@ -1544,9 +1563,10 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
 
 def _read_elem_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_alias: dict[Path, str]) -> str:
     base_e = _read_base_js(t, sf, fbd, imp_alias)
-    if t.sparse:
-        return f"(r.readBits(1) !== 0 ? {base_e} : {_base_default_js(t, sf, fbd, imp_alias)})"
-    return base_e
+    inner_e = f"(r.readBits(1) !== 0 ? {base_e} : {_base_default_js(t, sf, fbd, imp_alias)})" if t.sparse else base_e
+    if t.elem_optional:
+        return f"(r.readBits(1) !== 0 ? {inner_e} : null)"
+    return inner_e
 
 
 def _emit_read_field_js(

@@ -423,7 +423,7 @@ struct bit_reader
 			_acc >>= rem;
 			_acc_bits = static_cast<uint8_t>( _acc_bits - rem );
 		}
-		_byte_pos -= ( _acc_bits >> 3u );
+		_byte_pos -= static_cast<size_t>( _acc_bits ) >> 3u;
 		_acc = 0;
 		_acc_bits = 0;
 		return _byte_pos;

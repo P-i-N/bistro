@@ -83,9 +83,11 @@ class TypeRef:
     array_kind: Literal["none", "fixed", "bounded"] = "none"
     array_size: int | None = None
     optional: bool = False
+    elem_optional: bool = False
     sparse: bool = False
     clamped: bool = False
     truncated: bool = False
+    parenthesized_elem: bool = False
     loc: SourceLoc | None = None
     resolved: Decl | None = None  # populated during semantic pass for named types
     array_bound_ref: str | None = None
@@ -468,6 +470,8 @@ def type_max_bits(t: TypeRef) -> int:
     elem = base_max_bits(t)
     if t.sparse:
         elem += 1
+    if t.elem_optional:
+        elem += 1
     if t.array_kind == "fixed":
         assert t.array_size is not None
         bits = t.array_size * elem
@@ -518,7 +522,7 @@ def type_zero_bits(t: TypeRef) -> int:
         return 1
     if t.array_kind == "bounded":
         return t.length_bits(False)
-    elem = 1 if t.sparse else base_zero_bits(t)
+    elem = 1 if (t.elem_optional or t.sparse) else base_zero_bits(t)
     if t.array_kind == "fixed":
         assert t.array_size is not None
         return t.array_size * elem
@@ -561,7 +565,7 @@ def format_field_comment(f: Field) -> str:
         parts.append("8b/byte UTF-8")
     else:
         max_b = type_max_bits(t)
-        if t.array_kind == "none" and not t.optional and not t.sparse:
+        if t.array_kind == "none" and not t.optional and not t.elem_optional and not t.sparse:
             parts.append(f"{max_b}b")
         else:
             parts.append(f"max {max_b}b")
@@ -569,7 +573,17 @@ def format_field_comment(f: Field) -> str:
         parts.append(f"[{t.array_size}]")
     elif t.array_kind == "bounded":
         parts.append(f"[..{t.array_size}] ({t.length_bits(False)}b len, max {type_max_bits(t)}b)")
-    mods = [m for m, on in (("optional", t.optional), ("sparse", t.sparse), ("clamped", t.clamped), ("truncated", t.truncated)) if on]
+    mods = [
+        m
+        for m, on in (
+            ("optional", t.optional),
+            ("elem optional", t.elem_optional),
+            ("sparse", t.sparse),
+            ("clamped", t.clamped),
+            ("truncated", t.truncated),
+        )
+        if on
+    ]
     if mods:
         parts.append(", ".join(mods))
     if f.maskable:
@@ -646,7 +660,7 @@ def tokenize(text: str, path: Path) -> list[Token]:
             tokens.append(Token("DOTDOT", "..", SourceLoc(path, line, col)))
             i += 2
             col += 2
-        elif ch in ";.:={}[]-<>,":
+        elif ch in ";.:={}[]-<>(),":
             tokens.append(Token(ch, ch, SourceLoc(path, line, col)))
             i += 1
             col += 1
@@ -935,9 +949,6 @@ class Parser:
     def parse_type(self, allow_sparse: bool = True) -> TypeRef:
         mods: set[str] = set()
         loc = self.peek().loc
-        valid_mods = {"optional", "clamped", "truncated"}
-        if allow_sparse:
-            valid_mods.add("sparse")
 
         while (
             self.peek().kind == "IDENT"
@@ -948,11 +959,47 @@ class Parser:
             if m_tok.value == "sparse" and not allow_sparse:
                 raise BistroError("'sparse' modifier is not allowed on union variants", m_tok.loc)
             if m_tok.value in mods:
-                raise BistroError(f"Duplicate modifier {m_tok.value!r}", m_tok.loc)
+                hint = (
+                    " (use 'optional (optional T) name[..Max];' for an optional array of optional elements)"
+                    if m_tok.value == "optional"
+                    else ""
+                )
+                raise BistroError(f"Duplicate modifier {m_tok.value!r}{hint}", m_tok.loc)
             mods.add(m_tok.value)
 
+        parenthesized = False
+        elem_mods: set[str] = set()
+        if self.peek().kind == "(":
+            paren_tok = self.advance()
+            parenthesized = True
+            if not mods:
+                loc = paren_tok.loc
+            if "sparse" in mods:
+                raise BistroError(
+                    "'sparse' is an element modifier; place it inside '(...)' (e.g. 'optional (optional sparse T) name[..Max];')",
+                    paren_tok.loc,
+                )
+            if "clamped" in mods:
+                raise BistroError("'clamped' is an element modifier; place it inside '(...)'", paren_tok.loc)
+            while (
+                self.peek().kind == "IDENT"
+                and self.peek().value in {"optional", "sparse", "clamped", "truncated"}
+                and self.peek(1).kind != "."
+            ):
+                em_tok = self.advance()
+                if em_tok.value == "truncated":
+                    raise BistroError(
+                        "'truncated' applies to the bounded array '[..Max]'; place it before '(...)'",
+                        em_tok.loc,
+                    )
+                if em_tok.value == "sparse" and not allow_sparse:
+                    raise BistroError("'sparse' modifier is not allowed on union variants", em_tok.loc)
+                if em_tok.value in elem_mods:
+                    raise BistroError(f"Duplicate element modifier {em_tok.value!r}", em_tok.loc)
+                elem_mods.add(em_tok.value)
+
         base, base_loc = self.parse_qual_ident()
-        if not mods:
+        if not mods and not parenthesized:
             loc = base_loc
         if PRIMITIVE_FIXED_LEADZERO_RE.match(base) or QNORM_LEADZERO_RE.match(base):
             raise BistroError(f"Invalid leading zero in bit-width type {base!r}", base_loc)
@@ -960,9 +1007,11 @@ class Parser:
         t = TypeRef(
             base=base,
             optional=("optional" in mods),
-            sparse=("sparse" in mods),
-            clamped=("clamped" in mods),
+            elem_optional=("optional" in elem_mods),
+            sparse=("sparse" in elem_mods) if parenthesized else ("sparse" in mods),
+            clamped=("clamped" in elem_mods) if parenthesized else ("clamped" in mods),
             truncated=("truncated" in mods),
+            parenthesized_elem=parenthesized,
             loc=loc,
         )
 
@@ -1052,6 +1101,9 @@ class Parser:
                 else:
                     t.fixed_exact_zero = False
                     t.fixed_q_zero = min(steps, max(0, math.floor((0.0 - t.fixed_min) / t.fixed_step + 0.5)))
+
+        if parenthesized:
+            self.expect(")")
 
         if self.peek().kind == "[":
             raise BistroError(
@@ -1236,6 +1288,12 @@ def _validate_and_normalize_type(
         if t.array_size is None or not (1 <= t.array_size <= MAX_ARRAY_BOUND):
             raise BistroError(f"Array bound must be in 1..{MAX_ARRAY_BOUND}", t.array_bound_loc or t.loc)
 
+    if t.parenthesized_elem:
+        if t.array_kind == "none":
+            raise BistroError("Parenthesized element type requires an array bound ('[N]' or '[..Max]')", t.loc)
+        if t.base in ("bytes", "string", "ascii"):
+            raise BistroError(f"Parenthesized element type is not allowed on {t.base!r}", t.loc)
+
     if t.truncated and t.array_kind != "bounded":
         raise BistroError("'truncated' is only allowed on bounded '[..Max]' arrays/strings", t.loc)
 
@@ -1302,7 +1360,7 @@ def _validate_and_normalize_type(
 
 
 def _type_can_be_zero(t: TypeRef) -> bool:
-    if t.optional or t.sparse or t.array_kind == "bounded":
+    if t.optional or t.elem_optional or t.sparse or t.array_kind == "bounded":
         return True
     if t.base == "ascii":
         return False  # 0x00 is non-printable
@@ -1355,6 +1413,8 @@ def _canonical_type_sig(t: TypeRef) -> str:
 
     if t.sparse:
         sig = f"~{sig}"
+    if t.elem_optional:
+        sig = f"(?{sig})"
     if t.array_kind == "fixed":
         sig = f"{sig}[{t.array_size}]"
     elif t.array_kind == "bounded":
@@ -1612,7 +1672,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
     def _max_end_type(t: TypeRef, pos: int) -> int:
         if t.optional:
             pos += 1
-        sp = 1 if t.sparse else 0
+        sp = (1 if t.elem_optional else 0) + (1 if t.sparse else 0)
         if t.array_kind == "bounded":
             assert t.array_size is not None
             pos += t.length_bits(False)
@@ -1642,7 +1702,7 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             return pos + 1
         if t.array_kind == "bounded":
             return pos + t.length_bits(False)
-        if t.sparse:
+        if t.elem_optional or t.sparse:
             return pos + (t.array_size if t.array_kind == "fixed" and t.array_size is not None else 1)
         if t.array_kind == "fixed":
             assert t.array_size is not None
@@ -1670,8 +1730,10 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         array_size=None,
                         array_bound_ref=None,
                         optional=False,
+                        elem_optional=False,
                         sparse=False,
                         truncated=False,
+                        parenthesized_elem=False,
                     )
                     if not _type_can_be_zero(base_t) or base_zero_bits(base_t) < 2:
                         raise BistroError(

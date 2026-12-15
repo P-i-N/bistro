@@ -726,7 +726,8 @@ def _field_py_type(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> st
         inner = "str"
     else:
         bt = _base_py_type(t, sf, fbd)
-        inner = f"list[{bt}]" if t.array_kind != "none" else bt
+        et = f"{bt} | None" if t.elem_optional else bt
+        inner = f"list[{et}]" if t.array_kind != "none" else bt
     return f"{inner} | None" if t.optional else inner
 
 
@@ -762,7 +763,7 @@ def _field_default_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) ->
     if t.array_kind == "bounded":
         return "dataclasses.field(default_factory=list)"
     if t.array_kind == "fixed":
-        bd = _base_default_py(t, sf, fbd)
+        bd = "None" if t.elem_optional else _base_default_py(t, sf, fbd)
         return f"dataclasses.field(default_factory=lambda: [{bd} for _ in range({t.array_size})])"
     if t.resolved is not None and not isinstance(t.resolved, (EnumDecl, FlagsDecl)):
         ref = _ref_py(t.resolved, sf, fbd)
@@ -838,7 +839,8 @@ def _is_zero_field_py(t: TypeRef, expr: str) -> str:
     if t.array_kind == "bounded":
         return f"(isinstance({expr}, (list, tuple)) and len({expr}) == 0)"
     if t.array_kind == "fixed":
-        return f"(isinstance({expr}, (list, tuple)) and len({expr}) == {t.array_size} and all({_is_zero_base_py(t, '_e')} for _e in {expr}))"
+        ez = "(_e is None)" if t.elem_optional else _is_zero_base_py(t, "_e")
+        return f"(isinstance({expr}, (list, tuple)) and len({expr}) == {t.array_size} and all({ez} for _e in {expr}))"
     return _is_zero_base_py(t, expr)
 
 
@@ -898,6 +900,12 @@ def _bounded_lb_py(t: TypeRef, masked_var: str | None) -> str:
 
 
 def _emit_measure_elem_py(t: TypeRef, expr: str, lines: list[str], ind: str, pos_var: str) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}{pos_var} += 1")
+        lines.append(f"{ind}if {expr} is not None:")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_measure_elem_py(inner, expr, lines, ind + "    ", pos_var)
+        return
     if t.sparse:
         lines.append(f"{ind}{pos_var} += 1")
         lines.append(f"{ind}if not ({_is_zero_base_py(t, expr)}):")
@@ -991,6 +999,14 @@ def _write_base_py(t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaF
 def _emit_write_elem_py(
     t: TypeRef, expr: str, sf: SchemaFile, fbd: dict[str, SchemaFile], lines: list[str], ind: str
 ) -> None:
+    if t.elem_optional:
+        lines.append(f"{ind}if {expr} is None:")
+        lines.append(f"{ind}    w.write_bits(0, 1)")
+        lines.append(f"{ind}else:")
+        lines.append(f"{ind}    w.write_bits(1, 1)")
+        inner = dataclasses.replace(t, elem_optional=False)
+        _emit_write_elem_py(inner, expr, sf, fbd, lines, ind + "    ")
+        return
     if t.sparse:
         lines.append(f"{ind}if {_is_zero_base_py(t, expr)}:")
         lines.append(f"{ind}    w.write_bits(0, 1)")
@@ -1097,9 +1113,10 @@ def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
 
 def _read_elem_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
     base_e = _read_base_py(t, sf, fbd)
-    if t.sparse:
-        return f"({base_e} if r.read_bits(1) else {_base_default_py(t, sf, fbd)})"
-    return base_e
+    inner_e = f"({base_e} if r.read_bits(1) else {_base_default_py(t, sf, fbd)})" if t.sparse else base_e
+    if t.elem_optional:
+        return f"({inner_e} if r.read_bits(1) else None)"
+    return inner_e
 
 
 def _emit_read_field_py(
