@@ -190,7 +190,7 @@ describe("bistro-core multi-file & error recovery", () => {
         (optional ubits7) b_opt[..8];
         (optional sparse ubits7) b_opt_sparse[..8];
         optional (optional ubits7) opt_b_opt[..8];
-        optional truncated (optional sparse clamped ubits7) full_combo[..4];
+        optional (optional sparse clamped ubits7) full_combo[..4];
         (optional NonZeroUnion) fixed_opt_union[3];
         (optional int<10, 20>) fixed_nonzero_int[2];
       }
@@ -222,7 +222,7 @@ describe("bistro-core multi-file & error recovery", () => {
       b_opt: [null, 0, 127],
       b_opt_sparse: [null, 0, 42],
       opt_b_opt: [],
-      full_combo: [null, -5, 0, 200, 99],
+      full_combo: [null, -5, 0, 200],
       fixed_opt_union: [null, "Ping", { code: 0x1234 }],
       fixed_nonzero_int: [15, null],
     });
@@ -243,7 +243,8 @@ describe("bistro-core multi-file & error recovery", () => {
       ['syntax = "bistro1"; package p; struct S { optional optional ubits7 a[..8]; }', /optional \(optional T\)/],
       ['syntax = "bistro1"; package p; struct S { optional sparse (optional ubits7) a[..8]; }', /'sparse' is an element modifier/],
       ['syntax = "bistro1"; package p; struct S { clamped (ubits7) a[..8]; }', /'clamped' is an element modifier/],
-      ['syntax = "bistro1"; package p; struct S { (truncated ubits7) a[..8]; }', /'truncated' applies to the bounded array/],
+      ['syntax = "bistro1"; package p; struct S { ascii a[..8]; }', /Unknown type 'ascii'/],
+      ['syntax = "bistro1"; package p; struct S { truncated string s[..8]; }', /Unknown type 'truncated'|Expected/],
       ['syntax = "bistro1"; package p; struct S { (optional optional ubits7) a[..8]; }', /Duplicate element modifier/],
       ['syntax = "bistro1"; package p; struct S { (optional ubits7) scalar; }', /requires an array bound/],
       ['syntax = "bistro1"; package p; struct S { (optional string) s[..8]; }', /not allowed on 'string'/],

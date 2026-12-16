@@ -35,7 +35,6 @@ export function baseMinBits(t: TypeRef): number {
   if (t.resolved) return t.resolved.minBits;
   if (t.base === "bool") return 1;
   if (t.base === "bytes" || t.base === "string") return 8;
-  if (t.base === "ascii") return 7;
   if (t.base === "int") return t.rangeWidth ?? 0;
   if (t.base === "fixed") return t.fixedWidth ?? 0;
   if (parseQnormPrim(t.base) !== null) return t.qnormWidth ?? 0;
@@ -57,7 +56,6 @@ export function baseMaxBits(t: TypeRef): number {
   if (t.resolved) return t.resolved.maxBits;
   if (t.base === "bool") return 1;
   if (t.base === "bytes" || t.base === "string") return 8;
-  if (t.base === "ascii") return 7;
   if (t.base === "int") return t.rangeWidth ?? 0;
   if (t.base === "fixed") return t.fixedWidth ?? 0;
   if (parseQnormPrim(t.base) !== null) return t.qnormWidth ?? 0;
@@ -85,7 +83,6 @@ export function typeHasAlign(t: TypeRef): boolean {
 
 export function typeCanBeZero(t: TypeRef): boolean {
   if (t.optional || t.elemOptional || t.sparse || t.arrayKind === "bounded") return true;
-  if (t.base === "ascii") return false;
   if (t.base === "int") {
     return t.rangeMin !== null && t.rangeMin !== undefined && t.rangeMax !== null && t.rangeMax !== undefined
       ? t.rangeMin <= 0n && t.rangeMax >= 0n
@@ -113,7 +110,6 @@ export function baseZeroBits(t: TypeRef): number {
   }
   if (t.base === "bool") return 1;
   if (t.base === "bytes" || t.base === "string") return 8;
-  if (t.base === "ascii") return 7;
   if (t.base === "int") return t.rangeWidth ?? 0;
   if (t.base === "fixed") return t.fixedWidth ?? 0;
   if (parseQnormPrim(t.base) !== null) return t.qnormWidth ?? 0;
@@ -144,7 +140,6 @@ export function canonicalTypeSig(t: TypeRef): string {
   } else if (t.base === "bool") sig = "b";
   else if (t.base === "bytes") sig = "bytes";
   else if (t.base === "string") sig = "str";
-  else if (t.base === "ascii") sig = "asc";
   else if (t.base === "int") sig = `r(${t.rangeMin},${t.rangeMax})`;
   else if (parseQnormPrim(t.base) !== null) sig = `qn${t.qnormWidth}(${t.qnormMinHex},${t.qnormMaxHex})`;
   else if (t.base === "fixed") sig = `fx(${t.fixedMinDec},${t.fixedMaxDec},${t.fixedStepDec})`;
@@ -212,14 +207,12 @@ export function formatTypeDisplay(t: TypeRef): string {
     const inner = emods.length ? `(${emods.join(" ")} ${base})` : `(${base})`;
     const omods: string[] = [];
     if (t.optional) omods.push("optional");
-    if (t.truncated) omods.push("truncated");
     return (omods.length ? omods.join(" ") + " " : "") + inner + arr;
   }
   const mods: string[] = [];
   if (t.optional) mods.push("optional");
   if (t.sparse) mods.push("sparse");
   if (t.clamped) mods.push("clamped");
-  if (t.truncated) mods.push("truncated");
   return (mods.length ? mods.join(" ") + " " : "") + base + arr;
 }
 
@@ -570,7 +563,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
           range: t.range,
           code: "sem.paren-requires-array",
         });
-      } else if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+      } else if (t.base === "bytes" || t.base === "string") {
         diagnostics.push({
           severity: "error",
           message: `Parenthesized element type is not allowed on '${t.base}'`,
@@ -578,15 +571,6 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
           code: "sem.paren-invalid-base",
         });
       }
-    }
-
-    if (t.truncated && t.arrayKind !== "bounded") {
-      diagnostics.push({
-        severity: "error",
-        message: "'truncated' is only allowed on bounded '[..Max]' arrays/strings",
-        range: t.range,
-        code: "sem.invalid-modifier",
-      });
     }
 
     if (t.base === "int") {
@@ -692,7 +676,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
       return;
     }
 
-    if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+    if (t.base === "bytes" || t.base === "string") {
       if (t.arrayKind === "none") {
         diagnostics.push({
           severity: "error",
@@ -709,7 +693,7 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
           code: "sem.invalid-modifier",
         });
       }
-      if (t.clamped && t.base !== "ascii") {
+      if (t.clamped) {
         diagnostics.push({
           severity: "error",
           message: `'clamped' is not allowed on '${t.base}'`,
@@ -1118,7 +1102,6 @@ export function compileBistroProject(rootText: string, options: CompileOptions =
             elemOptional: false,
             parenthesizedElem: false,
             sparse: false,
-            truncated: false,
           };
           if (!typeCanBeZero(baseT) || baseZeroBits(baseT) < 2) {
             diagnostics.push({

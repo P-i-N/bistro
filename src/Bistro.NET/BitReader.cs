@@ -367,34 +367,6 @@ public ref struct BitReader
         return BistroError.Ok;
     }
 
-    public BistroError ReadAsciiString(scoped Span<byte> dest, int maxLen, int lenBits, int lenOffset, out int count)
-    {
-        count = 0;
-        if ((uint)lenBits > 56u)
-            return BistroError.OutOfRange;
-        int n = lenOffset;
-        if (lenBits > 0)
-        {
-            var err = ReadBits56(lenBits, out ulong rawLen);
-            if (err != BistroError.Ok)
-                return err;
-            n = (int)rawLen + lenOffset;
-        }
-        if (n > maxLen || n > dest.Length)
-            return BistroError.InvalidLength;
-        for (int i = 0; i < n; i++)
-        {
-            var err = ReadBits56(7, out ulong ch);
-            if (err != BistroError.Ok)
-                return err;
-            if (ch < 0x20UL || ch > 0x7EUL)
-                return BistroError.OutOfRange;
-            dest[i] = (byte)ch;
-        }
-        count = n;
-        return BistroError.Ok;
-    }
-
     /// Validates that unused trailing bits in the final partial byte are zero and reports bytes read.
     public BistroError Finish(out int bytesRead)
     {

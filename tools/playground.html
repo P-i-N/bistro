@@ -1283,12 +1283,12 @@ const LEB128_MAX_BITS = { uint16: 18, int16: 18, uint32: 36, int32: 36, uint64: 
 const FLOAT_BITS = { float16: 16, float: 32, double: 64 };
 const VALID_ALIGNMENTS = new Set([2, 4, 8, 16, 32, 64]);
 const RESERVED_BASES = new Set([
-  "bool", "uint8", "int8", "bytes", "string", "ascii", "int", "fixed",
+  "bool", "uint8", "int8", "bytes", "string", "int", "fixed",
   ...Object.keys(VARINT_BYTES), ...Object.keys(FLOAT_BITS),
 ]);
 const KEYWORDS = new Set([
   "syntax", "package", "import", "const", "enum", "flags", "struct", "message",
-  "union", "optional", "sparse", "clamped", "truncated", "reserved", "align",
+  "union", "optional", "sparse", "clamped", "reserved", "align",
   "bit", "byte",
 ]);
 
@@ -1703,7 +1703,7 @@ function compileBistroSchema(text) {
   const parseType = (allowSparse = true) => {
     const mods = new Set();
     let loc = peek().loc;
-    const modWords = new Set(["optional", "sparse", "clamped", "truncated"]);
+    const modWords = new Set(["optional", "sparse", "clamped"]);
     while (peek().kind === "IDENT" && modWords.has(peek().value) && peek(1).kind !== ".") {
       const m = advance();
       if (m.value === "sparse" && !allowSparse) {
@@ -1734,9 +1734,6 @@ function compileBistroSchema(text) {
       }
       while (peek().kind === "IDENT" && modWords.has(peek().value) && peek(1).kind !== ".") {
         const em = advance();
-        if (em.value === "truncated") {
-          throw new BistroCompileError("'truncated' applies to the bounded array '[..Max]'; place it before '(...)'", em.loc);
-        }
         if (em.value === "sparse" && !allowSparse) {
           throw new BistroCompileError("'sparse' modifier is not allowed on union variants", em.loc);
         }
@@ -1753,7 +1750,6 @@ function compileBistroSchema(text) {
       elemOptional: elemMods.has("optional"),
       sparse: parenthesized ? elemMods.has("sparse") : mods.has("sparse"),
       clamped: parenthesized ? elemMods.has("clamped") : mods.has("clamped"),
-      truncated: mods.has("truncated"),
       parenthesizedElem: parenthesized,
       loc, resolved: null,
     };
@@ -2066,12 +2062,9 @@ function compileBistroSchema(text) {
       if (t.arrayKind === "none") {
         throw new BistroCompileError("Parenthesized element type requires an array bound ('[N]' or '[..Max]')", t.loc);
       }
-      if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+      if (t.base === "bytes" || t.base === "string") {
         throw new BistroCompileError(`Parenthesized element type is not allowed on '${t.base}'`, t.loc);
       }
-    }
-    if (t.truncated && t.arrayKind !== "bounded") {
-      throw new BistroCompileError("'truncated' is only allowed on bounded '[..Max]' arrays/strings", t.loc);
     }
     if (t.base === "int") {
       if (t.rangeMinRef !== null) t.rangeMin = resolveSym(t.rangeMinRef, "const", pkg, allConsts, t.rangeMinLoc || t.loc).value;
@@ -2101,10 +2094,10 @@ function compileBistroSchema(text) {
       }
       return;
     }
-    if (t.base === "bytes" || t.base === "string" || t.base === "ascii") {
+    if (t.base === "bytes" || t.base === "string") {
       if (t.arrayKind === "none") throw new BistroCompileError(`'${t.base}' requires a fixed or bounded length (${t.base}[N] or ${t.base}[..Max])`, t.loc);
       if (t.sparse) throw new BistroCompileError(`'sparse' is not allowed on '${t.base}'`, t.loc);
-      if (t.clamped && t.base !== "ascii") throw new BistroCompileError(`'clamped' is not allowed on '${t.base}'`, t.loc);
+      if (t.clamped) throw new BistroCompileError(`'clamped' is not allowed on '${t.base}'`, t.loc);
       return;
     }
     if (t.base === "bool" || t.base in VARINT_BYTES || t.base in FLOAT_BITS) {
@@ -2214,7 +2207,6 @@ function compileBistroSchema(text) {
     if (t.resolved) return t.resolved.maxBits;
     if (t.base === "bool") return 1;
     if (t.base === "bytes" || t.base === "string") return 8;
-    if (t.base === "ascii") return 7;
     if (t.base === "int") return t.rangeWidth;
     if (t.base === "fixed") return t.fixedWidth;
     if (parseQnormPrim(t.base) !== null) return t.qnormWidth;
@@ -2278,7 +2270,6 @@ function compileBistroSchema(text) {
   };
   const typeCanBeZero = (t) => {
     if (t.optional || t.elemOptional || t.sparse || t.arrayKind === "bounded") return true;
-    if (t.base === "ascii") return false;
     if (t.base === "int") return t.rangeMin <= 0n && t.rangeMax >= 0n;
     if (parseQnormPrim(t.base) !== null) return Boolean(t.qnormExactZero);
     if (t.base === "fixed") return Boolean(t.fixedExactZero);
@@ -2297,7 +2288,6 @@ function compileBistroSchema(text) {
     }
     if (t.base === "bool") return 1;
     if (t.base === "bytes" || t.base === "string") return 8;
-    if (t.base === "ascii") return 7;
     if (t.base === "int") return t.rangeWidth;
     if (t.base === "fixed") return t.fixedWidth;
     if (parseQnormPrim(t.base) !== null) return t.qnormWidth;
@@ -2320,7 +2310,6 @@ function compileBistroSchema(text) {
     } else if (t.base === "bool") sig = "b";
     else if (t.base === "bytes") sig = "bytes";
     else if (t.base === "string") sig = "str";
-    else if (t.base === "ascii") sig = "asc";
     else if (t.base === "int") sig = `r(${t.rangeMin},${t.rangeMax})`;
     else if (parseQnormPrim(t.base) !== null) sig = `qn${t.qnormWidth}(${t.qnormMinHex},${t.qnormMaxHex})`;
     else if (t.base === "fixed") sig = `fx(${t.fixedMinDec},${t.fixedMaxDec},${t.fixedStepDec})`;
@@ -2376,7 +2365,7 @@ function compileBistroSchema(text) {
           throw new BistroCompileError(`Array element type '${f.type.base}' cannot have 0 wire bits`, f.loc);
         }
         if (f.type.sparse) {
-          const baseT = { ...f.type, arrayKind: "none", arraySize: null, boundRef: null, optional: false, elemOptional: false, parenthesizedElem: false, sparse: false, truncated: false };
+          const baseT = { ...f.type, arrayKind: "none", arraySize: null, boundRef: null, optional: false, elemOptional: false, parenthesizedElem: false, sparse: false };
           if (!typeCanBeZero(baseT) || baseZeroBits(baseT) < 2) {
             throw new BistroCompileError(`'sparse' element type in ${d.fqn}.${f.name} must be zeroable with >= 2 zero-form bits`, f.loc);
           }
@@ -2562,7 +2551,6 @@ function formatTypeDisplay(t) {
     const inner = emods.length ? `(${emods.join(" ")} ${b})` : `(${b})`;
     const omods = [];
     if (t.optional) omods.push("optional");
-    if (t.truncated) omods.push("truncated");
     return omods.length ? `${omods.join(" ")} ${inner}${suffix}` : `${inner}${suffix}`;
   }
   b += suffix;
@@ -2570,7 +2558,6 @@ function formatTypeDisplay(t) {
   if (t.optional) mods.push("optional");
   if (t.sparse) mods.push("sparse");
   if (t.clamped) mods.push("clamped");
-  if (t.truncated) mods.push("truncated");
   return mods.length ? `${mods.join(" ")} ${b}` : b;
 }
 
@@ -2661,7 +2648,6 @@ function defaultFieldVal(t) {
   if (t.optional) return null;
   if (t.base === "bytes") return t.arrayKind === "fixed" ? new Uint8Array(t.arraySize) : new Uint8Array(0);
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(t.arraySize) : "";
-  if (t.base === "ascii") return t.arrayKind === "fixed" ? " ".repeat(t.arraySize) : "";
   if (t.arrayKind === "bounded") return [];
   if (t.arrayKind === "fixed") return t.elemOptional ? Array(t.arraySize).fill(null) : Array.from({ length: t.arraySize }, () => defaultBaseVal(t));
   return defaultBaseVal(t);
@@ -2678,7 +2664,6 @@ function zeroDecodedField(t) {
   if (t.optional) return null;
   if (t.base === "bytes") return t.arrayKind === "fixed" ? Array(t.arraySize).fill(0) : [];
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(t.arraySize) : "";
-  if (t.base === "ascii") return "";
   if (t.arrayKind === "bounded") return [];
   if (t.arrayKind === "fixed") return t.elemOptional ? Array(t.arraySize).fill(null) : Array.from({ length: t.arraySize }, () => zeroDecodedBase(t));
   return zeroDecodedBase(t);
@@ -2746,7 +2731,6 @@ function isZeroBaseVal(t, val, path) {
     return isZeroDeclVal(t.resolved, val ?? {}, path);
   }
   if (t.base === "bool") return val === undefined || val === false || val === 0;
-  if (t.base === "ascii") return false;
   if (t.base === "float16") {
     if (val !== undefined && typeof val !== "number") return false;
     return (floatToF16Bits(val ?? 0) & 0x7FFF) === 0;
@@ -2820,15 +2804,9 @@ function checkValidUnicodeStr(str, label = "string") {
   }
 }
 
-function utf8BytesTrunc(str, cap, truncated, label = "string") {
+function utf8Bytes(str, label = "string") {
   checkValidUnicodeStr(str, label);
-  let b = _utf8Enc.encode(str);
-  if (truncated && b.length > cap) {
-    let cut = cap;
-    while (cut > 0 && (b[cut] & 0xC0) === 0x80) cut--;
-    b = b.subarray(0, cut);
-  }
-  return b;
+  return _utf8Enc.encode(str);
 }
 
 function isZeroFieldVal(t, val, path) {
@@ -2836,27 +2814,19 @@ function isZeroFieldVal(t, val, path) {
   if (t.base === "bytes") {
     const b = parseBytesInput(val ?? defaultFieldVal(t), path);
     if (t.arrayKind === "fixed") return b.length === t.arraySize && b.every((x) => x === 0);
-    const n = t.truncated ? Math.min(b.length, t.arraySize) : b.length;
-    return n === 0;
+    return b.length === 0;
   }
   if (t.base === "string") {
     const s = val ?? defaultFieldVal(t);
     if (typeof s !== "string") return false;
     checkValidUnicodeStr(s, path);
     if (t.arrayKind === "fixed") return s === "\0".repeat(t.arraySize);
-    return utf8BytesTrunc(s, t.arraySize, t.truncated, path).length === 0;
-  }
-  if (t.base === "ascii") {
-    if (t.arrayKind === "fixed") return false;
-    const s = val ?? "";
-    if (typeof s !== "string") return false;
-    return utf8BytesTrunc(s, t.arraySize, t.truncated, path).length === 0;
+    return s.length === 0;
   }
   if (t.arrayKind === "bounded") {
     const arr = val ?? [];
     if (!Array.isArray(arr)) return false;
-    const n = t.truncated ? Math.min(arr.length, t.arraySize) : arr.length;
-    return n === 0;
+    return arr.length === 0;
   }
   if (t.arrayKind === "fixed") {
     const arr = val ?? defaultFieldVal(t);
@@ -2948,32 +2918,21 @@ function measureFieldEndBit(t, val, pos, masked) {
   if (t.base === "bytes") {
     const b = parseBytesInput(val ?? defaultFieldVal(t), "bytes");
     if (t.arrayKind === "fixed") return pos + t.arraySize * 8;
-    const n = t.truncated ? Math.min(b.length, t.arraySize) : b.length;
     const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
-    return pos + lb + n * 8;
+    return pos + lb + b.length * 8;
   }
   if (t.base === "string") {
     const s = val ?? defaultFieldVal(t);
-    const b = utf8BytesTrunc(s, t.arraySize, t.truncated && t.arrayKind === "bounded");
+    const b = utf8Bytes(s);
     if (t.arrayKind === "fixed") return pos + t.arraySize * 8;
     const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
     return pos + lb + b.length * 8;
   }
-  if (t.base === "ascii") {
-    const s = val ?? defaultFieldVal(t);
-    if (t.arrayKind === "fixed") return pos + t.arraySize * 7;
-    const b = utf8BytesTrunc(s, t.arraySize, t.truncated, "ascii");
-    const eff = t.truncated ? _utf8Dec.decode(b) : s;
-    const n = Array.from(eff).length;
-    const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
-    return pos + lb + n * 7;
-  }
   if (t.arrayKind === "bounded") {
     const arr = val ?? [];
-    const n = t.truncated ? Math.min(arr.length, t.arraySize) : arr.length;
     const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
     pos += lb;
-    for (let i = 0; i < n; i++) pos = measureElemEndBit(t, arr[i], pos);
+    for (let i = 0; i < arr.length; i++) pos = measureElemEndBit(t, arr[i], pos);
     return pos;
   }
   if (t.arrayKind === "fixed") {
@@ -3103,27 +3062,6 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
       }
     }
     segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
-  };
-
-  const pushAsciiSegment = (seg, cps) => {
-    const id = segments.length;
-    const startBit = bits.length;
-    const streamChars = [];
-    for (let ci = 0; ci < cps.length; ci++) {
-      const cp = cps[ci];
-      const chDesc = `'${String.fromCharCode(cp)}' (0x${cp.toString(16).toUpperCase().padStart(2, "0")})`;
-      for (let k = 0; k < 7; k++) {
-        const bit = (cp >>> k) & 1;
-        streamChars.push(bit);
-        bits.push({
-          index: bits.length, bit, segId: id,
-          isControl: false, isPad: false, role: "DATA",
-          path: seg.path, shortLabel: seg.shortLabel, color: seg.color,
-          subInfo: `${seg.path}[${ci}] = ${chDesc} (bit ${k})`,
-        });
-      }
-    }
-    segments.push({ id, startBit, bitCount: cps.length * 7, streamBits: streamChars.join(""), ...seg });
   };
 
   const writeVarUInt = (uBig, maxB, path, typeLabel, displayVal, color, shortLabel) => {
@@ -3384,11 +3322,10 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
     }
 
     if (t.base === "bytes") {
-      let bytesArr = parseBytesInput(val ?? defaultFieldVal(t), path);
+      const bytesArr = parseBytesInput(val ?? defaultFieldVal(t), path);
       if (t.arrayKind === "fixed") {
         if (bytesArr.length !== t.arraySize) throw new Error(`OutOfRange: ${path}: expected ${t.arraySize} bytes, got ${bytesArr.length}`);
       } else {
-        if (t.truncated && bytesArr.length > t.arraySize) bytesArr = bytesArr.subarray(0, t.arraySize);
         const minLen = masked ? 1 : 0;
         if (bytesArr.length < minLen || bytesArr.length > t.arraySize) {
           throw new Error(`OutOfRange: ${path}: length ${bytesArr.length} outside [${minLen}..${t.arraySize}]`);
@@ -3417,7 +3354,7 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
     if (t.base === "string") {
       const s = val ?? defaultFieldVal(t);
       if (typeof s !== "string") throw new Error(`OutOfRange: ${path}: expected string`);
-      const bytesArr = utf8BytesTrunc(s, t.arraySize, t.truncated && t.arrayKind === "bounded", path);
+      const bytesArr = utf8Bytes(s, path);
       if (t.arrayKind === "fixed") {
         if (bytesArr.length !== t.arraySize) throw new Error(`OutOfRange: ${path}: expected ${t.arraySize} UTF-8 bytes, got ${bytesArr.length}`);
       } else {
@@ -3445,58 +3382,9 @@ function serializeAnnotated(rootDecl, rootValue, options = {}) {
       return;
     }
 
-    if (t.base === "ascii") {
-      const s = val ?? defaultFieldVal(t);
-      if (typeof s !== "string") throw new Error(`OutOfRange: ${path}: expected string for ascii`);
-      const utf8Arr = utf8BytesTrunc(s, t.arraySize, t.truncated && t.arrayKind === "bounded", path);
-      const effStr = (t.arrayKind === "bounded" && t.truncated) ? _utf8Dec.decode(utf8Arr) : s;
-      const chars = Array.from(effStr);
-      if (t.arrayKind === "fixed") {
-        if (utf8Arr.length !== t.arraySize || chars.length !== t.arraySize) {
-          throw new Error(`OutOfRange: ${path}: expected ${t.arraySize} UTF-8 bytes and ASCII chars, got ${utf8Arr.length} bytes / ${chars.length} chars`);
-        }
-      } else {
-        if (utf8Arr.length > t.arraySize) {
-          throw new Error(`OutOfRange: ${path}: UTF-8 byte length ${utf8Arr.length} outside [0..${t.arraySize}]`);
-        }
-        const minLen = masked ? 1 : 0;
-        if (chars.length < minLen || chars.length > t.arraySize) {
-          throw new Error(`OutOfRange: ${path}: length ${chars.length} outside [${minLen}..${t.arraySize}]`);
-        }
-        const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
-        if (lb > 0) {
-          const wireLen = masked ? chars.length - 1 : chars.length;
-          pushSegment({
-            path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
-            typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
-            valueDesc: masked ? `len=${chars.length} (len-1=${wireLen})` : `len=${chars.length}`, color,
-          });
-        }
-      }
-      const cps = [];
-      let outStr = "";
-      for (let i = 0; i < chars.length; i++) {
-        let cp = chars[i].codePointAt(0);
-        if (cp < 0x20 || cp > 0x7E) {
-          if (!t.clamped) throw new Error(`OutOfRange: ${path}[${i}]: non-printable/non-ASCII codepoint U+${cp.toString(16).toUpperCase()}`);
-          cp = 0x3F;
-        }
-        cps.push(cp);
-        outStr += String.fromCharCode(cp);
-      }
-      if (cps.length > 0) {
-        pushAsciiSegment({
-          path, shortLabel, role: "DATA", isControl: false,
-          typeLabel: formatTypeDisplay(t), valueDesc: `${JSON.stringify(outStr)} (${cps.length}×7b)`, color,
-        }, cps);
-      }
-      return;
-    }
-
     if (t.arrayKind === "bounded") {
-      let arr = val ?? [];
+      const arr = val ?? [];
       if (!Array.isArray(arr)) throw new Error(`OutOfRange: ${path}: expected Array`);
-      if (t.truncated && arr.length > t.arraySize) arr = arr.slice(0, t.arraySize);
       const minLen = masked ? 1 : 0;
       if (arr.length < minLen || arr.length > t.arraySize) {
         throw new Error(`OutOfRange: ${path}: length ${arr.length} outside [${minLen}..${t.arraySize}]`);
@@ -3799,27 +3687,6 @@ function decodeAnnotated(rootDecl, wireInput) {
       }
     }
     segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
-  };
-
-  const pushAsciiSegment = (seg, cps) => {
-    const id = segments.length;
-    const startBit = bits.length;
-    const streamChars = [];
-    for (let ci = 0; ci < cps.length; ci++) {
-      const cp = cps[ci];
-      const chDesc = `'${String.fromCharCode(cp)}' (0x${cp.toString(16).toUpperCase().padStart(2, "0")})`;
-      for (let k = 0; k < 7; k++) {
-        const bit = (cp >>> k) & 1;
-        streamChars.push(bit);
-        bits.push({
-          index: bits.length, bit, segId: id,
-          isControl: false, isPad: false, role: "DATA",
-          path: seg.path, shortLabel: seg.shortLabel, color: seg.color,
-          subInfo: `${seg.path}[${ci}] = ${chDesc} (bit ${k})`,
-        });
-      }
-    }
-    segments.push({ id, startBit, bitCount: cps.length * 7, streamBits: streamChars.join(""), ...seg });
   };
 
   const readVarUInt = (maxB, path, typeLabel, color, shortLabel, formatVal) => {
@@ -4126,38 +3993,6 @@ function decodeAnnotated(rootDecl, wireInput) {
       return str;
     }
 
-    if (t.base === "ascii") {
-      let count = t.arraySize;
-      if (t.arrayKind === "bounded") {
-        const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
-        const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
-        count = masked ? wireLen + 1 : wireLen;
-        if (count > t.arraySize) throw new Error(`InvalidLength: ${path}: length ${count} > max ${t.arraySize}`);
-        if (lb > 0) {
-          pushSegment({
-            path, shortLabel: `${shortLabel}.len`, role: "LEN", isControl: true,
-            typeLabel: formatTypeDisplay(t), bitCount: lb, rawBits: BigInt(wireLen),
-            valueDesc: masked ? `len=${count} (len-1=${wireLen})` : `len=${count}`, color,
-          });
-        }
-      }
-      const cps = [];
-      let str = "";
-      for (let i = 0; i < count; i++) {
-        const cp = Number(readRawBits(7, `${path}[${i}]`));
-        if (cp < 0x20 || cp > 0x7E) throw new Error(`OutOfRange: ${path}[${i}]: non-printable ASCII 0x${cp.toString(16).toUpperCase()}`);
-        cps.push(cp);
-        str += String.fromCharCode(cp);
-      }
-      if (cps.length > 0) {
-        pushAsciiSegment({
-          path, shortLabel, role: "DATA", isControl: false,
-          typeLabel: formatTypeDisplay(t), valueDesc: `${JSON.stringify(str)} (${cps.length}×7b)`, color,
-        }, cps);
-      }
-      return str;
-    }
-
     if (t.arrayKind === "bounded") {
       const lb = masked ? ceilLog2(t.arraySize) : ceilLog2(t.arraySize + 1);
       const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
@@ -4450,8 +4285,8 @@ message TelemetryFrame {
   fixed<-40.0, 85.0, 0.25> temp_c;
   StatusFlags status;
   uint32 uptime_s;
-  truncated ubits4 rssi_hist[..MAX_RSSI_HIST];
-  clamped ascii label[..12];
+  ubits4 rssi_hist[..MAX_RSSI_HIST];
+  string label[..12];
 }
 
 union Packet {
@@ -4721,7 +4556,7 @@ function sampleLiteralForField(t, idx = 0) {
     const hex = Array.from({ length: n }, (_, i) => ((0xA0 + i * 17) & 0xFF).toString(16).toUpperCase().padStart(2, "0")).join(" ");
     return JSON.stringify(hex);
   }
-  if (t.base === "string" || t.base === "ascii") {
+  if (t.base === "string") {
     const n = t.arrayKind === "fixed" ? t.arraySize : Math.min(4, t.arraySize);
     return JSON.stringify("ok01".repeat(Math.ceil(n / 4)).slice(0, n));
   }
@@ -4773,8 +4608,8 @@ function generateStarterJs(decl) {
  * 3. Syntax Highlighters
  * ========================================================================== */
 
-const BISTRO_KW_SET = new Set(["syntax", "package", "import", "const", "enum", "flags", "struct", "message", "union", "optional", "sparse", "clamped", "truncated", "reserved", "align", "bit", "byte"]);
-const BISTRO_TYPE_RE = /^(bool|uint8|uint16|uint32|uint64|int8|int16|int32|int64|float16|float|double|bytes|string|ascii|int|fixed|ubits\d+|sbits\d+|qnorm\d+)$/;
+const BISTRO_KW_SET = new Set(["syntax", "package", "import", "const", "enum", "flags", "struct", "message", "union", "optional", "sparse", "clamped", "reserved", "align", "bit", "byte"]);
+const BISTRO_TYPE_RE = /^(bool|uint8|uint16|uint32|uint64|int8|int16|int32|int64|float16|float|double|bytes|string|int|fixed|ubits\d+|sbits\d+|qnorm\d+)$/;
 
 function highlightBistro(code) {
   const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|-?\b0(?:[xX][0-9a-fA-F_]+|[bB][01_]+)\b|-?\b\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[{}[\]();:=.<>,]|\.\.)/g;

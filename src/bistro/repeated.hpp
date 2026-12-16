@@ -163,7 +163,7 @@ struct bytes : repeated<uint8_t, N>
 	}
 };
 
-/// Fixed-capacity UTF-8 / ASCII string that keeps up to `N` bytes inline. Does not allocate.
+/// Fixed-capacity UTF-8 string that keeps up to `N` bytes inline. Does not allocate.
 template <size_t N>
 struct string : repeated<char, N>
 {

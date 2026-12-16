@@ -398,8 +398,6 @@ function formatTypeRefHover(t: TypeRef, field?: StructField): string {
     );
   } else if (t.base in LEB128_MAX_BITS) {
     details.push(`**Bounded LEB128:** \`8..${LEB128_MAX_BITS[t.base]}b\`${t.base.startsWith("i") ? " (ZigZag signed)" : ""}`);
-  } else if (t.base === "ascii") {
-    details.push("**Encoding:** 7-bit printable ASCII (`0x20..0x7E`)");
   } else if (t.base === "string") {
     details.push("**Encoding:** 8-bit valid UTF-8 bytes");
   } else {
@@ -837,7 +835,6 @@ const BUILTIN_TYPE_COMPLETIONS: Array<{ label: string; detail: string; insertTex
   { label: "double", detail: "64-bit IEEE 754 binary64" },
   { label: "bytes", detail: "Raw byte array (requires [N] or [..Max])" },
   { label: "string", detail: "Valid UTF-8 byte string (requires [N] or [..Max])" },
-  { label: "ascii", detail: "7-bit printable ASCII string (requires [N] or [..Max])" },
 ];
 
 connection.onCompletion((params): CompletionItem[] => {
@@ -913,8 +910,8 @@ connection.onCompletion((params): CompletionItem[] => {
         ? ["optional", "clamped"]
         : ["optional", "sparse", "clamped"]
       : enclosing.kind === "union"
-        ? ["optional", "clamped", "truncated"]
-        : ["optional", "sparse", "clamped", "truncated"];
+        ? ["optional", "clamped"]
+        : ["optional", "sparse", "clamped"];
     for (const m of mods) {
       items.push({
         label: m,
@@ -967,9 +964,9 @@ connection.onCompletion((params): CompletionItem[] => {
       });
     }
 
-    // Built-in types (bytes/string/ascii cannot be wrapped in parenthesized element type)
+    // Built-in types (bytes/string cannot be wrapped in parenthesized element type)
     for (const bt of BUILTIN_TYPE_COMPLETIONS) {
-      if (insideElemParen && (bt.label === "bytes" || bt.label === "string" || bt.label === "ascii")) {
+      if (insideElemParen && (bt.label === "bytes" || bt.label === "string")) {
         continue;
       }
       items.push({

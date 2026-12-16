@@ -232,13 +232,7 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
         peek(1).kind !== "."
       ) {
         const em = advance();
-        if (em.value === "truncated") {
-          addError(
-            "'truncated' applies to the bounded array '[..Max]'; place it before '(...)'",
-            em.range,
-            "parse.inner-truncated",
-          );
-        } else if (em.value === "sparse" && !allowSparse) {
+        if (em.value === "sparse" && !allowSparse) {
           addError("'sparse' modifier is not allowed on union variants", em.range, "parse.sparse-in-union");
         } else if (elemMods.has(em.value)) {
           addError(`Duplicate element modifier '${em.value}'`, em.range, "parse.duplicate-modifier");
@@ -263,7 +257,6 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
       elemOptional: elemMods.has("optional"),
       sparse: parenthesized ? elemMods.has("sparse") : mods.has("sparse"),
       clamped: parenthesized ? elemMods.has("clamped") : mods.has("clamped"),
-      truncated: mods.has("truncated"),
       parenthesizedElem: parenthesized,
       resolved: null,
     };

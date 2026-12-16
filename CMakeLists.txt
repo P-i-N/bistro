@@ -27,6 +27,7 @@ if(BISTRO_INSTALL)
     install(FILES tools/bistroc_generator_cpp.py
                   tools/bistroc_generator_csharp.py
                   tools/bistroc_generator_js.py
+                  tools/bistroc_generator_markdown.py
                   tools/bistroc_generator_python.py
             DESTINATION ${CMAKE_INSTALL_DATADIR}/bistro)
     install(FILES cmake/bistroHelpers.cmake

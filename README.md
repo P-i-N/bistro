@@ -7,7 +7,7 @@ Write one `.bistro` schema. Compile it with a single zero-dependency Python scri
 * **Bit-level density** — sub-byte integers (`ubits1..64`, `sbits2..64`), offset-encoded ranges (`int<min, max>`), quantized floats (`qnorm`, `fixed`), Bounded LEB128 varints, and zero-overhead `struct`s pack real command and telemetry frames into single CAN, BLE, or LoRa packets.
 * **Compile-time bit & byte bounds (`MaxBits <= 2032` / `MaxBytes <= 254`)** for every type — fits a 1-byte length prefix or a single 254-byte COBS block (`<= 256` B framed), with exact stack buffers and zero heap activity.
 * **Adaptive zero-suppression** — `message` (`<= 32` named fields, native 32-bit `uint32_t` mask) automatically picks Mode `0` (full) or Mode `1` (presence mask, 0-bit mask when `M == 1`, `len - 1` on masked arrays) per packet to emit whichever is strictly shorter (stream-position-aware when `align` is present); individual fields or array elements can also opt into 1-bit `sparse` zero flags.
-* **Strict wire validation** — rejects out-of-range values on encode (unless `clamped` or `truncated`) and non-zero padding/reserved/align bits, mismatched `bit`/`byte` wire constants (`InvalidConstant`), invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8/ASCII, and overlong varints on decode.
+* **Strict wire validation** — rejects out-of-range values on encode (unless `clamped`) and non-zero padding/reserved/align bits, mismatched `bit`/`byte` wire constants (`InvalidConstant`), invalid enums, invalid flags, invalid tags, invalid lengths, invalid UTF-8, and overlong varints on decode.
 * **Tiny embedded footprint** — C++23 runtime is header-only (`-fno-exceptions -fno-rtti`), emits zero static constructors, and compiles to ~1.5 KB Flash for a single command (`encode` + `decode`, ~0.8 KB single-direction) on Arm Cortex-M4F / Cortex-M0+.
 
 Start with [TUTORIAL.md](TUTORIAL.md) for a ground-up walkthrough of every feature, see [SPEC.md](SPEC.md) for the complete BISTRO v1 grammar and wire rules, or try the **[Live Playground](https://p-i-n.github.io/bistro/)** in your browser.
@@ -59,7 +59,8 @@ python3 tools/bistroc.py sensor_node.bistro -I ./schemas --print-info --clang-fo
   --cpp-out gen/cpp \
   --csharp-out gen/cs \
   --js-out gen/js \
-  --python-out gen/py
+  --python-out gen/py \
+  --markdown-out gen/docs
 ```
 
 For a step-by-step introduction covering every type, modifier, wire directive, and idiom, see [TUTORIAL.md](TUTORIAL.md).
@@ -75,10 +76,10 @@ BISTRO uses a Protobuf-inspired schema syntax, trading wire-level schema evoluti
 | **Wire alignment** | Bit-packed, LSB-first, 0 padding (explicit `align`/`reserved` optional) | Byte-aligned; 1+ B tag per populated field + nested length prefixes | Bit-packed, MSB-first (Unaligned PER) | Bit-packed, LSB-first, fixed-size frames | Bit-packed, LSB-first (explicit `voidN` padding) |
 | **Schema matching & evolution** | Matching schemas on both ends (no field numbers); verified out-of-band via deterministic 32-bit `SchemaHash` over canonical AST | Per-field tags and unknown-field skipping on every message | Extension markers (`...`) with bit-level extension flags and open types | Matching schemas by default; optional extensible mode adds 2-byte size prefixes | Matching major version; delimited `@extent` types for minor evolution |
 | **Zero suppression & sparsity** | Explicit `struct` (0 header bits) vs. adaptive `message` (1-bit header + `<= 32`-bit mask emitted only when strictly shorter), plus `optional` and per-element `sparse` 1-bit zero flags | Zero scalars omitted implicitly by skipping their tags (still pays tags on every non-zero field) | Static `OPTIONAL`/`DEFAULT` presence bitmap per `SEQUENCE` (always sent) | None (fixed-width bit layout; all fields always sent) | None (fixed scalar offsets; variable arrays carry length prefix) |
-| **Bit-widths, ranges & quantization** | `ubits1..64`, `sbits2..64`, `int<min, max>`, `qnorm2..24<min, max>`, `fixed<min, max, step>`, `float16`/`32`/`64`, Bounded LEB128 (`uint16..64`/`int16..64`), `flags`, UTF-8 `string`, 7-bit `ascii` | Byte-oriented `int32`/`64`, ZigZag `sint32`/`64`, `float`/`double` (no sub-byte ints or quantization) | Arbitrary `INTEGER (min..max)` in $\lceil \log_2(\text{span}+1) \rceil$ bits, `BIT STRING` (`REAL` is complex/rarely bit-packed) | `uint1..64`, `int1..64`, `bool`, `byte`, `enum` (no range-offset ints, varints, or quantized floats) | `uint1..64`, `int2..64`, `float16`/`32`/`64` (no range-offset ints, varints, or `qnorm`/`fixed`) |
+| **Bit-widths, ranges & quantization** | `ubits1..64`, `sbits2..64`, `int<min, max>`, `qnorm2..24<min, max>`, `fixed<min, max, step>`, `float16`/`32`/`64`, Bounded LEB128 (`uint16..64`/`int16..64`), `flags`, UTF-8 `string` | Byte-oriented `int32`/`64`, ZigZag `sint32`/`64`, `float`/`double` (no sub-byte ints or quantization) | Arbitrary `INTEGER (min..max)` in $\lceil \log_2(\text{span}+1) \rceil$ bits, `BIT STRING` (`REAL` is complex/rarely bit-packed) | `uint1..64`, `int1..64`, `bool`, `byte`, `enum` (no range-offset ints, varints, or quantized floats) | `uint1..64`, `int2..64`, `float16`/`32`/`64` (no range-offset ints, varints, or `qnorm`/`fixed`) |
 | **Bounds & memory model** | Always bounded in schema (`MaxBytes <= 254` / `MaxBits <= 2032`, fits single COBS block); exact stack buffers, zero heap | Unbounded in `.proto`; requires external `.options` sidecar for static capacities | Bounded only when `SIZE(...)` constraints are specified; C/C++ codecs often need heap/arena | Always statically bounded; fixed stack buffers, zero heap | Always statically bounded (`@extent` / max bits); zero-heap C/C++ (`Nunavut`) |
 | **Sum types** | Named `union` (`1..255` variants) with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants | `oneof` (always nullable, shares parent tag space) | `CHOICE` with $\lceil \log_2(K) \rceil$-bit index | Not built in (manual tag + struct) | `@union` with $\lceil \log_2(K) \rceil$-bit tag |
-| **Wire validation** | Strict on encode & decode (range checks or explicit `clamped`/`truncated`, zero padding/reserved/align, `bit`/`byte` constants, enums, flags, tags, lengths, UTF-8/ASCII, canonical varints) | Permissive (accepts unknown enums, non-canonical varints, duplicate fields) | Strict constraint checks when enabled; complex spec & corner cases | Minimal (truncates/masks bit widths; no range, enum, or padding validation) | Saturates or truncates on encode; permissive on unknown/unused values on decode |
+| **Wire validation** | Strict on encode & decode (range checks or explicit `clamped`, zero padding/reserved/align, `bit`/`byte` constants, enums, flags, tags, lengths, UTF-8, canonical varints) | Permissive (accepts unknown enums, non-canonical varints, duplicate fields) | Strict constraint checks when enabled; complex spec & corner cases | Minimal (truncates/masks bit widths; no range, enum, or padding validation) | Saturates or truncates on encode; permissive on unknown/unused values on decode |
 | **Toolchain & targets** | Single zero-dependency Python compiler → C++23, C#, JS, Python + VS Code LSP & offline playground | `protoc` + `nanopb` plugin; broad ecosystem | Specialized compilers (`asn1c`, `asn1scc`, commercial tools) | Go compiler binary → C, Go, Python | `Nunavut` (Python/Jinja2) → C, C++, Python (coupled to Cyphal) |
 
 ---
@@ -91,14 +92,13 @@ All values are packed **LSB-first** into a continuous bitstream (bit 0 = `0x01`,
 
 * **Integers & bitfields:** `bool` (1b), fixed-width `ubits1..64` / `sbits2..64` (`uint8`/`int8` alias `ubits8`/`sbits8`), offset-encoded `int<min, max>` in $\lceil \log_2(\text{max} - \text{min} + 1) \rceil$ bits, and **Bounded LEB128** varints `uint16`/`32`/`64` & ZigZag `int16`/`32`/`64` (final chunk omits the continuation bit).
 * **Floats & quantization:** IEEE 754 `float16` (16b), `float` (32b), `double` (64b); normalized `qnorm2..24<min, max>` (symmetric signed when `min == -max`, unsigned otherwise); and exact-step `fixed<min, max, step>` in $\lceil \log_2((\text{max} - \text{min}) / \text{step} + 1) \rceil$ bits.
-* **Enums, flags & text:** `enum : T` (validates defined values, must define `0`), `flags : ubitsW` (bit-index bitmask, validates `valid_mask`), `bytes[N]`/`[..Max]`, UTF-8 `string[N]`/`[..Max]`, and 7-bit printable `ascii[N]`/`[..Max]` (`0x20..0x7E`, capacities in UTF-8 bytes, `1..254`).
+* **Enums, flags & text:** `enum : T` (validates defined values, must define `0`), `flags : ubitsW` (bit-index bitmask, validates `valid_mask`), `bytes[N]`/`[..Max]`, and UTF-8 `string[N]`/`[..Max]` (`1..254` bytes).
 * **Composites:** `struct` (0 header bits, `<= 32` fields), `message` (adaptive zero-suppression, `<= 32` fields), `union` (`1..255` variants with $\lceil \log_2(K) \rceil$-bit tag and 0-bit unit variants), fixed `T[N]` and bounded `T[..Max]` arrays, and compile-time `const` bounds (`decimal`, `0x`, `0b`).
 * **Modifiers:**
   * `optional` — 1-bit presence flag (`0` = absent, `1` + value = present).
   * `sparse` — per-element 1-bit zero flag (`0` = zero, `1` + value = non-zero) on scalars or array elements whose base zero form is `>= 2` bits.
-  * `clamped` — clamps out-of-range values to type bounds on encode (or replaces non-printable `ascii` with `'?'`) instead of returning `OutOfRange`.
-  * `truncated` — truncates over-capacity `[..Max]` arrays, `bytes`, `string` (on UTF-8 codepoint boundaries), and `ascii` to `Max` on encode instead of returning `OutOfRange`.
-  * **Parenthesized element modifiers** — on `T[N]` / `T[..Max]` arrays, `array_mods (elem_mods T) name[...]` separates container-level (`optional`, `truncated`) from per-element (`optional`, `sparse`, `clamped`) modifiers, e.g. `(optional ubits7) samples[..8];` or `optional (optional sparse ubits7) readings[..8];` (`0` = absent, `10` = `Some(0)`, `11` + `T` = `Some(x)`).
+  * `clamped` — clamps out-of-range values to type bounds on encode instead of returning `OutOfRange`.
+  * **Parenthesized element modifiers** — on `T[N]` / `T[..Max]` arrays, `array_mods (elem_mods T) name[...]` separates container-level (`optional`) from per-element (`optional`, `sparse`, `clamped`) modifiers, e.g. `(optional ubits7) samples[..8];` or `optional (optional sparse ubits7) readings[..8];` (`0` = absent, `10` = `Some(0)`, `11` + `T` = `Some(x)`).
 * **Wire directives** (emit no host fields, allowed inside `struct` and `message`, `<= 64` total members):
   * `reserved N;` (`1..64`) — `N` zero bits, verified zero on decode (`InvalidPadding`).
   * `align A;` (`2, 4, 8, 16, 32, 64`) — pads with `0` bits to the next `A`-bit boundary relative to packet start, verified zero on decode.
@@ -150,7 +150,7 @@ Constant wire directives (protocol interop / sync words):
   -> [ 0xAA ][ 0x55 ][ 0x01 ][ TelemetryFrame ... ]
 ```
 
-Every compiled unit and every individual type also gets a deterministic 32-bit FNV-1a **`SchemaHash`** over its canonical AST (independent of whitespace, comments, `const` aliases, `clamped`, and `truncated`) for out-of-band handshake checks.
+Every compiled unit and every individual type also gets a deterministic 32-bit FNV-1a **`SchemaHash`** over its canonical AST (independent of whitespace, comments, `const` aliases, and `clamped`) for out-of-band handshake checks.
 
 ---
 
@@ -306,6 +306,12 @@ wire = tx.encode()  # bytes
 rx, bytes_read = TelemetryFrame.decode(wire)
 ```
 
+### Markdown Documentation (`--markdown-out` / `--md-out`)
+
+Generates clean `<schema>.bistro.md` protocol documentation directly from `.bistro` schemas — including wire bit/byte budgets, `SchemaHash` values, cross-file type links, and leading/trailing schema comments as descriptions.
+
+See [tests/schemas/commands.bistro.md](tests/schemas/commands.bistro.md) (generated from [tests/schemas/commands.bistro](tests/schemas/commands.bistro)) for an example output.
+
 ---
 
 ## Repository Layout
@@ -318,16 +324,17 @@ src/
   Bistro.NET/       Zero-allocation C# (.NET 8+) runtime (namespace Bistro)
 tools/
   bistroc.py                   Zero-dependency BISTRO v1 compiler CLI
-  bistroc_generator_cpp.py     C++23 aggregate + traits generator
-  bistroc_generator_csharp.py  C# (.NET 8+) generator
-  bistroc_generator_js.py      JavaScript (ES module) generator
-  bistroc_generator_python.py  Python 3.11+ reference generator
-  playground.html              Self-contained interactive schema & bitstream inspector
+  bistroc_generator_cpp.py       C++23 aggregate + traits generator
+  bistroc_generator_csharp.py    C# (.NET 8+) generator
+  bistroc_generator_js.py        JavaScript (ES module) generator
+  bistroc_generator_markdown.py  Markdown schema documentation generator
+  bistroc_generator_python.py    Python 3.11+ reference generator
+  playground.html                Self-contained interactive schema & bitstream inspector
 editors/
   bistro-core/      Zero-dependency TypeScript BISTRO compiler & codec engine
   vscode/           VS Code extension (syntax, multi-file LSP, CodeLens, Bitstream Inspector)
 tests/
-  schemas/          Shared .bistro test schemas
+  schemas/          Shared .bistro test schemas and example generated Markdown docs
   compile_fail/     Compile-time static_assert tests
   Bistro.NET.Tests/ C# runtime & zero-allocation tests
   test_wire_compat.py Cross-language Python <-> C++23 <-> C# <-> JS wire checks

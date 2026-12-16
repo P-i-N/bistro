@@ -225,7 +225,6 @@ function defaultFieldVal(t: TypeRef): unknown {
   const sz = t.arraySize ?? 0;
   if (t.base === "bytes") return t.arrayKind === "fixed" ? new Uint8Array(sz) : new Uint8Array(0);
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(sz) : "";
-  if (t.base === "ascii") return t.arrayKind === "fixed" ? " ".repeat(sz) : "";
   if (t.arrayKind === "bounded") return [];
   if (t.arrayKind === "fixed") return t.elemOptional ? Array(sz).fill(null) : Array.from({ length: sz }, () => defaultBaseVal(t));
   return defaultBaseVal(t);
@@ -244,7 +243,6 @@ function zeroDecodedField(t: TypeRef): unknown {
   const sz = t.arraySize ?? 0;
   if (t.base === "bytes") return t.arrayKind === "fixed" ? Array(sz).fill(0) : [];
   if (t.base === "string") return t.arrayKind === "fixed" ? "\0".repeat(sz) : "";
-  if (t.base === "ascii") return "";
   if (t.arrayKind === "bounded") return [];
   if (t.arrayKind === "fixed") return t.elemOptional ? Array(sz).fill(null) : Array.from({ length: sz }, () => zeroDecodedBase(t));
   return zeroDecodedBase(t);
@@ -328,15 +326,9 @@ function checkValidUnicodeStr(str: unknown, label = "string"): asserts str is st
   }
 }
 
-function utf8BytesTrunc(str: string, cap: number, truncated: boolean, label = "string"): Uint8Array {
+function utf8Bytes(str: string, label = "string"): Uint8Array {
   checkValidUnicodeStr(str, label);
-  let b = _utf8Enc.encode(str);
-  if (truncated && b.length > cap) {
-    let cut = cap;
-    while (cut > 0 && (b[cut] & 0xc0) === 0x80) cut--;
-    b = b.subarray(0, cut);
-  }
-  return b;
+  return _utf8Enc.encode(str);
 }
 
 function isZeroBaseVal(t: TypeRef, val: unknown, path: string): boolean {
@@ -353,7 +345,6 @@ function isZeroBaseVal(t: TypeRef, val: unknown, path: string): boolean {
     return isZeroDeclVal(t.resolved, val ?? {}, path);
   }
   if (t.base === "bool") return val === undefined || val === false || val === 0;
-  if (t.base === "ascii") return false;
   if (t.base === "float16") {
     if (val !== undefined && typeof val !== "number") return false;
     return (floatToF16Bits((val as number) ?? 0) & 0x7fff) === 0;
@@ -418,27 +409,19 @@ function isZeroFieldVal(t: TypeRef, val: unknown, path: string): boolean {
   if (t.base === "bytes") {
     const b = parseBytesInput(val ?? defaultFieldVal(t), path);
     if (t.arrayKind === "fixed") return b.length === sz && b.every((x) => x === 0);
-    const n = t.truncated ? Math.min(b.length, sz) : b.length;
-    return n === 0;
+    return b.length === 0;
   }
   if (t.base === "string") {
     const s = val ?? defaultFieldVal(t);
     if (typeof s !== "string") return false;
     checkValidUnicodeStr(s, path);
     if (t.arrayKind === "fixed") return s === "\0".repeat(sz);
-    return utf8BytesTrunc(s, sz, t.truncated, path).length === 0;
-  }
-  if (t.base === "ascii") {
-    if (t.arrayKind === "fixed") return false;
-    const s = val ?? "";
-    if (typeof s !== "string") return false;
-    return utf8BytesTrunc(s, sz, t.truncated, path).length === 0;
+    return s.length === 0;
   }
   if (t.arrayKind === "bounded") {
     const arr = val ?? [];
     if (!Array.isArray(arr)) return false;
-    const n = t.truncated ? Math.min(arr.length, sz) : arr.length;
-    return n === 0;
+    return arr.length === 0;
   }
   if (t.arrayKind === "fixed") {
     const arr = val ?? defaultFieldVal(t);
@@ -531,32 +514,21 @@ function measureFieldEndBit(t: TypeRef, val: unknown, pos: number, masked: boole
   if (t.base === "bytes") {
     const b = parseBytesInput(val ?? defaultFieldVal(t), "bytes");
     if (t.arrayKind === "fixed") return pos + sz * 8;
-    const n = t.truncated ? Math.min(b.length, sz) : b.length;
     const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
-    return pos + lb + n * 8;
+    return pos + lb + b.length * 8;
   }
   if (t.base === "string") {
     const s = (val ?? defaultFieldVal(t)) as string;
-    const b = utf8BytesTrunc(s, sz, t.truncated && t.arrayKind === "bounded");
+    const b = utf8Bytes(s);
     if (t.arrayKind === "fixed") return pos + sz * 8;
     const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
     return pos + lb + b.length * 8;
   }
-  if (t.base === "ascii") {
-    const s = (val ?? defaultFieldVal(t)) as string;
-    if (t.arrayKind === "fixed") return pos + sz * 7;
-    const b = utf8BytesTrunc(s, sz, t.truncated, "ascii");
-    const eff = t.truncated ? _utf8Dec.decode(b) : s;
-    const n = Array.from(eff).length;
-    const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
-    return pos + lb + n * 7;
-  }
   if (t.arrayKind === "bounded") {
     const arr = (val ?? []) as unknown[];
-    const n = t.truncated ? Math.min(arr.length, sz) : arr.length;
     const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
     pos += lb;
-    for (let i = 0; i < n; i++) pos = measureElemEndBit(t, arr[i], pos);
+    for (let i = 0; i < arr.length; i++) pos = measureElemEndBit(t, arr[i], pos);
     return pos;
   }
   if (t.arrayKind === "fixed") {
@@ -724,36 +696,6 @@ export function serializeAnnotated(
       }
     }
     segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
-  };
-
-  const pushAsciiSegment = (
-    seg: Omit<AnnotatedSegment, "id" | "startBit" | "bitCount" | "streamBits">,
-    cps: number[],
-  ): void => {
-    const id = segments.length;
-    const startBit = bits.length;
-    const streamChars: number[] = [];
-    for (let ci = 0; ci < cps.length; ci++) {
-      const cp = cps[ci];
-      const chDesc = `'${String.fromCharCode(cp)}' (0x${cp.toString(16).toUpperCase().padStart(2, "0")})`;
-      for (let k = 0; k < 7; k++) {
-        const bit = (cp >>> k) & 1;
-        streamChars.push(bit);
-        bits.push({
-          index: bits.length,
-          bit,
-          segId: id,
-          isControl: false,
-          isPad: false,
-          role: "DATA",
-          path: seg.path,
-          shortLabel: seg.shortLabel,
-          color: seg.color,
-          subInfo: `${seg.path}[${ci}] = ${chDesc} (bit ${k})`,
-        });
-      }
-    }
-    segments.push({ id, startBit, bitCount: cps.length * 7, streamBits: streamChars.join(""), ...seg });
   };
 
   const writeVarUInt = (
@@ -1133,11 +1075,10 @@ export function serializeAnnotated(
     const sz = t.arraySize ?? 0;
 
     if (t.base === "bytes") {
-      let bytesArr = parseBytesInput(val ?? defaultFieldVal(t), path);
+      const bytesArr = parseBytesInput(val ?? defaultFieldVal(t), path);
       if (t.arrayKind === "fixed") {
         if (bytesArr.length !== sz) throw new Error(`OutOfRange: ${path}: expected ${sz} bytes, got ${bytesArr.length}`);
       } else {
-        if (t.truncated && bytesArr.length > sz) bytesArr = bytesArr.subarray(0, sz);
         const minLen = masked ? 1 : 0;
         if (bytesArr.length < minLen || bytesArr.length > sz) {
           throw new Error(`OutOfRange: ${path}: length ${bytesArr.length} outside [${minLen}..${sz}]`);
@@ -1181,7 +1122,7 @@ export function serializeAnnotated(
     if (t.base === "string") {
       const s = val ?? defaultFieldVal(t);
       if (typeof s !== "string") throw new Error(`OutOfRange: ${path}: expected string`);
-      const bytesArr = utf8BytesTrunc(s, sz, t.truncated && t.arrayKind === "bounded", path);
+      const bytesArr = utf8Bytes(s, path);
       if (t.arrayKind === "fixed") {
         if (bytesArr.length !== sz) {
           throw new Error(`OutOfRange: ${path}: expected ${sz} UTF-8 bytes, got ${bytesArr.length}`);
@@ -1225,76 +1166,9 @@ export function serializeAnnotated(
       return;
     }
 
-    if (t.base === "ascii") {
-      const s = val ?? defaultFieldVal(t);
-      if (typeof s !== "string") throw new Error(`OutOfRange: ${path}: expected string for ascii`);
-      const utf8Arr = utf8BytesTrunc(s, sz, t.truncated && t.arrayKind === "bounded", path);
-      const effStr = t.arrayKind === "bounded" && t.truncated ? _utf8Dec.decode(utf8Arr) : s;
-      const chars = Array.from(effStr);
-      if (t.arrayKind === "fixed") {
-        if (utf8Arr.length !== sz || chars.length !== sz) {
-          throw new Error(
-            `OutOfRange: ${path}: expected ${sz} UTF-8 bytes and ASCII chars, got ${utf8Arr.length} bytes / ${chars.length} chars`,
-          );
-        }
-      } else {
-        if (utf8Arr.length > sz) {
-          throw new Error(`OutOfRange: ${path}: UTF-8 byte length ${utf8Arr.length} outside [0..${sz}]`);
-        }
-        const minLen = masked ? 1 : 0;
-        if (chars.length < minLen || chars.length > sz) {
-          throw new Error(`OutOfRange: ${path}: length ${chars.length} outside [${minLen}..${sz}]`);
-        }
-        const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
-        if (lb > 0) {
-          const wireLen = masked ? chars.length - 1 : chars.length;
-          pushSegment({
-            path,
-            shortLabel: `${shortLabel}.len`,
-            role: "LEN",
-            isControl: true,
-            typeLabel: formatTypeDisplay(t),
-            bitCount: lb,
-            rawBits: BigInt(wireLen),
-            valueDesc: masked ? `len=${chars.length} (len-1=${wireLen})` : `len=${chars.length}`,
-            color,
-          });
-        }
-      }
-      const cps: number[] = [];
-      let outStr = "";
-      for (let i = 0; i < chars.length; i++) {
-        let cp = chars[i].codePointAt(0)!;
-        if (cp < 0x20 || cp > 0x7e) {
-          if (!t.clamped) {
-            throw new Error(`OutOfRange: ${path}[${i}]: non-printable/non-ASCII codepoint U+${cp.toString(16).toUpperCase()}`);
-          }
-          cp = 0x3f;
-        }
-        cps.push(cp);
-        outStr += String.fromCharCode(cp);
-      }
-      if (cps.length > 0) {
-        pushAsciiSegment(
-          {
-            path,
-            shortLabel,
-            role: "DATA",
-            isControl: false,
-            typeLabel: formatTypeDisplay(t),
-            valueDesc: `${JSON.stringify(outStr)} (${cps.length}×7b)`,
-            color,
-          },
-          cps,
-        );
-      }
-      return;
-    }
-
     if (t.arrayKind === "bounded") {
-      const rawArr = val ?? [];
-      if (!Array.isArray(rawArr)) throw new Error(`OutOfRange: ${path}: expected Array`);
-      const arr: unknown[] = t.truncated && rawArr.length > sz ? rawArr.slice(0, sz) : rawArr;
+      const arr = val ?? [];
+      if (!Array.isArray(arr)) throw new Error(`OutOfRange: ${path}: expected Array`);
       const minLen = masked ? 1 : 0;
       if (arr.length < minLen || arr.length > sz) {
         throw new Error(`OutOfRange: ${path}: length ${arr.length} outside [${minLen}..${sz}]`);
@@ -1753,36 +1627,6 @@ export function decodeAnnotated(rootDecl: PacketDecl, wireInput: Uint8Array): De
     segments.push({ id, startBit, bitCount: byteArr.length * 8, streamBits: streamChars.join(""), ...seg });
   };
 
-  const pushAsciiSegment = (
-    seg: Omit<AnnotatedSegment, "id" | "startBit" | "bitCount" | "streamBits">,
-    cps: number[],
-  ): void => {
-    const id = segments.length;
-    const startBit = bits.length;
-    const streamChars: number[] = [];
-    for (let ci = 0; ci < cps.length; ci++) {
-      const cp = cps[ci];
-      const chDesc = `'${String.fromCharCode(cp)}' (0x${cp.toString(16).toUpperCase().padStart(2, "0")})`;
-      for (let k = 0; k < 7; k++) {
-        const bit = (cp >>> k) & 1;
-        streamChars.push(bit);
-        bits.push({
-          index: bits.length,
-          bit,
-          segId: id,
-          isControl: false,
-          isPad: false,
-          role: "DATA",
-          path: seg.path,
-          shortLabel: seg.shortLabel,
-          color: seg.color,
-          subInfo: `${seg.path}[${ci}] = ${chDesc} (bit ${k})`,
-        });
-      }
-    }
-    segments.push({ id, startBit, bitCount: cps.length * 7, streamBits: streamChars.join(""), ...seg });
-  };
-
   const readVarUInt = (
     maxB: number,
     path: string,
@@ -2237,54 +2081,6 @@ export function decodeAnnotated(rootDecl: PacketDecl, wireInput: Uint8Array): De
       return str;
     }
 
-    if (t.base === "ascii") {
-      let count = sz;
-      if (t.arrayKind === "bounded") {
-        const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
-        const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
-        count = masked ? wireLen + 1 : wireLen;
-        if (count > sz) throw new Error(`InvalidLength: ${path}: length ${count} > max ${sz}`);
-        if (lb > 0) {
-          pushSegment({
-            path,
-            shortLabel: `${shortLabel}.len`,
-            role: "LEN",
-            isControl: true,
-            typeLabel: formatTypeDisplay(t),
-            bitCount: lb,
-            rawBits: BigInt(wireLen),
-            valueDesc: masked ? `len=${count} (len-1=${wireLen})` : `len=${count}`,
-            color,
-          });
-        }
-      }
-      const cps: number[] = [];
-      let str = "";
-      for (let i = 0; i < count; i++) {
-        const cp = Number(readRawBits(7, `${path}[${i}]`));
-        if (cp < 0x20 || cp > 0x7e) {
-          throw new Error(`OutOfRange: ${path}[${i}]: non-printable ASCII 0x${cp.toString(16).toUpperCase()}`);
-        }
-        cps.push(cp);
-        str += String.fromCharCode(cp);
-      }
-      if (cps.length > 0) {
-        pushAsciiSegment(
-          {
-            path,
-            shortLabel,
-            role: "DATA",
-            isControl: false,
-            typeLabel: formatTypeDisplay(t),
-            valueDesc: `${JSON.stringify(str)} (${cps.length}×7b)`,
-            color,
-          },
-          cps,
-        );
-      }
-      return str;
-    }
-
     if (t.arrayKind === "bounded") {
       const lb = masked ? ceilLog2(sz) : ceilLog2(sz + 1);
       const wireLen = lb > 0 ? Number(readRawBits(lb, `${path}.len`)) : 0;
@@ -2707,7 +2503,7 @@ function sampleLiteralForField(t: TypeRef, idx = 0): string {
     const hex = Array.from({ length: n }, (_, i) => ((0xa0 + i * 17) & 0xff).toString(16).toUpperCase().padStart(2, "0")).join(" ");
     return JSON.stringify(hex);
   }
-  if (t.base === "string" || t.base === "ascii") {
+  if (t.base === "string") {
     const n = t.arrayKind === "fixed" ? sz : Math.min(4, sz);
     return JSON.stringify("ok01".repeat(Math.ceil(n / 4)).slice(0, n));
   }
@@ -2793,7 +2589,7 @@ function sampleJsonForField(t: TypeRef, idx = 0): unknown {
     const n = t.arrayKind === "fixed" ? sz : Math.min(2, sz);
     return Array.from({ length: n }, (_, i) => ((0xa0 + i * 17) & 0xff).toString(16).toUpperCase().padStart(2, "0")).join(" ");
   }
-  if (t.base === "string" || t.base === "ascii") {
+  if (t.base === "string") {
     const n = t.arrayKind === "fixed" ? sz : Math.min(4, sz);
     return "ok01".repeat(Math.ceil(n / 4)).slice(0, n);
   }

@@ -41,13 +41,13 @@ LEB128_MAX_BITS: dict[str, int] = {
 }
 FLOAT_BITS: dict[str, int] = {"float16": 16, "float": 32, "double": 64}
 RESERVED_BASES = {
-    "bool", "uint8", "int8", "bytes", "string", "ascii", "int", "fixed",
+    "bool", "uint8", "int8", "bytes", "string", "int", "fixed",
     *VARINT_BYTES, *FLOAT_BITS,
 }
 KEYWORDS = {
     "syntax", "package", "import", "const", "enum", "flags",
     "struct", "message", "union", "optional", "sparse", "clamped",
-    "truncated", "reserved", "align", "bit", "byte",
+    "reserved", "align", "bit", "byte",
 }
 VALID_ALIGNMENTS = {2, 4, 8, 16, 32, 64}
 
@@ -75,6 +75,7 @@ class ConstDecl:
     package: str
     value: int
     loc: SourceLoc
+    doc: str = ""
 
 
 @dataclasses.dataclass
@@ -86,7 +87,6 @@ class TypeRef:
     elem_optional: bool = False
     sparse: bool = False
     clamped: bool = False
-    truncated: bool = False
     parenthesized_elem: bool = False
     loc: SourceLoc | None = None
     resolved: Decl | None = None  # populated during semantic pass for named types
@@ -141,6 +141,7 @@ class EnumItem:
     name: str
     value: int
     loc: SourceLoc
+    doc: str = ""
 
 
 @dataclasses.dataclass
@@ -153,6 +154,8 @@ class EnumDecl:
     items: list[EnumItem]
     loc: SourceLoc
     schema_hash: int = 0
+    doc: str = ""
+    end_line: int = 0
 
     @property
     def is_signed(self) -> bool:
@@ -191,6 +194,7 @@ class FlagsItem:
     name: str
     bit: int
     loc: SourceLoc
+    doc: str = ""
 
 
 @dataclasses.dataclass
@@ -204,6 +208,8 @@ class FlagsDecl:
     loc: SourceLoc
     valid_mask: int = 0
     schema_hash: int = 0
+    doc: str = ""
+    end_line: int = 0
 
     @property
     def max_bits(self) -> int:
@@ -229,6 +235,8 @@ class Field:
     maskable: bool = False
     mask_index: int | None = None
     zero_bits: int = 0
+    doc: str = ""
+    start_line: int = 0
 
     @property
     def masked_nonzero_savings(self) -> int:
@@ -258,6 +266,8 @@ class StructDecl:
     schema_hash: int = 0
     max_delta_mod64: tuple[int, ...] = ()
     zero_delta_mod64: tuple[int, ...] = ()
+    doc: str = ""
+    end_line: int = 0
 
     @property
     def named_fields(self) -> list[Field]:
@@ -279,6 +289,8 @@ class MessageDecl:
     schema_hash: int = 0
     max_delta_mod64: tuple[int, ...] = ()
     zero_delta_mod64: tuple[int, ...] = ()
+    doc: str = ""
+    end_line: int = 0
 
     @property
     def named_fields(self) -> list[Field]:
@@ -290,6 +302,8 @@ class UnionVariant:
     name: str
     type: TypeRef | None  # None for unit variant
     loc: SourceLoc
+    doc: str = ""
+    start_line: int = 0
 
 
 @dataclasses.dataclass
@@ -304,6 +318,8 @@ class UnionDecl:
     has_align: bool = False
     schema_hash: int = 0
     max_delta_mod64: tuple[int, ...] = ()
+    doc: str = ""
+    end_line: int = 0
 
 
 Decl = Union[EnumDecl, FlagsDecl, StructDecl, MessageDecl, UnionDecl]
@@ -319,6 +335,7 @@ class SchemaFile:
     resolved_imports: list[Path] = dataclasses.field(default_factory=list)
     package_loc: SourceLoc | None = None
     rel_path: Path | None = None
+    doc: str = ""
 
 
 @dataclasses.dataclass
@@ -453,8 +470,6 @@ def base_max_bits(t: TypeRef) -> int:
         return 1
     if b in ("bytes", "string"):
         return 8
-    if b == "ascii":
-        return 7
     if b == "int":
         return t.range_width
     if b == "fixed":
@@ -504,8 +519,6 @@ def base_zero_bits(t: TypeRef) -> int:
         return 1
     if b in ("bytes", "string"):
         return 8
-    if b == "ascii":
-        return 7
     if b == "int":
         return t.range_width
     if b == "fixed":
@@ -587,8 +600,6 @@ def format_field_comment(f: Field) -> str:
         parts.append(f"{t.qnorm_width}b, {t.base}<{t.qnorm_min:g}, {t.qnorm_max:g}> ({sym})")
     elif t.base in LEB128_MAX_BITS:
         parts.append(f"8..{LEB128_MAX_BITS[t.base]}b LEB128")
-    elif t.base == "ascii":
-        parts.append("7b/char ASCII (0x20..0x7E)")
     elif t.base == "string":
         parts.append("8b/byte UTF-8")
     else:
@@ -608,7 +619,6 @@ def format_field_comment(f: Field) -> str:
             ("elem optional", t.elem_optional),
             ("sparse", t.sparse),
             ("clamped", t.clamped),
-            ("truncated", t.truncated),
         )
         if on
     ]
@@ -649,8 +659,39 @@ class Token:
     loc: SourceLoc
 
 
-def tokenize(text: str, path: Path) -> list[Token]:
+@dataclasses.dataclass(frozen=True)
+class Comment:
+    text: str
+    start_line: int
+    end_line: int
+    after_token_idx: int
+    is_trailing: bool
+
+
+def _clean_line_comment(raw: str) -> str:
+    s = raw.rstrip("\r")
+    if s.startswith("/"):
+        s = s[1:]
+    return s.strip()
+
+
+def _clean_block_comment(raw: str) -> str:
+    s = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if s.startswith("*") and (len(s) == 1 or s[1] != "*"):
+        s = s[1:]
+    lines = [re.sub(r"^\s*\*\s?", "", ln).rstrip() for ln in s.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) == 1:
+        return lines[0].strip()
+    return "\n".join(lines).strip()
+
+
+def tokenize_with_comments(text: str, path: Path) -> tuple[list[Token], list[Comment]]:
     tokens: list[Token] = []
+    comments: list[Comment] = []
     i, n = 0, len(text)
     line, col = 1, 1
 
@@ -664,15 +705,30 @@ def tokenize(text: str, path: Path) -> list[Token]:
             line += 1
             col = 1
         elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start_line = line
             i += 2
             col += 2
+            body_start = i
             while i < n and text[i] != "\n":
                 i += 1
                 col += 1
+            after_idx = len(tokens) - 1
+            is_trailing = after_idx >= 0 and tokens[after_idx].loc.line == start_line
+            comments.append(
+                Comment(
+                    text=_clean_line_comment(text[body_start:i]),
+                    start_line=start_line,
+                    end_line=line,
+                    after_token_idx=after_idx,
+                    is_trailing=is_trailing,
+                )
+            )
         elif ch == "/" and i + 1 < n and text[i + 1] == "*":
             start_loc = SourceLoc(path, line, col)
+            start_line = line
             i += 2
             col += 2
+            body_start = i
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 if text[i] == "\n":
                     line += 1
@@ -682,8 +738,21 @@ def tokenize(text: str, path: Path) -> list[Token]:
                 i += 1
             if i + 1 >= n:
                 raise BistroError("Unterminated block comment", start_loc)
+            body_end = i
+            end_line = line
             i += 2
             col += 2
+            after_idx = len(tokens) - 1
+            is_trailing = after_idx >= 0 and tokens[after_idx].loc.line == start_line
+            comments.append(
+                Comment(
+                    text=_clean_block_comment(text[body_start:body_end]),
+                    start_line=start_line,
+                    end_line=end_line,
+                    after_token_idx=after_idx,
+                    is_trailing=is_trailing,
+                )
+            )
         elif ch == "." and i + 1 < n and text[i + 1] == ".":
             tokens.append(Token("DOTDOT", "..", SourceLoc(path, line, col)))
             i += 2
@@ -770,7 +839,11 @@ def tokenize(text: str, path: Path) -> list[Token]:
             raise BistroError(f"Unexpected character {ch!r}", SourceLoc(path, line, col))
 
     tokens.append(Token("EOF", "", SourceLoc(path, line, col)))
-    return tokens
+    return tokens, comments
+
+
+def tokenize(text: str, path: Path) -> list[Token]:
+    return tokenize_with_comments(text, path)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -778,10 +851,43 @@ def tokenize(text: str, path: Path) -> list[Token]:
 # ---------------------------------------------------------------------------
 
 class Parser:
-    def __init__(self, tokens: list[Token], path: Path) -> None:
+    def __init__(self, tokens: list[Token], path: Path, comments: list[Comment] | None = None) -> None:
         self.tokens = tokens
         self.path = path
         self.pos = 0
+        self._comments_after: dict[int, list[Comment]] = {}
+        for c in comments or ():
+            self._comments_after.setdefault(c.after_token_idx, []).append(c)
+
+    def _leading_doc(self, first_tok_idx: int, start_line: int) -> str:
+        cands = self._comments_after.get(first_tok_idx - 1)
+        if not cands:
+            return ""
+        parts: list[str] = []
+        expected_line = start_line - 1
+        for c in reversed(cands):
+            if c.is_trailing:
+                continue
+            if c.end_line == expected_line:
+                if c.text:
+                    parts.append(c.text)
+                expected_line = c.start_line - 1
+            elif c.end_line < expected_line:
+                break
+        parts.reverse()
+        return "\n".join(parts)
+
+    def _trailing_doc(self, tok_idx: int) -> str:
+        cands = self._comments_after.get(tok_idx)
+        if not cands:
+            return ""
+        return "\n".join(c.text for c in cands if c.is_trailing and c.text)
+
+    @staticmethod
+    def _combine_doc(leading: str, trailing: str) -> str:
+        if leading and trailing:
+            return f"{leading}\n{trailing}"
+        return leading or trailing
 
     def peek(self, offset: int = 0) -> Token:
         idx = min(self.pos + offset, len(self.tokens) - 1)
@@ -890,6 +996,7 @@ class Parser:
             else:
                 raise BistroError(f"Expected declaration, got {tok.value!r}", tok.loc)
 
+        file_doc = "\n".join(c.text for c in self._comments_after.get(-1, ()) if c.text)
         return SchemaFile(
             path=self.path,
             package=pkg,
@@ -897,6 +1004,7 @@ class Parser:
             decls=decls,
             consts=consts,
             package_loc=pkg_loc,
+            doc=file_doc,
         )
 
     def _expect_decl_name(self, kind: str) -> str:
@@ -906,14 +1014,18 @@ class Parser:
         return tok.value
 
     def parse_const(self, pkg: str) -> ConstDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "const")
         name = self._expect_decl_name("const")
         self.expect("=")
         val, _ = self.parse_int()
+        semi_idx = self.pos
         self.expect(";")
-        return ConstDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, value=val, loc=kw.loc)
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(semi_idx))
+        return ConstDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, value=val, loc=kw.loc, doc=doc)
 
     def parse_enum(self, pkg: str) -> EnumDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "enum")
         name = self._expect_decl_name("enum")
         self.expect(":")
@@ -937,22 +1049,29 @@ class Parser:
                     f"uint8/16/32/64, or int8/16/32/64, got {raw_base!r}",
                     w_tok.loc,
                 )
+        open_idx = self.pos
         self.expect("{")
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(open_idx))
         items: list[EnumItem] = []
         while self.peek().kind != "}":
+            it_first = self.pos
             it_tok = self.expect("IDENT")
             if it_tok.value in KEYWORDS:
                 raise BistroError(f"Enumerator name {it_tok.value!r} is a reserved keyword", it_tok.loc)
             self.expect("=")
             val, _ = self.parse_int()
+            semi_idx = self.pos
             self.expect(";")
-            items.append(EnumItem(name=it_tok.value, value=val, loc=it_tok.loc))
-        self.expect("}")
+            it_doc = self._combine_doc(self._leading_doc(it_first, it_tok.loc.line), self._trailing_doc(semi_idx))
+            items.append(EnumItem(name=it_tok.value, value=val, loc=it_tok.loc, doc=it_doc))
+        close_tok = self.expect("}")
         return EnumDecl(
-            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items, loc=kw.loc
+            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items,
+            loc=kw.loc, doc=doc, end_line=close_tok.loc.line,
         )
 
     def parse_flags(self, pkg: str) -> FlagsDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "flags")
         name = self._expect_decl_name("flags")
         self.expect(":")
@@ -969,19 +1088,25 @@ class Parser:
                     f"Flags underlying type must be ubits1..ubits64 or uint8, got {raw_base!r}",
                     w_tok.loc,
                 )
+        open_idx = self.pos
         self.expect("{")
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(open_idx))
         items: list[FlagsItem] = []
         while self.peek().kind != "}":
+            it_first = self.pos
             it_tok = self.expect("IDENT")
             if it_tok.value in KEYWORDS:
                 raise BistroError(f"Flag name {it_tok.value!r} is a reserved keyword", it_tok.loc)
             self.expect("=")
             bit_val, _ = self.parse_uint()
+            semi_idx = self.pos
             self.expect(";")
-            items.append(FlagsItem(name=it_tok.value, bit=bit_val, loc=it_tok.loc))
-        self.expect("}")
+            it_doc = self._combine_doc(self._leading_doc(it_first, it_tok.loc.line), self._trailing_doc(semi_idx))
+            items.append(FlagsItem(name=it_tok.value, bit=bit_val, loc=it_tok.loc, doc=it_doc))
+        close_tok = self.expect("}")
         return FlagsDecl(
-            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items, loc=kw.loc
+            name=name, fqn=f"{pkg}.{name}", package=pkg, base_type=base_type, width=width, items=items,
+            loc=kw.loc, doc=doc, end_line=close_tok.loc.line,
         )
 
     def parse_type(self, allow_sparse: bool = True) -> TypeRef:
@@ -990,7 +1115,7 @@ class Parser:
 
         while (
             self.peek().kind == "IDENT"
-            and self.peek().value in {"optional", "sparse", "clamped", "truncated"}
+            and self.peek().value in {"optional", "sparse", "clamped"}
             and self.peek(1).kind != "."
         ):
             m_tok = self.advance()
@@ -1021,15 +1146,10 @@ class Parser:
                 raise BistroError("'clamped' is an element modifier; place it inside '(...)'", paren_tok.loc)
             while (
                 self.peek().kind == "IDENT"
-                and self.peek().value in {"optional", "sparse", "clamped", "truncated"}
+                and self.peek().value in {"optional", "sparse", "clamped"}
                 and self.peek(1).kind != "."
             ):
                 em_tok = self.advance()
-                if em_tok.value == "truncated":
-                    raise BistroError(
-                        "'truncated' applies to the bounded array '[..Max]'; place it before '(...)'",
-                        em_tok.loc,
-                    )
                 if em_tok.value == "sparse" and not allow_sparse:
                     raise BistroError("'sparse' modifier is not allowed on union variants", em_tok.loc)
                 if em_tok.value in elem_mods:
@@ -1048,7 +1168,6 @@ class Parser:
             elem_optional=("optional" in elem_mods),
             sparse=("sparse" in elem_mods) if parenthesized else ("sparse" in mods),
             clamped=("clamped" in elem_mods) if parenthesized else ("clamped" in mods),
-            truncated=("truncated" in mods),
             parenthesized_elem=parenthesized,
             loc=loc,
         )
@@ -1181,21 +1300,33 @@ class Parser:
         self.expect("]")
 
     def parse_member(self) -> Field:
+        first_idx = self.pos
         tok = self.peek()
+        start_line = tok.loc.line
         if tok.kind == "IDENT" and tok.value == "reserved":
             kw = self.advance()
             nbits, nloc = self.parse_int()
+            semi_idx = self.pos
             self.expect(";")
             if not (1 <= nbits <= 64):
                 raise BistroError(f"reserved bit count must be in 1..64, got {nbits}", nloc)
-            return Field(name="", type=None, loc=kw.loc, kind="reserved", reserved_bits=nbits)
+            doc = self._combine_doc(self._leading_doc(first_idx, start_line), self._trailing_doc(semi_idx))
+            return Field(
+                name="", type=None, loc=kw.loc, kind="reserved", reserved_bits=nbits,
+                doc=doc, start_line=start_line,
+            )
         if tok.kind == "IDENT" and tok.value == "align":
             kw = self.advance()
             abits, aloc = self.parse_int()
+            semi_idx = self.pos
             self.expect(";")
             if abits not in VALID_ALIGNMENTS:
                 raise BistroError(f"align must be one of 2, 4, 8, 16, 32, 64, got {abits}", aloc)
-            return Field(name="", type=None, loc=kw.loc, kind="align", align_bits=abits)
+            doc = self._combine_doc(self._leading_doc(first_idx, start_line), self._trailing_doc(semi_idx))
+            return Field(
+                name="", type=None, loc=kw.loc, kind="align", align_bits=abits,
+                doc=doc, start_line=start_line,
+            )
         if tok.kind == "IDENT" and tok.value in ("bit", "byte"):
             kw = self.advance()
             dkind: Literal["bit", "byte"] = "bit" if kw.value == "bit" else "byte"
@@ -1203,59 +1334,94 @@ class Parser:
             while self.peek().kind == ",":
                 self.advance()
                 items.append(self.parse_bound())
+            semi_idx = self.pos
             self.expect(";")
-            return Field(name="", type=None, loc=kw.loc, kind=dkind, const_items=items)
+            doc = self._combine_doc(self._leading_doc(first_idx, start_line), self._trailing_doc(semi_idx))
+            return Field(
+                name="", type=None, loc=kw.loc, kind=dkind, const_items=items,
+                doc=doc, start_line=start_line,
+            )
 
         t = self.parse_type(allow_sparse=True)
         name_tok = self.expect("IDENT")
         if name_tok.value in KEYWORDS:
             raise BistroError(f"Field name {name_tok.value!r} is a reserved keyword", name_tok.loc)
         self._parse_array_suffix(t)
+        semi_idx = self.pos
         self.expect(";")
-        return Field(name=name_tok.value, type=t, loc=name_tok.loc, kind="field")
+        doc = self._combine_doc(self._leading_doc(first_idx, start_line), self._trailing_doc(semi_idx))
+        return Field(name=name_tok.value, type=t, loc=name_tok.loc, kind="field", doc=doc, start_line=start_line)
 
     def parse_struct(self, pkg: str) -> StructDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "struct")
         name = self._expect_decl_name("struct")
+        open_idx = self.pos
         self.expect("{")
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(open_idx))
         fields: list[Field] = []
         while self.peek().kind != "}":
             fields.append(self.parse_member())
-        self.expect("}")
-        return StructDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
+        close_tok = self.expect("}")
+        return StructDecl(
+            name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields,
+            loc=kw.loc, doc=doc, end_line=close_tok.loc.line,
+        )
 
     def parse_message(self, pkg: str) -> MessageDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "message")
         name = self._expect_decl_name("message")
+        open_idx = self.pos
         self.expect("{")
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(open_idx))
         fields: list[Field] = []
         while self.peek().kind != "}":
             fields.append(self.parse_member())
-        self.expect("}")
-        return MessageDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields, loc=kw.loc)
+        close_tok = self.expect("}")
+        return MessageDecl(
+            name=name, fqn=f"{pkg}.{name}", package=pkg, fields=fields,
+            loc=kw.loc, doc=doc, end_line=close_tok.loc.line,
+        )
 
     def parse_union(self, pkg: str) -> UnionDecl:
+        first_idx = self.pos
         kw = self.expect("IDENT", "union")
         name = self._expect_decl_name("union")
+        open_idx = self.pos
         self.expect("{")
+        doc = self._combine_doc(self._leading_doc(first_idx, kw.loc.line), self._trailing_doc(open_idx))
         variants: list[UnionVariant] = []
         while self.peek().kind != "}":
+            v_first = self.pos
+            v_start_line = self.peek().loc.line
             if self.peek().kind == "IDENT" and self.peek(1).kind == ";":
                 v_tok = self.advance()
                 if v_tok.value in KEYWORDS or is_builtin_base(v_tok.value):
                     raise BistroError(f"Invalid unit variant name {v_tok.value!r}", v_tok.loc)
+                semi_idx = self.pos
                 self.expect(";")
-                variants.append(UnionVariant(name=v_tok.value, type=None, loc=v_tok.loc))
+                v_doc = self._combine_doc(self._leading_doc(v_first, v_start_line), self._trailing_doc(semi_idx))
+                variants.append(
+                    UnionVariant(name=v_tok.value, type=None, loc=v_tok.loc, doc=v_doc, start_line=v_start_line)
+                )
             else:
                 t = self.parse_type(allow_sparse=False)
                 v_tok = self.expect("IDENT")
                 if v_tok.value in KEYWORDS:
                     raise BistroError(f"Variant name {v_tok.value!r} is a reserved keyword", v_tok.loc)
                 self._parse_array_suffix(t)
+                semi_idx = self.pos
                 self.expect(";")
-                variants.append(UnionVariant(name=v_tok.value, type=t, loc=v_tok.loc))
-        self.expect("}")
-        return UnionDecl(name=name, fqn=f"{pkg}.{name}", package=pkg, variants=variants, loc=kw.loc)
+                v_doc = self._combine_doc(self._leading_doc(v_first, v_start_line), self._trailing_doc(semi_idx))
+                variants.append(
+                    UnionVariant(name=v_tok.value, type=t, loc=v_tok.loc, doc=v_doc, start_line=v_start_line)
+                )
+        close_tok = self.expect("}")
+        return UnionDecl(
+            name=name, fqn=f"{pkg}.{name}", package=pkg, variants=variants,
+            loc=kw.loc, doc=doc, end_line=close_tok.loc.line,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1355,11 +1521,8 @@ def _validate_and_normalize_type(
     if t.parenthesized_elem:
         if t.array_kind == "none":
             raise BistroError("Parenthesized element type requires an array bound ('[N]' or '[..Max]')", t.loc)
-        if t.base in ("bytes", "string", "ascii"):
+        if t.base in ("bytes", "string"):
             raise BistroError(f"Parenthesized element type is not allowed on {t.base!r}", t.loc)
-
-    if t.truncated and t.array_kind != "bounded":
-        raise BistroError("'truncated' is only allowed on bounded '[..Max]' arrays/strings", t.loc)
 
     if t.base == "int":
         if t.range_min_ref is not None:
@@ -1401,12 +1564,12 @@ def _validate_and_normalize_type(
             raise BistroError(f"Invalid bit width in {t.base!r} (allowed {kind}{lo}..{kind}{hi})", t.loc)
         return
 
-    if t.base in ("bytes", "string", "ascii"):
+    if t.base in ("bytes", "string"):
         if t.array_kind == "none":
             raise BistroError(f"{t.base!r} requires a fixed or bounded length ({t.base}[N] or {t.base}[..Max])", t.loc)
         if t.sparse:
             raise BistroError(f"'sparse' is not allowed on {t.base!r}", t.loc)
-        if t.clamped and t.base != "ascii":
+        if t.clamped:
             raise BistroError(f"'clamped' is not allowed on {t.base!r}", t.loc)
         return
 
@@ -1426,8 +1589,6 @@ def _validate_and_normalize_type(
 def _type_can_be_zero(t: TypeRef) -> bool:
     if t.optional or t.elem_optional or t.sparse or t.array_kind == "bounded":
         return True
-    if t.base == "ascii":
-        return False  # 0x00 is non-printable
     if t.base == "int":
         assert t.range_min is not None and t.range_max is not None
         return t.range_min <= 0 <= t.range_max
@@ -1457,8 +1618,6 @@ def _canonical_type_sig(t: TypeRef) -> str:
         sig = "bytes"
     elif b == "string":
         sig = "str"
-    elif b == "ascii":
-        sig = "asc"
     elif b == "int":
         sig = f"r({t.range_min},{t.range_max})"
     elif parse_qnorm_prim(b) is not None:
@@ -1596,7 +1755,8 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise BistroError(f"Schema file {path} is not valid UTF-8: {exc}") from exc
-        sf = Parser(tokenize(text, path), path).parse_file()
+        toks, comments = tokenize_with_comments(text, path)
+        sf = Parser(toks, path, comments).parse_file()
         for rel, loc in sf.imports:
             imp_path = _find_import(rel, path, include_dirs, loc)
             sf.resolved_imports.append(imp_path)
@@ -1827,7 +1987,6 @@ def compile_schema(root_path: Path, include_dirs: list[Path] | None = None) -> C
                         optional=False,
                         elem_optional=False,
                         sparse=False,
-                        truncated=False,
                         parenthesized_elem=False,
                     )
                     if not _type_can_be_zero(base_t) or base_zero_bits(base_t) < 2:
@@ -2027,6 +2186,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--csharp-out", type=Path, help="Output directory for C# (.NET 8+) files")
     ap.add_argument("--python-out", type=Path, help="Output directory for Python modules")
     ap.add_argument("--js-out", type=Path, help="Output directory for JavaScript ES modules")
+    ap.add_argument("--markdown-out", "--md-out", dest="markdown_out", type=Path,
+                    help="Output directory for Markdown documentation")
     ap.add_argument("--print-info", action="store_true", help="Print resolved schema summary and SchemaHash")
     ap.add_argument("--Werror", action="store_true", help="Treat naming warnings as errors")
     ap.add_argument("--clang-format", action="store_true",
@@ -2075,6 +2236,7 @@ def main(argv: list[str] | None = None) -> int:
         (args.csharp_out, "bistroc_generator_csharp"),
         (args.python_out, "bistroc_generator_python"),
         (args.js_out, "bistroc_generator_js"),
+        (args.markdown_out, "bistroc_generator_markdown"),
     ]
     for out_dir, mod_name in targets:
         if out_dir is not None:

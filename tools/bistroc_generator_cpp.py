@@ -150,7 +150,7 @@ def _field_cpp_type(t: TypeRef, cur_pkg: str) -> str:
             if t.array_kind == "fixed"
             else f"bistro::bytes<{t.array_size}>"
         )
-    elif t.base in ("string", "ascii"):
+    elif t.base == "string":
         inner = (
             f"std::array<char, {t.array_size}>"
             if t.array_kind == "fixed"
@@ -173,7 +173,7 @@ def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.resolved is not None:
         return decl_align[t.resolved.fqn]
     b = t.base
-    if b in ("bool", "bytes", "string", "ascii"):
+    if b in ("bool", "bytes", "string"):
         return 1
     if b == "float16":
         return 2
@@ -194,7 +194,7 @@ def _base_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 
 
 def _field_cpp_align(t: TypeRef, decl_align: dict[str, int]) -> int:
-    if t.base in ("bytes", "string", "ascii"):
+    if t.base in ("bytes", "string"):
         return 1
     return _base_cpp_align(t, decl_align)
 
@@ -205,7 +205,7 @@ def _align_up(val: int, align: int) -> int:
 
 def _field_cpp_size(t: TypeRef, decl_align: dict[str, int], decl_size: dict[str, int]) -> int:
     ea = _field_cpp_align(t, decl_align)
-    if t.base in ("bytes", "string", "ascii"):
+    if t.base in ("bytes", "string"):
         esz = 1
     elif t.resolved is not None:
         esz = decl_size[t.resolved.fqn]
@@ -304,8 +304,6 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
             feats.add(f"{prefix}FEAT_SPARSE")
         if t.clamped:
             feats.add(f"{prefix}FEAT_CLAMPED")
-        if t.truncated:
-            feats.add(f"{prefix}FEAT_TRUNCATED")
         if t.array_kind == "fixed":
             feats.add(f"{prefix}FEAT_FIXED")
         elif t.array_kind == "bounded":
@@ -315,9 +313,6 @@ def _compute_features_for_decls(decls: Iterable[Decl], prefix: str = "") -> str:
             return
         if t.base == "string":
             feats.add(f"{prefix}FEAT_STRING")
-            return
-        if t.base == "ascii":
-            feats.add(f"{prefix}FEAT_ASCII")
             return
 
         if t.resolved is not None:
@@ -409,8 +404,6 @@ def _field_op_info(
         flags.append("detail::FL_SPARSE")
     if t.clamped:
         flags.append("detail::FL_CLAMPED")
-    if t.truncated:
-        flags.append("detail::FL_TRUNCATED")
 
     bound = t.array_size or 0
     sub_idx = 0
@@ -429,8 +422,6 @@ def _field_op_info(
         base_op, param, esz_hint = "detail::OP_UBITS", 8, 1
     elif t.base == "string":
         base_op, param, esz_hint = "detail::OP_STRING", 8, 1
-    elif t.base == "ascii":
-        base_op, param, esz_hint = "detail::OP_ASCII", 7, 1
     elif t.resolved is not None:
         fqn = _fqn_cpp(t.resolved)
         if isinstance(t.resolved, EnumDecl):

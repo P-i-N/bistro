@@ -7,7 +7,7 @@ using System.Text.Unicode;
 
 namespace Bistro;
 
-/// Bit-level sizing, ZigZag, quantized float, and UTF-8/ASCII helpers.
+/// Bit-level sizing, ZigZag, quantized float, and UTF-8 helpers.
 public static class BitCodec
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -278,21 +278,4 @@ public static class BitCodec
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsValidUtf8(ReadOnlySpan<byte> utf8) => Utf8.IsValid(utf8);
-
-    public static bool TryCountUtf8Codepoints(ReadOnlySpan<byte> utf8, out int count)
-    {
-        count = 0;
-        int i = 0;
-        while (i < utf8.Length)
-        {
-            if (Rune.DecodeFromUtf8(utf8.Slice(i), out _, out int consumed) != OperationStatus.Done || consumed <= 0)
-            {
-                count = 0;
-                return false;
-            }
-            i += consumed;
-            count++;
-        }
-        return true;
-    }
 }

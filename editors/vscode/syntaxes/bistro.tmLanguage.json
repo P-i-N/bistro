@@ -237,11 +237,11 @@
     },
     "modifiers": {
       "name": "storage.modifier.bistro",
-      "match": "\\b(optional|sparse|clamped|truncated)\\b"
+      "match": "\\b(optional|sparse|clamped)\\b"
     },
     "builtin-types": {
       "name": "support.type.primitive.bistro",
-      "match": "\\b(bool|uint8|uint16|uint32|uint64|int8|int16|int32|int64|float16|float|double|bytes|string|ascii|ubits(?:[1-9]|[1-5][0-9]|6[0-4])|sbits(?:[2-9]|[1-5][0-9]|6[0-4]))\\b"
+      "match": "\\b(bool|uint8|uint16|uint32|uint64|int8|int16|int32|int64|float16|float|double|bytes|string|ubits(?:[1-9]|[1-5][0-9]|6[0-4])|sbits(?:[2-9]|[1-5][0-9]|6[0-4]))\\b"
     },
     "strings": {
       "name": "string.quoted.double.bistro",

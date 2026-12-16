@@ -22,7 +22,7 @@ enum class error : uint8_t
 {
 	/// encode: the output span is too short.
 	BUFFER_TOO_SMALL,
-	/// encode/decode: a value is outside its bit-width, normalized range, enum set, flags mask, UTF-8/ASCII rules, or capacity.
+	/// encode/decode: a value is outside its bit-width, normalized range, enum set, flags mask, UTF-8 rules, or capacity.
 	OUT_OF_RANGE,
 	/// decode: the input span ends before all required bits are read.
 	UNEXPECTED_EOF,
@@ -32,7 +32,7 @@ enum class error : uint8_t
 	INVALID_ENUM,
 	/// decode: a union tag is outside `0..K - 1`.
 	INVALID_TAG,
-	/// decode: a bounded array, bytes, string, or ascii length exceeds its maximum bound.
+	/// decode: a bounded array, bytes, or string length exceeds its maximum bound.
 	INVALID_LENGTH,
 	/// decode: a bounded LEB128 varint is non-canonical (final chunk is zero on multi-chunk encoding).
 	INVALID_VARINT,

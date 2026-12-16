@@ -185,7 +185,7 @@ def main() -> int:
             nz=cmd.NonZeroMessage(required_pkt=cmd.Packet.make_Ping(), tag_id=77),
         ).encode()
 
-        # BISTRO v1 feature vectors: int<>, qnormW<>, fixed<>, flags, string, ascii, sparse/clamped/truncated, reserved, align
+        # BISTRO v1 feature vectors: int<>, qnormW<>, fixed<>, flags, string, sparse/clamped, reserved, align
         v_rf = cmd.RangeFixedStruct(
             offset_u=17, offset_s=-3, neg_only=-42, temp_c=23.5, level=15.5, ratio=0.5, sym=0.0
         ).encode()
@@ -193,25 +193,20 @@ def main() -> int:
             sensor_flags=cmd.SensorFlags.ACTIVE | cmd.SensorFlags.ERROR,
             tag_fixed="ABCD",
             label="café",
-            trunc_str="abcd€",
-            code_fixed="NOD1",
-            short_asc="ok!",
-            safe_asc="café\n",
-            safe_trunc_asc="a\nb\tcdef",
+            short_str="abcd",
             c_u4=99,
             c_s4=-99,
             c_range=3,
             c_qnorm=2.0,
             c_fixed=15.0,
-            trunc_arr=[1, 2, 3, 4, 5],
-            trunc_bytes=b"\xAA\xBB\xCC\xDD",
+            short_arr=[1, 2, 3],
+            short_bytes=b"\xAA\xBB\xCC",
             sparse_u32=0x123456,
             sparse_arr=[1, 2],
             sparse_struct=cb.AccelVec(x=-0.5, y=0.0, z=0.5),
         ).encode()
         v_tc_sparse_zero = cmd.TextAndClamped(
             tag_fixed="\0\0\0\0",
-            code_fixed="    ",
             c_range=10,
             c_fixed=0.0,
         ).encode()
@@ -459,18 +454,14 @@ int main()
 	tc.sensor_flags = SensorFlags::ACTIVE | SensorFlags::ERROR;
 	tc.tag_fixed = {{ 'A', 'B', 'C', 'D' }};
 	(void)tc.label.assign( "caf\\xC3\\xA9" );
-	tc.trunc_str.assign_truncated( "abcd\\xE2\\x82\\xAC" );
-	tc.code_fixed = {{ 'N', 'O', 'D', '1' }};
-	(void)tc.short_asc.assign( "ok!" );
-	(void)tc.safe_asc.assign( "caf\\xC3\\xA9\\n" );
-	(void)tc.safe_trunc_asc.assign( "a\\nb\\tc" );
+	tc.short_str.assign_truncated( "abcd\\xE2\\x82\\xAC" );
 	tc.c_u4 = 99u;
 	tc.c_s4 = -99;
 	tc.c_range = 3;
 	tc.c_qnorm = 2.0f;
 	tc.c_fixed = 15.0f;
-	tc.trunc_arr.assign_truncated( std::array<uint8_t, 5>{{ 1, 2, 3, 4, 5 }} );
-	tc.trunc_bytes.assign_truncated( std::array<uint8_t, 4>{{ 0xAAu, 0xBBu, 0xCCu, 0xDDu }} );
+	tc.short_arr.assign_truncated( std::array<uint8_t, 5>{{ 1, 2, 3, 4, 5 }} );
+	tc.short_bytes.assign_truncated( std::array<uint8_t, 4>{{ 0xAAu, 0xBBu, 0xCCu, 0xDDu }} );
 	tc.sparse_u32 = 0x123456u;
 	tc.sparse_arr = {{ {{ 1, 2 }} }};
 	tc.sparse_struct = AccelVec{{ -0.5f, 0.0f, 0.5f }};
@@ -479,7 +470,6 @@ int main()
 		std::array<uint8_t, {len(v_tc)}>{{ {hex_array(v_tc)} }} );
 
 	TextAndClamped tc0{{}};
-	tc0.code_fixed = {{ ' ', ' ', ' ', ' ' }};
 	tc0.c_range = 10;
 	ok &= verify_vector( "text_clamped_sparse_zero",
 		tc0,
@@ -780,19 +770,14 @@ internal static class Program
         }};
         "ABCD"u8.CopyTo(tc.TagFixed.AsSpan());
         tc.Label.TrySet("café");
-        tc.TruncStr.TrySetTruncated("abcd€");
-        "NOD1"u8.CopyTo(tc.CodeFixed.AsSpan());
-        tc.ShortAsc.TrySet("ok!");
-        tc.SafeAsc.TrySet("café\\n");
-        tc.SafeTruncAsc.TrySet("a\\nb\\tc");
-        tc.TruncArr.SetTruncated(new byte[] {{ 1, 2, 3, 4, 5 }});
-        tc.TruncBytes.SetTruncated(new byte[] {{ 0xAA, 0xBB, 0xCC, 0xDD }});
+        tc.ShortStr.TrySetTruncated("abcd€");
+        tc.ShortArr.SetTruncated(new byte[] {{ 1, 2, 3, 4, 5 }});
+        tc.ShortBytes.SetTruncated(new byte[] {{ 0xAA, 0xBB, 0xCC, 0xDD }});
         tc.SparseArr.TryAdd(1);
         tc.SparseArr.TryAdd(2);
         ok &= Verify("text_clamped", tc, new byte[] {{ {hex_array_cs(v_tc)} }});
 
         var tc0 = new TextAndClamped {{ CRange = 10 }};
-        "    "u8.CopyTo(tc0.CodeFixed.AsSpan());
         ok &= Verify("text_clamped_sparse_zero", tc0, new byte[] {{ {hex_array_cs(v_tc_sparse_zero)} }});
 
         ok &= Verify("align_struct",
@@ -1032,18 +1017,14 @@ verify("text_clamped", TextAndClamped,
     sensor_flags: SensorFlags.ACTIVE | SensorFlags.ERROR,
     tag_fixed: "ABCD",
     label: "café",
-    trunc_str: "abcd€",
-    code_fixed: "NOD1",
-    short_asc: "ok!",
-    safe_asc: "café\\n",
-    safe_trunc_asc: "a\\nb\\tcdef",
+    short_str: "abcd",
     c_u4: 99,
     c_s4: -99,
     c_range: 3,
     c_qnorm: 2.0,
     c_fixed: 15.0,
-    trunc_arr: [1, 2, 3, 4, 5],
-    trunc_bytes: new Uint8Array([0xAA, 0xBB, 0xCC, 0xDD]),
+    short_arr: [1, 2, 3],
+    short_bytes: new Uint8Array([0xAA, 0xBB, 0xCC]),
     sparse_u32: 0x123456,
     sparse_arr: [1, 2],
     sparse_struct: new AccelVec({{ x: -0.5, y: 0.0, z: 0.5 }}),
@@ -1051,7 +1032,7 @@ verify("text_clamped", TextAndClamped,
   [{hex_array_js(v_tc)}]);
 
 verify("text_clamped_sparse_zero", TextAndClamped,
-  new TextAndClamped({{ tag_fixed: "\\0\\0\\0\\0", code_fixed: "    ", c_range: 10, c_fixed: 0.0 }}),
+  new TextAndClamped({{ tag_fixed: "\\0\\0\\0\\0", c_range: 10, c_fixed: 0.0 }}),
   [{hex_array_js(v_tc_sparse_zero)}]);
 
 verify("align_struct", AlignStruct,
@@ -1172,9 +1153,14 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
             "requires a fixed or bounded length",
         )
         expect_compile_error(
-            "bare_ascii",
-            'syntax = "bistro1"; package p; struct S { ascii a; }',
-            "requires a fixed or bounded length",
+            "removed_ascii",
+            'syntax = "bistro1"; package p; struct S { ascii a[..4]; }',
+            "Unknown type 'ascii'",
+        )
+        expect_compile_error(
+            "removed_truncated",
+            'syntax = "bistro1"; package p; struct S { truncated string s[..4]; }',
+            "Expected",
         )
         expect_compile_error(
             "old_array_syntax",
@@ -1205,11 +1191,6 @@ console.log("wire_compat (JS): all vectors + 65536 float16 values bit-identical"
             "sparse_string",
             'syntax = "bistro1"; package p; struct S { sparse string s[..4]; }',
             "'sparse' is not allowed on 'string'",
-        )
-        expect_compile_error(
-            "sparse_ascii",
-            'syntax = "bistro1"; package p; struct S { sparse ascii a[..4]; }',
-            "'sparse' is not allowed on 'ascii'",
         )
         expect_compile_error(
             "sparse_bool_array",
@@ -2221,9 +2202,7 @@ message RegPacket {
   clamped fixed<-0.1, -0.095, 0.0000000005> fx_neg;
   fixed<-0.3, 0.3, 0.1> fx_zero;
   qnorm8<-10.0, 1.0> qn_asym;
-  clamped ascii asc_fixed[4];
-  clamped truncated ascii asc_trunc[..4];
-  truncated string str_trunc[..4];
+  string str_short[..4];
   ubits31 u31;
   Eu31 e31;
   Es32 es32;
@@ -2290,9 +2269,7 @@ message RegPacket {
             fx_neg=-0.1,
             fx_zero=0.0,
             qn_asym=1.0,
-            asc_fixed="caf\n",
-            asc_trunc="héllo",  # 6 UTF-8 bytes -> truncates on UTF-8 boundary to "hél" (4B, 3 cps) -> "h?l"
-            str_trunc="a€z",    # 'a' (1B) + '€' (3B) + 'z' (1B) -> truncates to "a€" (4B)
+            str_short="a€",    # 'a' (1B) + '€' (3B) = 4B
             u31=0x7FFFFFFF,
             e31=reg_mod.Eu31.TOP,
             es32=reg_mod.Es32.BIG_NEG,
@@ -2311,9 +2288,7 @@ message RegPacket {
             fx_neg=-1.0,      # below min -> clamps to -0.1 (q=0)
             fx_zero=0.0,
             qn_asym=1.0,
-            asc_fixed="caf?",
-            asc_trunc="h?l",
-            str_trunc="a€",
+            str_short="a€",
             u31=0x7FFFFFFF,
             e31=reg_mod.Eu31.TOP,
             es32=reg_mod.Es32.BIG_NEG,
@@ -2330,29 +2305,27 @@ message RegPacket {
         rp_dec, rp_n = reg_mod.RegPacket.decode(rp_edge_wire)
         assert rp_n == len(rp_edge_wire)
         assert rp_dec.fx_zero == 0.0 and rp_dec.qn_asym == 1.0
-        assert rp_dec.asc_fixed == "caf?" and rp_dec.asc_trunc == "h?l" and rp_dec.str_trunc == "a€"
+        assert rp_dec.str_short == "a€"
         assert rp_dec.cu8 == 0 and rp_dec.scu8 == 0
         assert rp_dec.i64_full == -9223372036854775808 and rp_dec.u64_full == 18446744073709551615
 
-        # "café" is 5 UTF-8 bytes (4 codepoints) -> MUST fail ascii[4] (byte capacity 4)
+        # "a€z" is 5 UTF-8 bytes -> MUST fail string[..4] (byte capacity 4)
         try:
             reg_mod.RegPacket(
-                fx_pos=1.3, fx_neg=-0.1, asc_fixed="café",
+                fx_pos=1.3, fx_neg=-0.1, str_short="a€z",
                 i64_full=0, u64_full=0,
             ).encode()
-            raise AssertionError("Expected OUT_OF_RANGE for 5-byte UTF-8 'café' in ascii[4]")
+            raise AssertionError("Expected OUT_OF_RANGE for 5-byte UTF-8 'a€z' in string[..4]")
         except reg_mod.BistroCodecError as exc:
             assert exc.code == reg_mod.BistroErrorCode.OUT_OF_RANGE
 
-        # Vector 4: Emoji UTF-8 truncation ("😀😀a" -> 9B -> 4B "😀" -> 1 cp "?") + nested union variant
+        # Vector 4: 4-byte emoji UTF-8 string + nested union variant
         rp_emoji = reg_mod.RegPacket(
             fx_pos=1.4,
             fx_neg=-0.095,
             fx_zero=-0.3,
             qn_asym=0.0,
-            asc_fixed="ABCD",
-            asc_trunc="😀😀a",
-            str_trunc="😀a",
+            str_short="😀",
             u31=0,
             e31=reg_mod.Eu31.ZERO,
             es32=reg_mod.Es32.ZERO,
@@ -2367,7 +2340,7 @@ message RegPacket {
         )
         rp_emoji_wire = rp_emoji.encode()
         rp_emoji_dec, _ = reg_mod.RegPacket.decode(rp_emoji_wire)
-        assert rp_emoji_dec.asc_trunc == "?" and rp_emoji_dec.str_trunc == "😀"
+        assert rp_emoji_dec.str_short == "😀"
 
         # Compile & run C++23 at -O2 against all regression vectors + BigRam (>4095B sizeof)
         reg_cpp_src = tmp / "check_reg.cpp"
@@ -2440,9 +2413,7 @@ int main()
 		tx.fx_neg = -0.1f;
 		tx.fx_zero = 0.0f;
 		tx.qn_asym = 1.0f;
-		tx.asc_fixed = {{ 'c', 'a', 'f', '\\n' }};
-		if ( !tx.asc_trunc.assign_truncated( "h\\xC3\\xA9llo" ) ) return 19;
-		if ( !tx.str_trunc.assign_truncated( "a\\xE2\\x82\\xACz" ) ) return 20;
+		if ( !tx.str_short.assign_truncated( "a\\xE2\\x82\\xACz" ) ) return 20;
 		tx.u31 = 0x7FFFFFFFu;
 		tx.e31 = Eu31::TOP;
 		tx.es32 = Es32::BIG_NEG;
@@ -2461,7 +2432,7 @@ int main()
 		RegPacket rx{{}};
 		auto r = bistro::decode( exp_edge, rx );
 		if ( !r || *r != exp_edge.size() || rx.fx_zero != 0.0f || rx.qn_asym != 1.0f ) return 22;
-		if ( rx.asc_trunc.view() != "h?l" || rx.str_trunc.view() != "a\\xE2\\x82\\xAC" ) return 23;
+		if ( rx.str_short.view() != "a\\xE2\\x82\\xAC" ) return 23;
 
 		constexpr std::array<uint8_t, {len(rp_emoji_wire)}> exp_emoji{{ {hex_array(rp_emoji_wire)} }};
 		RegPacket tx2{{}};
@@ -2469,9 +2440,7 @@ int main()
 		tx2.fx_neg = -0.095f;
 		tx2.fx_zero = -0.3f;
 		tx2.qn_asym = 0.0f;
-		tx2.asc_fixed = {{ 'A', 'B', 'C', 'D' }};
-		if ( !tx2.asc_trunc.assign_truncated( "\\xF0\\x9F\\x98\\x80\\xF0\\x9F\\x98\\x80" "a" ) ) return 24;
-		if ( !tx2.str_trunc.assign_truncated( "\\xF0\\x9F\\x98\\x80" "a" ) ) return 25;
+		if ( !tx2.str_short.assign_truncated( "\\xF0\\x9F\\x98\\x80" "a" ) ) return 25;
 		tx2.cu8 = 200u;
 		tx2.i64_full = std::numeric_limits<int64_t>::max();
 		tx2.cu = ComplexUnion::make_nested( InnerUnion::make_byte_val( 77u ) );
@@ -2540,7 +2509,7 @@ internal static class Program
         if (Pad64.Decode(new byte[] {{ {hex_array_cs(bytes(bad_pad_aln64))} }}, out _, out _) != BistroError.InvalidPadding) return 6;
         if (Pad64.Decode(new byte[] {{ {hex_array_cs(bytes(bad_pad_res64))} }}, out _, out _) != BistroError.InvalidPadding) return 7;
 
-        // RegPacket edge vector (includes union with optional, long.MinValue, UTF-8 byte-truncated ascii)
+        // RegPacket edge vector (includes union with optional, long.MinValue, UTF-8 string)
         ReadOnlySpan<byte> expEdge = new byte[] {{ {hex_array_cs(rp_edge_wire)} }};
         var tx = new RegPacket
         {{
@@ -2560,12 +2529,10 @@ internal static class Program
             U64Full = ulong.MaxValue,
             Cu = ComplexUnion.FromOptU16(0xBEEF),
         }};
-        "caf\\n"u8.CopyTo(tx.AscFixed.AsSpan());
-        if (!tx.AscTrunc.TrySetTruncated("héllo")) return 8;
-        if (!tx.StrTrunc.TrySetTruncated("a€z")) return 9;
+        if (!tx.StrShort.TrySetTruncated("a€z")) return 9;
         if (tx.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expEdge)) return 10;
         if (RegPacket.Decode(expEdge, out var rx, out nr) != BistroError.Ok || nr != expEdge.Length) return 11;
-        if (rx.FxZero != 0.0f || rx.QnAsym != 1.0f || rx.AscTrunc.ToString() != "h?l" || rx.StrTrunc.ToString() != "a€") return 12;
+        if (rx.FxZero != 0.0f || rx.QnAsym != 1.0f || rx.StrShort.ToString() != "a€") return 12;
         if (rx.I64Full != long.MinValue || rx.U64Full != ulong.MaxValue || rx.Cu.Kind != ComplexUnion.Tag.OptU16 || rx.Cu.OptU16 != 0xBEEF) return 13;
 
         // Emoji vector + nested union
@@ -2581,9 +2548,7 @@ internal static class Program
             U64Full = 0,
             Cu = ComplexUnion.FromNested(InnerUnion.FromByteVal(77)),
         }};
-        "ABCD"u8.CopyTo(tx2.AscFixed.AsSpan());
-        if (!tx2.AscTrunc.TrySetTruncated("😀😀a")) return 14;
-        if (!tx2.StrTrunc.TrySetTruncated("😀a")) return 15;
+        if (!tx2.StrShort.TrySetTruncated("😀a")) return 15;
         if (tx2.Encode(buf, out n) != BistroError.Ok || !buf[..n].SequenceEqual(expEmoji)) return 16;
 
         return 0;
@@ -2651,9 +2616,7 @@ const rpTx = new RegPacket({{
   fx_neg: -1.0,
   fx_zero: 0.0,
   qn_asym: 1.0,
-  asc_fixed: "caf\\n",
-  asc_trunc: "héllo",
-  str_trunc: "a€z",
+  str_short: "a€",
   u31: 0x7FFFFFFF,
   e31: Eu31.TOP,
   es32: Es32.BIG_NEG,
@@ -2670,20 +2633,18 @@ assert.deepEqual([...rpTx.encode()], expEdge);
 const {{ value: rpRx }} = RegPacket.decode(new Uint8Array(expEdge));
 assert.equal(rpRx.fx_zero, 0);
 assert.equal(rpRx.qn_asym, 1);
-assert.equal(rpRx.asc_fixed, "caf?");
-assert.equal(rpRx.asc_trunc, "h?l");
-assert.equal(rpRx.str_trunc, "a€");
+assert.equal(rpRx.str_short, "a€");
 assert.equal(rpRx.cu8, 0);
 assert.equal(rpRx.scu8, 0);
 assert.equal(rpRx.f40, F40.B0 | F40.B31 | F40.B39);
 
-// 5-byte UTF-8 "café" in ascii[4] & lone UTF-16 surrogate in truncated string[..4] must fail
+// 5-byte UTF-8 "a€z" in string[..4] & lone UTF-16 surrogate in string[..4] must fail
 assert.throws(
-  () => new RegPacket({{ ...rpTx, asc_fixed: "café" }}).encode(),
+  () => new RegPacket({{ ...rpTx, str_short: "a€z" }}).encode(),
   (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
 );
 assert.throws(
-  () => new RegPacket({{ ...rpTx, str_trunc: "abcd\\uD800" }}).encode(),
+  () => new RegPacket({{ ...rpTx, str_short: "a\\uD800" }}).encode(),
   (e) => e instanceof BistroCodecError && e.code === BistroErrorCode.OUT_OF_RANGE,
 );
 
@@ -2693,9 +2654,7 @@ const rpEmoji = new RegPacket({{
   fx_neg: -0.095,
   fx_zero: -0.3,
   qn_asym: 0.0,
-  asc_fixed: "ABCD",
-  asc_trunc: "😀😀a",
-  str_trunc: "😀a",
+  str_short: "😀",
   u31: 0,
   e31: Eu31.ZERO,
   es32: Es32.ZERO,
@@ -2828,9 +2787,7 @@ const pgEdgeEnc = pg.serializeAnnotated(pgReg, {{
   fx_neg: -1.0,
   fx_zero: 0.0,
   qn_asym: 1.0,
-  asc_fixed: "caf\\n",
-  asc_trunc: "héllo",
-  str_trunc: "a€z",
+  str_short: "a€",
   u31: 0x7FFFFFFF,
   e31: "TOP",
   es32: "BIG_NEG",
@@ -2847,9 +2804,7 @@ assert.deepEqual([...pgEdgeEnc.wireBytes], expEdge);
 const pgEdgeDec = pg.decodeAnnotated(pgReg, pgEdgeEnc.wireBytes).decodedValue;
 assert.equal(pgEdgeDec.fx_zero, 0);
 assert.equal(pgEdgeDec.qn_asym, 1);
-assert.equal(pgEdgeDec.asc_fixed, "caf?");
-assert.equal(pgEdgeDec.asc_trunc, "h?l");
-assert.equal(pgEdgeDec.str_trunc, "a€");
+assert.equal(pgEdgeDec.str_short, "a€");
 assert.equal(pgEdgeDec.f40, (1n << 0n) | (1n << 31n) | (1n << 39n));
 
 // F-16.2 & F-16.3: Flags invalid bit throws OutOfRange; lone surrogate throws OutOfRange
@@ -2859,12 +2814,12 @@ assert.throws(
   (e) => e.message.startsWith("OutOfRange:"),
 );
 assert.throws(
-  () => pg.serializeAnnotated(pgReg, {{ str_trunc: "a\\uD800" }}),
+  () => pg.serializeAnnotated(pgReg, {{ str_short: "a\\uD800" }}),
   (e) => e.message.startsWith("OutOfRange:"),
 );
 
 // F-24: Playground UI JS evaluator ("return" inside string literal, flags-first schema, JS keyword const/decl)
-pg.els.schemaInput.value = 'syntax = "bistro1"; package p; const default = 7; flags F : ubits40 {{ B0 = 0; B39 = 39; }} struct Note {{ F f; clamped ascii note[..20]; }}';
+pg.els.schemaInput.value = 'syntax = "bistro1"; package p; const default = 7; flags F : ubits40 {{ B0 = 0; B39 = 39; }} struct Note {{ F f; string note[..20]; }}';
 pg.state.jsByType.clear();
 pg.state.rootTypeName = "Note";
 pg.els.jsInput.value = '{{ f: F.B0 | F.B39, note: "please return" }}';
@@ -2904,11 +2859,6 @@ assert.equal(
                 "'clamped' is an element modifier",
             ),
             (
-                "inner_truncated_in_paren",
-                'syntax = "bistro1"; package p; struct S { (truncated ubits7) foo[..8]; }',
-                "'truncated' applies to the bounded array",
-            ),
-            (
                 "dup_inner_opt",
                 'syntax = "bistro1"; package p; struct S { (optional optional ubits7) foo[..8]; }',
                 "Duplicate element modifier",
@@ -2926,11 +2876,6 @@ assert.equal(
             (
                 "paren_on_bytes",
                 'syntax = "bistro1"; package p; struct S { (optional bytes) b[..8]; }',
-                "not allowed on",
-            ),
-            (
-                "paren_on_ascii",
-                'syntax = "bistro1"; package p; struct S { (clamped ascii) a[..8]; }',
                 "not allowed on",
             ),
             (
@@ -2991,7 +2936,7 @@ message ElemOptPacket {
   (optional ubits7) b_opt[..8];
   (optional sparse ubits7) b_opt_sparse[..8];
   optional (optional ubits7) opt_b_opt[..8];
-  optional truncated (optional sparse clamped ubits7) full_combo[..4];
+  optional (optional sparse clamped ubits7) full_combo[..4];
   (optional NonZeroUnion) fixed_opt_union[3];
   optional (optional double) opt_fixed_f64[2];
   (optional int<10, 20>) fixed_nonzero_int[2];
@@ -3026,12 +2971,12 @@ message ElemOptPacket {
         assert len(eop_zero_wire) == 2  # 1 (mode=1) + 4 (mask=0) + 3 (inline opt=0) + 2 (avu=Idle) = 10 bits = 2 bytes
         assert eo_mod.ElemOptPacket.decode(eop_zero_wire) == (eop_zero, 2)
 
-        # Vector B: populated combo (None vs Some(0) vs Some(non-zero), outer Some([]) vs None, truncated+clamped+sparse+optional, 8B double alignment)
+        # Vector B: populated combo (None vs Some(0) vs Some(non-zero), outer Some([]) vs None, clamped+sparse+optional, 8B double alignment)
         eop_raw = eo_mod.ElemOptPacket(
             b_opt=[None, 0, 127],
             b_opt_sparse=[None, 0, 42],
             opt_b_opt=[],
-            full_combo=[None, -5, 0, 200, 99],  # truncates to 4 items -> [None, 0, 0, 127]
+            full_combo=[None, -5, 0, 200],  # clamps to [None, 0, 0, 127]
             fixed_opt_union=[None, eo_mod.NonZeroUnion.make_Ping(), eo_mod.NonZeroUnion.make_code(0x1234)],
             opt_fixed_f64=[None, 3.25],
             fixed_nonzero_int=[15, None],
@@ -3326,7 +3271,7 @@ const jsPop = new ElemOptPacket({{
   b_opt: [null, 0, 127],
   b_opt_sparse: [null, 0, 42],
   opt_b_opt: [],
-  full_combo: [null, -5, 0, 200, 99],
+  full_combo: [null, -5, 0, 200],
   fixed_opt_union: [null, NonZeroUnion.make_Ping(), NonZeroUnion.make_code(0x1234)],
   opt_fixed_f64: [null, 3.25],
   fixed_nonzero_int: [15, null],
@@ -3412,7 +3357,7 @@ const pgPopEnc = pg.serializeAnnotated(pgEop, {{
   b_opt: [null, 0, 127],
   b_opt_sparse: [null, 0, 42],
   opt_b_opt: [],
-  full_combo: [null, -5, 0, 200, 99],
+  full_combo: [null, -5, 0, 200],
   fixed_opt_union: [null, "Ping", {{ code: 0x1234 }}],
   opt_fixed_f64: [null, 3.25],
   fixed_nonzero_int: [15, null],
@@ -4318,6 +4263,105 @@ assert.equal(Object.is(pgDec0.sp_qn, 0), true);
 assert.equal(pgDec0.fx_nozero, 0.5);
 ''', encoding="utf-8")
             subprocess.run([args.node, str(js_qz_test)], check=True)
+
+        # ------------------------------------------------------------------
+        # Markdown documentation generator (--markdown-out / --md-out)
+        # ------------------------------------------------------------------
+        md_dir = tmp / "md_schemas"
+        (md_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (md_dir / "sub" / "shared.bistro").write_text('''// Shared sensor primitives.
+syntax = "bistro1";
+package demo.shared;
+
+// 2D normalized vector.
+struct Vec2 {
+  qnorm10<-1.0, 1.0> x; // X axis
+  qnorm10<-1.0, 1.0> y; // Y axis
+}
+''', encoding="utf-8")
+        (md_dir / "protocol.bistro").write_text('''/* Main device protocol schema.
+ * Covers telemetry and commands.
+ */
+syntax = "bistro1";
+package demo.proto;
+
+import "sub/shared.bistro";
+
+// Sync word byte.
+const SYNC = 0xA5; // 165 decimal
+
+/// Operating mode.
+enum Mode : ubits2 {
+  IDLE = 0; // Default idle mode
+  RUN = 1;  // Active sampling
+}
+
+/* Status bitmask */
+flags Status : ubits4 {
+  OK = 0;    // System healthy
+  FAULT = 3; // Fault | latched
+}
+
+/**
+ * Telemetry frame sent periodically.
+ * Carries vector and readings.
+ */
+message Telemetry {
+  byte SYNC; // Frame sync byte
+  Mode mode; // Current mode
+  ubits6 seq;
+  demo.shared.Vec2 vec; // Sensor vector
+  optional (optional sparse ubits7) readings[..8]; // Sparse readings
+  fixed<-1.5, 1.5, 1.0> non_zero_fx; // Grid has no exact zero
+  reserved 2; // Future use
+  align 8; // Pad to byte boundary
+}
+
+// Top-level packet union.
+union Packet {
+  Ping; // Keep-alive ping
+  Telemetry telemetry; // Full telemetry payload
+}
+''', encoding="utf-8")
+
+        md_out = tmp / "md_out"
+        assert bistroc.main([str(md_dir / "protocol.bistro"), "-I", str(md_dir), "--markdown-out", str(md_out)]) == 0
+        proto_md = (md_out / "protocol.bistro.md").read_text(encoding="utf-8")
+        shared_md = (md_out / "sub" / "shared.bistro.md").read_text(encoding="utf-8")
+
+        # File-level comments, imports, and relative links
+        assert "Main device protocol schema." in proto_md
+        assert "Shared sensor primitives." in shared_md
+        assert "[`sub/shared.bistro`](sub/shared.bistro.md)" in proto_md
+        assert "[`demo.shared.Vec2`](sub/shared.bistro.md#vec2)" in proto_md
+
+        # Constants, enum, flags, message, union comments (no Line or Details columns)
+        assert "**Line:**" not in proto_md
+        assert "| Line |" not in proto_md
+        assert "| Details |" not in proto_md
+        assert "| `SYNC` | `165` (`0xA5`) | Sync word byte.<br>165 decimal |" in proto_md
+        assert "> Operating mode." in proto_md
+        assert "| `IDLE` | `0` | Default idle mode |" in proto_md
+        assert "| `FAULT` | `3` | `0x08` | Fault \\| latched |" in proto_md
+        assert "**Kind:** `message` · **Wire:**" in proto_md
+        assert "> Telemetry frame sent periodically.\n> Carries vector and readings." in proto_md
+        assert "| *byte* | `byte 0xA5` | `8b` | Frame sync byte |" in proto_md
+        assert "| `mode` | [`Mode`](#mode) | `2b` | Current mode |" in proto_md
+        # Trailing comment on L30 MUST NOT bleed onto seq on L31!
+        assert "| `seq` | `ubits6` | `6b` | — |" in proto_md
+        assert "| `vec` | [`demo.shared.Vec2`](sub/shared.bistro.md#vec2) | `20b` | Sensor vector |" in proto_md
+        assert "| `readings` | `optional` (`optional sparse` `ubits7`)`[..8]` | `1..77b` | Sparse readings |" in proto_md
+        assert "| `non_zero_fx` | `fixed<-1.5, 1.5, 1>` | `2b` | Grid has no exact zero |" in proto_md
+        assert "| *reserved* | `reserved 2` | `2b` | Future use |" in proto_md
+        assert "| *align* | `align 8` | `0..7b` | Pad to byte boundary |" in proto_md
+        assert "| `0` | `Ping` | *(unit)* | `0b` | `1b` | Keep-alive ping |" in proto_md
+        assert "| `1` | `telemetry` | [`Telemetry`](#telemetry) |" in proto_md and "| Full telemetry payload |" in proto_md
+
+        # --md-out alias produces identical output
+        md_out_alias = tmp / "md_out_alias"
+        assert bistroc.main([str(md_dir / "protocol.bistro"), "-I", str(md_dir), "--md-out", str(md_out_alias)]) == 0
+        assert (md_out_alias / "protocol.bistro.md").read_text(encoding="utf-8") == proto_md
+        assert (md_out_alias / "sub" / "shared.bistro.md").read_text(encoding="utf-8") == shared_md
 
         return 0
     finally:

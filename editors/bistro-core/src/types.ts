@@ -37,7 +37,6 @@ export const RESERVED_BASES = new Set([
   "int8",
   "bytes",
   "string",
-  "ascii",
   "int",
   "fixed",
   ...Object.keys(VARINT_BYTES),
@@ -57,14 +56,13 @@ export const KEYWORDS = new Set([
   "optional",
   "sparse",
   "clamped",
-  "truncated",
   "reserved",
   "align",
   "bit",
   "byte",
 ]);
 
-export const MODIFIER_KEYWORDS = new Set(["optional", "sparse", "clamped", "truncated"]);
+export const MODIFIER_KEYWORDS = new Set(["optional", "sparse", "clamped"]);
 
 export interface SourcePos {
   /** 1-based line number */
@@ -199,7 +197,6 @@ export interface TypeRef {
   elemOptional: boolean;
   sparse: boolean;
   clamped: boolean;
-  truncated: boolean;
   parenthesizedElem: boolean;
   resolved: Decl | null;
   resolvedBoundConst?: ConstDecl | null;

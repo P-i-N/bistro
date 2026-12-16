@@ -176,7 +176,7 @@ def _base_cs_type(t: TypeRef, cur_pkg: str, *, full_qual: bool = False, nested_n
     b = t.base
     if b == "bool":
         return "bool"
-    if b in ("bytes", "string", "ascii"):
+    if b in ("bytes", "string"):
         return "byte"
     if b == "float16":
         return "global::System.Half"
@@ -211,7 +211,7 @@ def _base_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
     if t.resolved is not None:
         return decl_align[t.resolved.fqn]
     b = t.base
-    if b in ("bool", "bytes", "string", "ascii"):
+    if b in ("bool", "bytes", "string"):
         return 1
     if b == "float16":
         return 2
@@ -232,7 +232,7 @@ def _base_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
 
 
 def _field_cs_align(t: TypeRef, decl_align: dict[str, int]) -> int:
-    if t.base in ("bytes", "string", "ascii"):
+    if t.base in ("bytes", "string"):
         return 1
     return _base_cs_align(t, decl_align)
 
@@ -271,7 +271,7 @@ def _field_cs_type(
 ) -> str:
     if t.base == "bytes":
         inner = _buf_name(field_name) if t.array_kind == "fixed" else f"global::Bistro.BistroBytes<{_buf_name(field_name)}>"
-    elif t.base in ("string", "ascii"):
+    elif t.base == "string":
         inner = _buf_name(field_name) if t.array_kind == "fixed" else f"global::Bistro.BistroString<{_buf_name(field_name)}>"
     elif t.array_kind == "fixed":
         inner = _buf_name(field_name)
@@ -316,8 +316,6 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
         return f"!{expr}"
     if b == "float16":
         return f"({expr} == global::System.Half.Zero)"
-    if b == "ascii":
-        return "false"
     if b == "int":
         assert t.range_min is not None and t.range_max is not None
         if not (t.range_min <= 0 <= t.range_max):
@@ -345,9 +343,6 @@ def _emit_is_zero_var(t: TypeRef, expr: str, var_name: str, lines: list[str], in
         lines.append(f"{ind}bool {var_name} = {expr}.Count == 0;")
         return
     if t.array_kind == "fixed":
-        if t.base == "ascii":
-            lines.append(f"{ind}bool {var_name} = false;")
-            return
         assert t.array_size is not None
         elem_zero = f"!{expr}[_i].HasValue" if t.elem_optional else _is_zero_base(t, f"{expr}[_i]")
         lines += [
@@ -445,39 +440,7 @@ def _emit_measure_field(
             lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
         else:
             lb_expr, _ = _bounded_len_exprs(t, masked_var)
-            if t.base == "string" and t.truncated:
-                lines += [
-                    f"{ind}if ((uint){expr}.Count <= {t.array_size}u) {{",
-                    f"{ind}    var _sp = {expr}.AsReadOnlySpan();",
-                    f"{ind}    int _n = _sp.Length;",
-                    f"{ind}    if (_n > {t.array_size}) {{ int _cut = {t.array_size}; while (_cut > 0 && (_sp[_cut] & 0xC0) == 0x80) _cut--; _n = _cut; }}",
-                    f"{ind}    {pos_var} += {lb_expr} + _n * 8;",
-                    f"{ind}}}",
-                ]
-            else:
-                lines.append(f"{ind}{pos_var} += {lb_expr} + {expr}.Count * 8;")
-        return
-
-    if t.base == "ascii":
-        assert t.array_size is not None
-        if t.array_kind == "fixed":
-            lines.append(f"{ind}{pos_var} += {t.array_size * 7};")
-        else:
-            lb_expr, _ = _bounded_len_exprs(t, masked_var)
-            lines += [
-                f"{ind}{{",
-                f"{ind}    int _cnt = (uint){expr}.Count <= {t.array_size}u ? {expr}.Count : {t.array_size};",
-                f"{ind}    var _sp = {expr}.AsWritableSpan().Slice(0, _cnt);",
-            ]
-            if t.truncated:
-                lines.append(
-                    f"{ind}    if (_sp.Length > {t.array_size}) {{ int _cut = {t.array_size}; while (_cut > 0 && (_sp[_cut] & 0xC0) == 0x80) _cut--; _sp = _sp.Slice(0, _cut); }}"
-                )
-            lines += [
-                f"{ind}    int _cps = global::Bistro.BitCodec.TryCountUtf8Codepoints(_sp, out int _c) ? _c : _sp.Length;",
-                f"{ind}    {pos_var} += {lb_expr} + _cps * 7;",
-                f"{ind}}}",
-            ]
+            lines.append(f"{ind}{pos_var} += {lb_expr} + {expr}.Count * 8;")
         return
 
     if t.array_kind == "bounded":
@@ -486,15 +449,9 @@ def _emit_measure_field(
         lines.append(f"{ind}{pos_var} += {lb_expr};")
         lines.append(f"{ind}if ((uint){expr}.Count <= {t.array_size}u) {{")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
-        if t.truncated:
-            lines.append(f"{ind}    int _lim = _sp.Length <= {t.array_size} ? _sp.Length : {t.array_size};")
-            lines.append(f"{ind}    for (int _i = 0; _i < _lim; _i++) {{")
-            _emit_measure_elem(t, "_sp[_i]", lines, ind + "        ", pos_var)
-            lines.append(f"{ind}    }}")
-        else:
-            lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {{")
-            _emit_measure_elem(t, "_sp[_i]", lines, ind + "        ", pos_var)
-            lines.append(f"{ind}    }}")
+        lines.append(f"{ind}    for (int _i = 0; _i < _sp.Length; _i++) {{")
+        _emit_measure_elem(t, "_sp[_i]", lines, ind + "        ", pos_var)
+        lines.append(f"{ind}    }}")
         lines.append(f"{ind}}}")
         return
 
@@ -617,40 +574,22 @@ def _emit_write_field(
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
             lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
-            sl = f".Slice(0, global::System.Math.Min({expr}.Count, {t.array_size}))" if t.truncated else ""
             lines.append(
-                f"{ind}if ((_err = w.WriteBytes({expr}.AsReadOnlySpan(){sl}, {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = w.WriteBytes({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
             )
         return
 
     if t.base == "string":
         assert t.array_size is not None
-        tr = "true" if t.truncated else "false"
         if t.array_kind == "fixed":
             lines.append(
-                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, 0, {t.array_size}, false)) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, 0, {t.array_size})) != BistroError.Ok) return _err;"
             )
         else:
             lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
             lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
             lines.append(
-                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, {tr})) != BistroError.Ok) return _err;"
-            )
-        return
-
-    if t.base == "ascii":
-        assert t.array_size is not None
-        cl = "true" if t.clamped else "false"
-        tr = "true" if t.truncated else "false"
-        if t.array_kind == "fixed":
-            lines.append(
-                f"{ind}if ((_err = w.WriteAsciiString({expr}.AsReadOnlySpan(), {t.array_size}, 0, {t.array_size}, true, {cl}, false)) != BistroError.Ok) return _err;"
-            )
-        else:
-            lb_expr, off_expr = _bounded_len_exprs(t, masked_var)
-            lines.append(f"{ind}if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
-            lines.append(
-                f"{ind}if ((_err = w.WriteAsciiString({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr}, false, {cl}, {tr})) != BistroError.Ok) return _err;"
+                f"{ind}if ((_err = w.WriteUtf8String({expr}.AsReadOnlySpan(), {t.array_size}, {lb_expr}, {off_expr})) != BistroError.Ok) return _err;"
             )
         return
 
@@ -660,8 +599,6 @@ def _emit_write_field(
         lines.append(f"{ind}{{")
         lines.append(f"{ind}    if ((uint){expr}.Count > {t.array_size}u) return BistroError.OutOfRange;")
         lines.append(f"{ind}    var _sp = {expr}.AsReadOnlySpan();")
-        if t.truncated:
-            lines.append(f"{ind}    if (_sp.Length > {t.array_size}) _sp = _sp.Slice(0, {t.array_size});")
         lines.append(f"{ind}    int _off = {off_expr};")
         lines.append(f"{ind}    int _lb = {lb_expr};")
         lines.append(f"{ind}    if (_sp.Length < _off || _sp.Length > {t.array_size}) return BistroError.OutOfRange;")
@@ -816,10 +753,9 @@ def _emit_read_field(
         lines.append(f"{ind}}}")
         return
 
-    if t.base in ("bytes", "string", "ascii"):
+    if t.base in ("bytes", "string"):
         assert t.array_size is not None
-        fn_map = {"bytes": "ReadBytes", "string": "ReadUtf8String", "ascii": "ReadAsciiString"}
-        fn = fn_map[t.base]
+        fn = "ReadBytes" if t.base == "bytes" else "ReadUtf8String"
         if t.array_kind == "fixed":
             lines.append(
                 f"{ind}if ((_err = r.{fn}({target}.AsSpan(), {t.array_size}, 0, {t.array_size}, out _)) != BistroError.Ok) return _err;"

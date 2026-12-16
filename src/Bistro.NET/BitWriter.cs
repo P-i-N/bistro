@@ -275,82 +275,11 @@ public ref struct BitWriter
     }
 
     public BistroError WriteUtf8String(
-        scoped ReadOnlySpan<byte> utf8, int maxLen, int lenBits, int lenOffset, bool truncated = false)
+        scoped ReadOnlySpan<byte> utf8, int maxLen, int lenBits, int lenOffset)
     {
         if (!BitCodec.IsValidUtf8(utf8))
             return BistroError.OutOfRange;
-        if (truncated && utf8.Length > maxLen)
-        {
-            int cut = maxLen;
-            while (cut > 0 && (utf8[cut] & 0xC0) == 0x80)
-                cut--;
-            utf8 = utf8.Slice(0, cut);
-        }
         return WriteBytes(utf8, maxLen, lenBits, lenOffset);
-    }
-
-    public BistroError WriteAsciiString(
-        scoped ReadOnlySpan<byte> utf8,
-        int maxLen,
-        int lenBits,
-        int lenOffset,
-        bool isFixed,
-        bool clamped,
-        bool truncated)
-    {
-        if ((uint)lenBits > 56u)
-            return BistroError.OutOfRange;
-        if (!BitCodec.IsValidUtf8(utf8))
-            return BistroError.OutOfRange;
-        if (isFixed)
-        {
-            if (utf8.Length != maxLen)
-                return BistroError.OutOfRange;
-        }
-        else if (utf8.Length > maxLen)
-        {
-            if (!truncated)
-                return BistroError.OutOfRange;
-            int cut = maxLen;
-            while (cut > 0 && (utf8[cut] & 0xC0) == 0x80)
-                cut--;
-            utf8 = utf8.Slice(0, cut);
-        }
-        if (!BitCodec.TryCountUtf8Codepoints(utf8, out int cps))
-            return BistroError.OutOfRange;
-        if (isFixed)
-        {
-            if (cps != maxLen)
-                return BistroError.OutOfRange;
-        }
-        else
-        {
-            if (cps < lenOffset || cps > maxLen)
-                return BistroError.OutOfRange;
-            if (lenBits > 0)
-            {
-                var err = WriteBits56((ulong)(cps - lenOffset), lenBits);
-                if (err != BistroError.Ok)
-                    return err;
-            }
-        }
-        int i = 0;
-        for (int k = 0; k < cps; k++)
-        {
-            Rune.DecodeFromUtf8(utf8.Slice(i), out Rune rune, out int consumed);
-            i += consumed;
-            uint cp = (uint)rune.Value;
-            if (cp < 0x20u || cp > 0x7Eu)
-            {
-                if (!clamped)
-                    return BistroError.OutOfRange;
-                cp = 0x3Fu;
-            }
-            var err = WriteBits56(cp, 7);
-            if (err != BistroError.Ok)
-                return err;
-        }
-        return BistroError.Ok;
     }
 
     /// Flushes any trailing partial byte with zero padding and reports bytes written.

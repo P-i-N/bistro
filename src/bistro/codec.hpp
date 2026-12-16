@@ -36,15 +36,13 @@ enum feature : uint32_t
 	FEAT_F64       = 1u << 15,
 	FEAT_FLAGS     = 1u << 16,
 	FEAT_RANGE     = 1u << 17,
-	FEAT_STRING    = 1u << 18,
-	FEAT_ASCII     = 1u << 19,
-	FEAT_SPARSE    = 1u << 20,
-	FEAT_CLAMPED   = 1u << 21,
-	FEAT_TRUNCATED = 1u << 22,
-	FEAT_PAD_ALIGN  = 1u << 23,
-	FEAT_ELEM_OPT   = 1u << 24,
-	FEAT_CONST_BITS = 1u << 25,
-	FEAT_ALL        = 0x03FFFFFFu,
+	FEAT_STRING     = 1u << 18,
+	FEAT_SPARSE     = 1u << 19,
+	FEAT_CLAMPED    = 1u << 20,
+	FEAT_PAD_ALIGN  = 1u << 21,
+	FEAT_ELEM_OPT   = 1u << 22,
+	FEAT_CONST_BITS = 1u << 23,
+	FEAT_ALL        = 0x00FFFFFFu,
 };
 
 namespace detail {
@@ -71,20 +69,18 @@ enum op_kind : uint8_t
 	OP_RANGE_U    = 17,
 	OP_RANGE_S    = 18,
 	OP_STRING     = 19,
-	OP_ASCII      = 20,
-	OP_RESERVED   = 21,
-	OP_ALIGN      = 22,
-	OP_CONST_BITS = 23,
+	OP_RESERVED   = 20,
+	OP_ALIGN      = 21,
+	OP_CONST_BITS = 22,
 };
 
-inline constexpr uint8_t FL_MASKABLE  = 0x01u;
-inline constexpr uint8_t FL_OPTIONAL  = 0x02u;
-inline constexpr uint8_t FL_SPARSE    = 0x04u;
-inline constexpr uint8_t FL_CLAMPED   = 0x08u;
-inline constexpr uint8_t FL_TRUNCATED = 0x10u;
-inline constexpr uint8_t FL_FIXED     = 0x20u;
-inline constexpr uint8_t FL_BOUNDED   = 0x40u;
-inline constexpr uint8_t FL_ELEM_OPT  = 0x80u;
+inline constexpr uint8_t FL_MASKABLE = 0x01u;
+inline constexpr uint8_t FL_OPTIONAL = 0x02u;
+inline constexpr uint8_t FL_SPARSE   = 0x04u;
+inline constexpr uint8_t FL_CLAMPED  = 0x08u;
+inline constexpr uint8_t FL_FIXED    = 0x10u;
+inline constexpr uint8_t FL_BOUNDED  = 0x20u;
+inline constexpr uint8_t FL_ELEM_OPT = 0x40u;
 
 enum type_kind : uint8_t
 {
@@ -405,21 +401,6 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 	return true;
 }
 
-[[nodiscard]] inline bool count_utf8_codepoints( const char* p, size_t byte_len, size_t& out_cps ) noexcept
-{
-	size_t i = 0;
-	size_t cps = 0;
-	uint32_t cp = 0;
-	while ( i < byte_len )
-	{
-		if ( !utf8_next_cp( p, byte_len, i, cp ) )
-			return false;
-		++cps;
-	}
-	out_cps = cps;
-	return true;
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 /// Compact sticky-overflow LSB-first bit writer (`cap <= 255` since valid packets are `<= 254` bytes).
@@ -736,10 +717,6 @@ struct engine
 					return v == 0;
 				}
 				break;
-			case OP_ASCII:
-				if constexpr ( ( F & FEAT_ASCII ) != 0 )
-					return false;
-				break;
 			case OP_F16:
 				if constexpr ( ( F & FEAT_F16 ) != 0 )
 					return ( load_le( p, 2 ) & 0x7FFFu ) == 0;
@@ -955,13 +932,6 @@ struct engine
 					{
 						if ( n > fd.bound )
 							n = fd.bound;
-						if constexpr ( ( F & FEAT_ASCII ) != 0 )
-							if ( fd.op == OP_ASCII )
-							{
-								size_t cps = 0;
-								if ( count_utf8_codepoints( reinterpret_cast<const char*>( p ), n, cps ) )
-									n = ( ( fd.flags & FL_TRUNCATED ) != 0u && cps > fd.bound ) ? fd.bound : cps;
-							}
 						bit_pos += masked ? ceil_log2_u32( fd.bound )
 						                  : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
 					}
@@ -1356,49 +1326,6 @@ struct engine
 						w.write_bytes( p, n );
 						return ok_sentinel();
 					}
-				if constexpr ( ( F & FEAT_ASCII ) != 0 )
-					if ( fd.op == OP_ASCII )
-					{
-						const auto* s = reinterpret_cast<const char*>( p );
-						size_t cps = 0;
-						if ( !count_utf8_codepoints( s, n, cps ) )
-							return error::OUT_OF_RANGE;
-						if ( !bounded )
-						{
-							if ( cps != fd.bound )
-								return error::OUT_OF_RANGE;
-						}
-						else
-						{
-							if ( cps > fd.bound )
-							{
-								if ( ( fd.flags & FL_TRUNCATED ) == 0u )
-									return error::OUT_OF_RANGE;
-								cps = fd.bound;
-							}
-							if ( masked && cps == 0u )
-								return error::OUT_OF_RANGE;
-							const uint8_t lb = masked ? ceil_log2_u32( fd.bound )
-							                          : ceil_log2_u32( static_cast<uint32_t>( fd.bound ) + 1u );
-							if ( lb > 0u )
-								w.write_bits32( static_cast<uint32_t>( masked ? cps - 1u : cps ), lb );
-						}
-						const bool clamp_ascii = ( ( F & FEAT_CLAMPED ) != 0 ) && ( ( fd.flags & FL_CLAMPED ) != 0u );
-						size_t idx = 0;
-						for ( size_t k = 0; k < cps; ++k )
-						{
-							uint32_t cp = 0;
-							static_cast<void>( utf8_next_cp( s, n, idx, cp ) );
-							if ( cp < 0x20u || cp > 0x7Eu )
-							{
-								if ( !clamp_ascii )
-									return error::OUT_OF_RANGE;
-								cp = 0x3Fu; // '?'
-							}
-							w.write_bits32( cp, 7u );
-						}
-						return ok_sentinel();
-					}
 				if constexpr ( ( F & FEAT_BOUNDED ) != 0 )
 					if ( bounded )
 					{
@@ -1783,20 +1710,6 @@ struct engine
 							return error::UNEXPECTED_EOF;
 						if ( !utf8_valid( reinterpret_cast<const char*>( p ), n ) )
 							return error::OUT_OF_RANGE;
-						return ok_sentinel();
-					}
-				if constexpr ( ( F & FEAT_ASCII ) != 0 )
-					if ( fd.op == OP_ASCII )
-					{
-						for ( uint32_t i = 0; i < n; ++i )
-						{
-							const uint32_t ch = r.read_bits32( 7u );
-							if ( r.eof )
-								return error::UNEXPECTED_EOF;
-							if ( ch < 0x20u || ch > 0x7Eu )
-								return error::OUT_OF_RANGE;
-							p[i] = static_cast<uint8_t>( ch );
-						}
 						return ok_sentinel();
 					}
 				if ( fd.op == OP_UBITS && fd.param == 8u && ( fd.flags & ( FL_SPARSE | FL_ELEM_OPT ) ) == 0u )

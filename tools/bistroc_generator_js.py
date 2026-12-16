@@ -906,11 +906,10 @@ export function _rFixedBytes(r, size) {
   return r.readBytes(size);
 }
 
-export function _wBytes(w, v, cap, masked, truncated = false) {
+export function _wBytes(w, v, cap, masked) {
   if (!(v instanceof Uint8Array)) {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `bytes[..${cap}]`);
   }
-  if (truncated && v.length > cap) v = v.subarray(0, cap);
   const n = v.length;
   const min = masked ? 1 : 0;
   if (n < min || n > cap) {
@@ -954,19 +953,13 @@ function _checkValidUnicodeStr(s) {
   }
 }
 
-export function _utf8BytesTrunc(s, cap, truncated) {
+export function _utf8Bytes(s) {
   _checkValidUnicodeStr(s);
-  let b = _utf8Enc.encode(s);
-  if (truncated && b.length > cap) {
-    let cut = cap;
-    while (cut > 0 && (b[cut] & 0xC0) === 0x80) cut--;
-    b = b.subarray(0, cut);
-  }
-  return b;
+  return _utf8Enc.encode(s);
 }
 
-export function _wString(w, v, cap, masked, isFixed, truncated) {
-  const b = _utf8BytesTrunc(v, cap, truncated && !isFixed);
+export function _wString(w, v, cap, masked, isFixed) {
+  const b = _utf8Bytes(v);
   const n = b.length;
   if (isFixed) {
     if (n !== cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `string[${cap}]: len=${n}`);
@@ -987,69 +980,6 @@ export function _rString(r, cap, masked, isFixed) {
   } catch {
     throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "invalid UTF-8");
   }
-}
-
-export function _countCodepoints(s) {
-  _checkValidUnicodeStr(s);
-  let c = 0;
-  for (let i = 0; i < s.length; i++) {
-    const u = s.charCodeAt(i);
-    if (u >= 0xD800 && u <= 0xDBFF) i++;
-    c++;
-  }
-  return c;
-}
-
-export function _asciiCodepointsLen(s, cap, truncated) {
-  const b = _utf8BytesTrunc(s, cap, truncated);
-  const eff = truncated ? _utf8Dec.decode(b) : s;
-  return _countCodepoints(eff);
-}
-
-export function _wAscii(w, v, cap, masked, isFixed, clamped, truncated) {
-  const b = _utf8BytesTrunc(v, cap, truncated && !isFixed);
-  const eff = (!isFixed && truncated) ? _utf8Dec.decode(b) : v;
-  const cps = Array.from(eff);
-  const n = cps.length;
-  if (isFixed) {
-    if (b.length !== cap || n !== cap) {
-      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[${cap}]: bytes=${b.length}, cps=${n}`);
-    }
-  } else {
-    if (b.length > cap) {
-      throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[..${cap}]: bytes=${b.length}`);
-    }
-    const min = masked ? 1 : 0;
-    if (n < min || n > cap) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `ascii[..${cap}]: len=${n}`);
-    const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
-    if (lb > 0) w.writeBits(n - min, lb);
-  }
-  for (let i = 0; i < n; i++) {
-    let cp = cps[i].codePointAt(0);
-    if (cp < 0x20 || cp > 0x7E) {
-      if (!clamped) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `non-printable ascii: ${cp}`);
-      cp = 0x3F;
-    }
-    w.writeBits(cp, 7);
-  }
-}
-
-export function _rAscii(r, cap, masked, isFixed) {
-  let n;
-  if (isFixed) {
-    n = cap;
-  } else {
-    const lb = masked ? (cap > 1 ? (cap - 1).toString(2).length : 0) : cap.toString(2).length;
-    n = (lb > 0 ? r.readBits(lb) : 0) + (masked ? 1 : 0);
-    if (n > cap) throw new BistroCodecError(BistroErrorCode.INVALID_LENGTH, `ascii[..${cap}]: len=${n}`);
-  }
-  let out = "";
-  for (let i = 0; i < n; i++) {
-    const cp = r.readBits(7);
-    if (cp < 0x20 || cp > 0x7E) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE, `invalid ascii byte: ${cp}`);
-    out += String.fromCharCode(cp);
-  }
-  return out;
 }
 '''
 
@@ -1141,10 +1071,9 @@ def _field_default_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], im
         if t.array_kind == "fixed":
             return f"new Uint8Array({t.array_size})"
         return "new Uint8Array(0)"
-    if t.base in ("string", "ascii"):
+    if t.base == "string":
         if t.array_kind == "fixed":
-            fill = " " if t.base == "ascii" else "\\0"
-            return f'"{fill}".repeat({t.array_size})'
+            return f'"\\0".repeat({t.array_size})'
         return '""'
     if t.array_kind == "bounded":
         return "[]"
@@ -1181,8 +1110,6 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
     b = t.base
     if b == "bool":
         return f"({expr} === false)"
-    if b == "ascii":
-        return "false"
     if b == "float16":
         return f"_isZeroF16({expr})"
     if b == "float":
@@ -1224,14 +1151,6 @@ def _is_zero_field_js(t: TypeRef, expr: str) -> str:
     if t.base == "string":
         if t.array_kind == "fixed":
             return f"(typeof {expr} === 'string' && {expr} === '\\0'.repeat({t.array_size}))"
-        if t.truncated:
-            return f"(typeof {expr} === 'string' && _utf8BytesTrunc({expr}, {t.array_size}, true).length === 0)"
-        return f"(typeof {expr} === 'string' && {expr}.length === 0)"
-    if t.base == "ascii":
-        if t.array_kind == "fixed":
-            return "false"
-        if t.truncated:
-            return f"(typeof {expr} === 'string' && _utf8BytesTrunc({expr}, {t.array_size}, true).length === 0)"
         return f"(typeof {expr} === 'string' && {expr}.length === 0)"
     if t.array_kind == "bounded":
         return f"(Array.isArray({expr}) && {expr}.length === 0)"
@@ -1329,8 +1248,7 @@ def _emit_measure_field_js(
             lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
         else:
             lb = _bounded_lb_js(t, masked_var)
-            n_expr = f"Math.min({expr}.length, {t.array_size})" if t.truncated else f"{expr}.length"
-            lines.append(f"{ind}{pos_var} += {lb} + {n_expr} * 8;")
+            lines.append(f"{ind}{pos_var} += {lb} + {expr}.length * 8;")
         return
     if t.base == "string":
         assert t.array_size is not None
@@ -1338,24 +1256,13 @@ def _emit_measure_field_js(
             lines.append(f"{ind}{pos_var} += {t.array_size * 8};")
         else:
             lb = _bounded_lb_js(t, masked_var)
-            tr = "true" if t.truncated else "false"
-            lines.append(f"{ind}{pos_var} += {lb} + _utf8BytesTrunc({expr}, {t.array_size}, {tr}).length * 8;")
-        return
-    if t.base == "ascii":
-        assert t.array_size is not None
-        if t.array_kind == "fixed":
-            lines.append(f"{ind}{pos_var} += {t.array_size * 7};")
-        else:
-            lb = _bounded_lb_js(t, masked_var)
-            tr = "true" if t.truncated else "false"
-            lines.append(f"{ind}{pos_var} += {lb} + _asciiCodepointsLen({expr}, {t.array_size}, {tr}) * 7;")
+            lines.append(f"{ind}{pos_var} += {lb} + _utf8Bytes({expr}).length * 8;")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
         lb = _bounded_lb_js(t, masked_var)
         lines.append(f"{ind}{pos_var} += {lb};")
-        lim = f"Math.min({expr}.length, {t.array_size})" if t.truncated else f"{expr}.length"
-        lines.append(f"{ind}for (let _i = 0, _n = {lim}; _i < _n; _i++) {{")
+        lines.append(f"{ind}for (let _i = 0, _n = {expr}.length; _i < _n; _i++) {{")
         lines.append(f"{ind}  const _e = {expr}[_i];")
         _emit_measure_elem_js(t, "_e", lines, ind + "  ", pos_var)
         lines.append(f"{ind}}}")
@@ -1468,21 +1375,12 @@ def _emit_write_field_js(
             lines.append(f"{ind}_wFixedBytes(w, {expr}, {t.array_size});")
         else:
             m_arg = masked_var if masked_var is not None else "false"
-            tr = "true" if t.truncated else "false"
-            lines.append(f"{ind}_wBytes(w, {expr}, {t.array_size}, {m_arg}, {tr});")
+            lines.append(f"{ind}_wBytes(w, {expr}, {t.array_size}, {m_arg});")
         return
     if t.base == "string":
         is_fixed = "true" if t.array_kind == "fixed" else "false"
         m_arg = masked_var if masked_var is not None else "false"
-        tr = "true" if t.truncated else "false"
-        lines.append(f"{ind}_wString(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {tr});")
-        return
-    if t.base == "ascii":
-        is_fixed = "true" if t.array_kind == "fixed" else "false"
-        m_arg = masked_var if masked_var is not None else "false"
-        cl = "true" if t.clamped else "false"
-        tr = "true" if t.truncated else "false"
-        lines.append(f"{ind}_wAscii(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {cl}, {tr});")
+        lines.append(f"{ind}_wString(w, {expr}, {t.array_size}, {m_arg}, {is_fixed});")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -1491,10 +1389,7 @@ def _emit_write_field_js(
         lines.append(f"{ind}{{")
         lines.append(f"{ind}  if (!Array.isArray({expr})) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);")
         lines.append(f"{ind}  const _off = {off_e};")
-        if t.truncated:
-            lines.append(f"{ind}  const _len = {expr}.length > {t.array_size} ? {t.array_size} : {expr}.length;")
-        else:
-            lines.append(f"{ind}  const _len = {expr}.length;")
+        lines.append(f"{ind}  const _len = {expr}.length;")
         lines.append(f"{ind}  if (_len < _off || _len > {t.array_size}) throw new BistroCodecError(BistroErrorCode.OUT_OF_RANGE);")
         lines.append(f"{ind}  const _lb = {lb_e};")
         lines.append(f"{ind}  if (_lb > 0) w.writeBits(_len - _off, _lb);")
@@ -1604,11 +1499,10 @@ def _emit_read_field_js(
             m_arg = masked_var if masked_var is not None else "false"
             lines.append(f"{ind}{target} = _rBytes(r, {t.array_size}, {m_arg});")
         return
-    if t.base in ("string", "ascii"):
+    if t.base == "string":
         is_fixed = "true" if t.array_kind == "fixed" else "false"
         m_arg = masked_var if masked_var is not None else "false"
-        fn = "_rString" if t.base == "string" else "_rAscii"
-        lines.append(f"{ind}{target} = {fn}(r, {t.array_size}, {m_arg}, {is_fixed});")
+        lines.append(f"{ind}{target} = _rString(r, {t.array_size}, {m_arg}, {is_fixed});")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -1716,13 +1610,13 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile], o
         "// Generated by bistroc (BISTRO v1). Do not edit.",
         "import {",
         "  BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
-        "  _asciiCodepointsLen, _countCodepoints, _isZeroF16, _isZeroF32, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
+        "  _isZeroF16, _isZeroF32, _isZeroFixed, _isZeroFixedBytes, _isZeroQNorm,",
         "  _isZeroRange, _isZeroRangeBig, _isZeroUbits, _isZeroUbitsBig, _leb128Bits,",
-        "  _rAlign, _rAscii, _rBytes, _rConstBits, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
+        "  _rAlign, _rBytes, _rConstBits, _rEnum, _rF16, _rF32, _rF64, _rFixed, _rFixedBytes, _rFlags,",
         "  _rQNorm, _rRange, _rRangeBig, _rReserved, _rSbits, _rSbitsBig, _rSbitsSafe, _rString,",
         "  _rUbits, _rUbitsBig, _rUbitsSafe, _rVarSInt, _rVarSInt64, _rVarUInt, _rVarUInt64,",
-        "  _utf8BytesTrunc,",
-        "  _wAlign, _wAscii, _wBool, _wBytes, _wEnum, _wF16, _wF32, _wF64, _wFixed, _wFixedBytes, _wFlags,",
+        "  _utf8Bytes,",
+        "  _wAlign, _wBool, _wBytes, _wEnum, _wF16, _wF32, _wF64, _wFixed, _wFixedBytes, _wFlags,",
         "  _wQNorm, _wRange, _wRangeBig, _wReserved, _wSbits, _wSbitsBig, _wSbitsSafe, _wString,",
         "  _wUbits, _wUbitsBig, _wUbitsSafe, _wVarSInt, _wVarSInt64, _wVarUInt, _wVarUInt64,",
         f'}} from "{rt_rel}";',

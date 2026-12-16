@@ -152,7 +152,7 @@ describe("parity with tools/bistroc.py", () => {
         (optional ubits7) b_opt[..8];
         (optional sparse ubits7) b_opt_sparse[..8];
         optional (optional ubits7) opt_b_opt[..8];
-        optional truncated (optional sparse clamped ubits7) full_combo[..4];
+        optional (optional sparse clamped ubits7) full_combo[..4];
         (optional NonZeroUnion) fixed_opt_union[3];
         optional (optional double) opt_fixed_f64[2];
         (optional int<10, 20>) fixed_nonzero_int[2];

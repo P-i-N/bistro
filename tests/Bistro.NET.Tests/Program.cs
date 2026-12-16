@@ -399,27 +399,22 @@ internal static class Program
         };
         "ABCD"u8.CopyTo(tc.TagFixed.AsSpan());
         Check(tc.Label.TrySet("café"), "tc Label");
-        Check(tc.TruncStr.TrySetTruncated("abcd€"), "tc TruncStr");
-        "NOD1"u8.CopyTo(tc.CodeFixed.AsSpan());
-        Check(tc.ShortAsc.TrySet("ok!"), "tc ShortAsc");
+        Check(tc.ShortStr.TrySetTruncated("abcd€"), "tc ShortStr");
         // Failed TrySet (overflow or lone surrogate) and TrySetTruncated (lone surrogate) must NOT corrupt existing contents
-        Check(!tc.ShortAsc.TrySet("this-string-is-way-too-long-for-short-asc") && tc.ShortAsc.ToString() == "ok!",
+        Check(!tc.Label.TrySet("this-string-is-way-too-long-for-label") && tc.Label.ToString() == "café",
               "failed TrySet overflow preserves existing BistroString");
-        Check(!tc.ShortAsc.TrySet("a\uD800") && tc.ShortAsc.ToString() == "ok!",
+        Check(!tc.Label.TrySet("a\uD800") && tc.Label.ToString() == "café",
               "failed TrySet lone surrogate preserves existing BistroString");
-        Check(!tc.TruncStr.TrySetTruncated("abcd\uD800") && tc.TruncStr.ToString() == "abcd",
+        Check(!tc.ShortStr.TrySetTruncated("abcd\uD800") && tc.ShortStr.ToString() == "abcd",
               "failed TrySetTruncated lone surrogate preserves existing BistroString");
-        Check(tc.SafeAsc.TrySet("café\n"), "tc SafeAsc");
-        Check(tc.SafeTruncAsc.TrySet("a\nb\tc"), "tc SafeTruncAsc set");
-        Check(tc.TruncArr.TryAdd(1) && tc.TruncArr.TryAdd(2) && tc.TruncArr.TryAdd(3), "tc TruncArr");
-        Check(tc.TruncBytes.TrySet(new byte[] { 0xAA, 0xBB, 0xCC }), "tc TruncBytes");
+        Check(tc.ShortArr.TryAdd(1) && tc.ShortArr.TryAdd(2) && tc.ShortArr.TryAdd(3), "tc ShortArr");
+        Check(tc.ShortBytes.TrySet(new byte[] { 0xAA, 0xBB, 0xCC }), "tc ShortBytes");
         Check(tc.SparseArr.TryAdd(1) && tc.SparseArr.TryAdd(2), "tc SparseArr");
 
         Check(tc.Encode(wire, out wn) == BistroError.Ok, "tc encode");
         Check(TextAndClamped.Decode(wire[..wn], out var tcDec, out rn) == BistroError.Ok && rn == wn, "tc decode");
         Check(tcDec.SensorFlags == (SensorFlags.Active | SensorFlags.Error), "tc flags");
-        Check(tcDec.Label.ToString() == "café" && tcDec.TruncStr.ToString() == "abcd", "tc utf8 strings");
-        Check(tcDec.SafeAsc.ToString() == "caf??" && tcDec.SafeTruncAsc.ToString() == "a?b?c", "tc ascii clamped/truncated");
+        Check(tcDec.Label.ToString() == "café" && tcDec.ShortStr.ToString() == "abcd", "tc utf8 strings");
         Check(tcDec.CU4 == 15 && tcDec.CS4 == -8 && tcDec.CRange == 10 && tcDec.CQnorm == 1.0f && tcDec.CFixed == 10.0f, "tc clamped nums");
         Check(tcDec.SparseU32 == 0x123456u && tcDec.SparseArr.Count == 2 && tcDec.SparseStruct.X < 0.0f && tcDec.SparseStruct.Z > 0.0f, "tc sparse");
 

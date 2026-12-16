@@ -1,156 +1,173 @@
+/*
+ * Reference command and telemetry test schema exercising BISTRO v1 features:
+ * enums, flags, adaptive messages, unions, quantized floats, fixed-point,
+ * UTF-8 strings, modifiers, and alignment directives.
+ */
 syntax = "bistro1";
 package bist.commands;
 
 import "common.bistro";
 
-const MAX_VALUES = 16;
-const MAX_RAW_BYTES = 8;
+const MAX_VALUES = 16;    // Maximum sample entries in telemetry value arrays
+const MAX_RAW_BYTES = 8;  // Maximum raw byte buffer length
 
+// Bootloader control command opcode.
 enum Command : ubits3 {
-  NOP = 0;
-  HALT = 1;
-  RUN = 2;
-  VERSION = 3;
-  ERASE = 4;
-  READ = 5;
-  WRITE = 6;
+  NOP = 0;      // No operation (default)
+  HALT = 1;     // Stop execution
+  RUN = 2;      // Resume application firmware
+  VERSION = 3;  // Query bootloader version
+  ERASE = 4;    // Erase target flash region
+  READ = 5;     // Read flash memory
+  WRITE = 6;    // Program flash memory
 }
 
+// Device sensor health and calibration status bitmask.
 flags SensorFlags : ubits4 {
-  ACTIVE = 0;
-  CALIBRATED = 1;
-  ERROR = 3;
+  ACTIVE = 0;      // Sensor sampling loop is active
+  CALIBRATED = 1;  // Factory or runtime calibration valid
+  ERROR = 3;       // Latched hardware fault detected
 }
 
+// Request packet sent to the device bootloader.
 message BootloaderCommand {
-  ubits6 request_id;
-  bool failed;
-  Command cmd;
-  uint8 param;
+  ubits6 request_id;  // Rolling 6-bit sequence identifier (0..63)
+  bool failed;        // Set when retrying a previously failed operation
+  Command cmd;        // Bootloader operation to execute
+  uint8 param;        // Command-specific 8-bit argument
 }
 
+// Periodic device health and telemetry report.
 message DeviceStatus {
-  uint8 event_counter;
-  optional bist.common.AccelVec accel;
-  qnorm4<0.0, 1.0> battery;
-  uint8 load_pct;
-  ubits16 status_flags; // bit 0: charging, ...
-  uint16 last_event_delta;
-  ubits4 values[..MAX_VALUES];
+  uint8 event_counter;                 // Total events logged since boot
+  optional bist.common.AccelVec accel; // Latest IMU sample, if sensor is fitted
+  qnorm4<0.0, 1.0> battery;            // Normalized battery state-of-charge (0.0..1.0)
+  uint8 load_pct;                      // CPU utilization percentage (0..100)
+  ubits16 status_flags;                // bit 0: charging, ...
+  uint16 last_event_delta;             // Milliseconds since last recorded event
+  ubits4 values[..MAX_VALUES];         // Recent 4-bit ADC sample history
 }
 
+// Top-level multiplexed protocol frame.
 union Packet {
-  Ping;
-  BootloaderCommand boot;
-  DeviceStatus status;
+  Ping;                     // Zero-payload keep-alive ping
+  BootloaderCommand boot;   // Bootloader control command
+  DeviceStatus status;      // Telemetry status report
 }
 
+// Union demonstrating multiple variants sharing the same payload type.
 union DuplicateTypes {
-  ubits4 retries;
-  ubits4 channel;
-  Done;
+  ubits4 retries;  // Retry budget count
+  ubits4 channel;  // Radio channel index
+  Done;            // Completion marker with no payload
 }
 
+// Comprehensive message exercising varints, floats, quantization, and containers.
 message KitchenSink {
-  int16 s16;
-  int32 s32;
-  uint32 u32;
-  uint64 u64;
-  int64 s64;
-  float16 f16;
-  float f32;
-  double f64;
-  qnorm5<0.0, 1.0> u5;
-  qnorm5<-1.0, 1.0> s5;
-  qnorm24<0.0, 10.0> u24;
-  qnorm24<-5.0, 5.0> s24;
-  bytes raw[..MAX_RAW_BYTES];
-  bytes mac[bist.common.MAC_LEN];
-  ubits3 fixed_arr[4];
-  optional ubits4 opt_arr[..4];
-  optional Packet opt_pkt;
-  int8 i8;
-  ubits1 u1;
-  ubits64 u64_fixed;
-  sbits64 s64_fixed;
-  ubits4 single_bounded[..1];
-  optional DuplicateTypes dup;
+  int16 s16;                       // Signed 16-bit ZigZag LEB128 integer
+  int32 s32;                       // Signed 32-bit ZigZag LEB128 integer
+  uint32 u32;                      // Unsigned 32-bit LEB128 integer
+  uint64 u64;                      // Unsigned 64-bit LEB128 integer
+  int64 s64;                       // Signed 64-bit ZigZag LEB128 integer
+  float16 f16;                     // IEEE 754 binary16 half-precision float
+  float f32;                       // IEEE 754 binary32 single-precision float
+  double f64;                      // IEEE 754 binary64 double-precision float
+  qnorm5<0.0, 1.0> u5;             // 5-bit unsigned normalized float
+  qnorm5<-1.0, 1.0> s5;            // 5-bit symmetric signed normalized float
+  qnorm24<0.0, 10.0> u24;          // 24-bit unsigned normalized float
+  qnorm24<-5.0, 5.0> s24;          // 24-bit symmetric signed normalized float
+  bytes raw[..MAX_RAW_BYTES];      // Bounded raw byte payload
+  bytes mac[bist.common.MAC_LEN];  // Fixed-length device address bytes
+  ubits3 fixed_arr[4];             // Fixed-length 3-bit element array
+  optional ubits4 opt_arr[..4];    // Optional bounded 4-bit element array
+  optional Packet opt_pkt;         // Optional nested packet union
+  int8 i8;                         // Signed 8-bit fixed integer
+  ubits1 u1;                       // Single unsigned bit
+  ubits64 u64_fixed;               // Fixed 64-bit unsigned integer
+  sbits64 s64_fixed;               // Fixed 64-bit signed integer
+  ubits4 single_bounded[..1];      // Bounded array with max length 1 (non-maskable)
+  optional DuplicateTypes dup;     // Optional duplicate-type union
 }
 
+// Message with a non-zeroable union field (1 maskable field, 0 mask bits in Mode 1).
 message NonZeroMessage {
-  Packet required_pkt;
-  uint8 tag_id;
+  Packet required_pkt;  // Always-present union payload (non-zeroable)
+  uint8 tag_id;         // Optional-to-suppress 8-bit tag identifier
 }
 
+// Message with zero maskable fields (wire-identical to a struct).
 message UnmaskedMessage {
-  bist.common.EmptyStruct empty_s;
-  bist.common.OneBitStruct one_b;
-  optional uint32 opt_u32;
-  ubits4 opt_like[..1];
-  bool flag;
+  bist.common.EmptyStruct empty_s;  // 0-bit nested struct
+  bist.common.OneBitStruct one_b;   // 1-bit nested struct (too small to mask)
+  optional uint32 opt_u32;          // 1-bit zero form (absent)
+  ubits4 opt_like[..1];             // 1-bit length prefix when empty
+  bool flag;                        // 1-bit boolean
 }
 
+// Message containing nested structs, bounded message arrays, and non-zeroable members.
 message CompoundArrays {
-  bist.common.AccelVec fixed_vecs[2];
-  BootloaderCommand cmds[..3];
-  NonZeroMessage nz;
+  bist.common.AccelVec fixed_vecs[2];  // Fixed pair of 3D acceleration vectors
+  BootloaderCommand cmds[..3];         // Queued bootloader commands
+  NonZeroMessage nz;                   // Embedded non-zeroable sub-message
 }
 
+// Struct showcasing bounded integer ranges, exact-step fixed-point, and qnorm fields.
 struct RangeFixedStruct {
-  int<10, 20> offset_u;
-  int<-5, 10> offset_s;
-  int<-100, -10> neg_only;
-  fixed<-40.0, 85.0, 0.25> temp_c;
-  fixed<10, 20, 0.5> level;
-  qnorm8<0.0, 1.0> ratio;
-  qnorm8<-2.0, 2.0> sym;
+  int<10, 20> offset_u;          // Unsigned offset integer in [10, 20]
+  int<-5, 10> offset_s;          // Signed offset integer in [-5, 10]
+  int<-100, -10> neg_only;       // Strictly negative range (non-zeroable)
+  fixed<-40.0, 85.0, 0.25> temp_c; // Temperature in degrees Celsius (0.25 C step)
+  fixed<10, 20, 0.5> level;      // Positive-only fixed-point level (non-zeroable)
+  qnorm8<0.0, 1.0> ratio;        // 8-bit asymmetric normalized ratio
+  qnorm8<-2.0, 2.0> sym;         // 8-bit symmetric normalized value
 }
 
+// Message exercising flags, UTF-8 strings, clamping, and sparse fields.
 message TextAndClamped {
-  SensorFlags sensor_flags;
-  string tag_fixed[4];
-  string label[..16];
-  truncated string trunc_str[..6];
-  ascii code_fixed[4];
-  ascii short_asc[..8];
-  clamped ascii safe_asc[..8];
-  clamped truncated ascii safe_trunc_asc[..5];
-  clamped ubits4 c_u4;
-  clamped sbits4 c_s4;
-  clamped int<10, 20> c_range;
-  clamped qnorm6<-1.0, 1.0> c_qnorm;
-  clamped fixed<0, 10, 0.5> c_fixed;
-  truncated uint8 trunc_arr[..3];
-  truncated bytes trunc_bytes[..3];
-  sparse uint32 sparse_u32;
-  sparse ubits4 sparse_arr[..4];
-  sparse bist.common.AccelVec sparse_struct;
+  SensorFlags sensor_flags;                  // Active sensor status bitmask
+  string tag_fixed[4];                       // Fixed 4-byte UTF-8 tag
+  string label[..16];                        // Bounded UTF-8 label (max 16 bytes)
+  string short_str[..6];                     // Short bounded UTF-8 string (max 6 bytes)
+  clamped ubits4 c_u4;                       // Unsigned 4-bit integer saturated to [0, 15]
+  clamped sbits4 c_s4;                       // Signed 4-bit integer saturated to [-8, 7]
+  clamped int<10, 20> c_range;               // Range integer saturated to [10, 20]
+  clamped qnorm6<-1.0, 1.0> c_qnorm;         // Symmetric qnorm saturated to [-1.0, 1.0]
+  clamped fixed<0, 10, 0.5> c_fixed;         // Fixed-point value saturated to [0.0, 10.0]
+  uint8 short_arr[..3];                      // Bounded byte array (max 3 elements)
+  bytes short_bytes[..3];                    // Bounded raw byte buffer (max 3 bytes)
+  sparse uint32 sparse_u32;                  // Scalar varint with 1-bit zero flag
+  sparse ubits4 sparse_arr[..4];             // Bounded array with per-element 1-bit zero flag
+  sparse bist.common.AccelVec sparse_struct; // Nested struct with 1-bit zero flag
 }
 
+// Struct demonstrating reserved padding and byte-boundary alignment.
 struct AlignStruct {
-  ubits3 head;
-  reserved 2;
-  align 8;
-  uint8 aligned_byte;
+  ubits3 head;         // 3-bit header prefix
+  reserved 2;          // 2 reserved zero bits
+  align 8;             // Pad to next 8-bit boundary from packet start
+  uint8 aligned_byte;  // Guaranteed byte-aligned payload byte
 }
 
+// Message combining adaptive zero-suppression with 16-bit alignment and reserved bits.
 message AlignMessage {
-  bool b;
-  uint8 a;
-  align 16;
-  uint16 aligned_val;
-  reserved 3;
-  ubits5 tail;
+  bool b;              // Leading 1-bit flag
+  uint8 a;             // Maskable 8-bit value
+  align 16;            // Align stream to 16-bit boundary
+  uint16 aligned_val;  // Varint starting on a 16-bit boundary
+  reserved 3;          // 3 reserved zero bits
+  ubits5 tail;         // 5-bit trailing field
 }
 
+// Struct wrapping a single sparse bounded array.
 struct SparseStruct {
-  sparse ubits7 rssi_hist[..MAX_VALUES];
+  sparse ubits7 rssi_hist[..MAX_VALUES];  // Sparse RSSI history samples
 }
 
+// Message comparing sparse encodings across bounded, fixed, optional, and scalar fields.
 message SparseShowcase {
-  sparse ubits7 rssi_hist[..MAX_VALUES];
-  sparse ubits4 fixed_sparse[4];
-  optional sparse ubits7 opt_sparse[..4];
-  sparse uint8 sparse_bytes_arr[..4];
-  sparse uint16 scalar_sparse;
+  sparse ubits7 rssi_hist[..MAX_VALUES];  // Sparse bounded 7-bit array
+  sparse ubits4 fixed_sparse[4];          // Sparse fixed 4-element array
+  optional sparse ubits7 opt_sparse[..4]; // Optional sparse bounded array
+  sparse uint8 sparse_bytes_arr[..4];     // Sparse bounded 8-bit unsigned array
+  sparse uint16 scalar_sparse;            // Sparse scalar 16-bit varint
 }

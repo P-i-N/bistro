@@ -175,7 +175,7 @@ public struct BistroBytes<TBuf> : IEquatable<BistroBytes<TBuf>>
     public static bool operator !=(BistroBytes<TBuf> left, BistroBytes<TBuf> right) => !left.Equals(right);
 }
 
-/// Fixed-capacity UTF-8 / ASCII string backed by an <see cref="InlineArrayAttribute"/> byte buffer.
+/// Fixed-capacity UTF-8 string backed by an <see cref="InlineArrayAttribute"/> byte buffer.
 /// Wraps <see cref="BistroRepeated{Byte, TBuf}"/> with zero heap allocations during encode/decode.
 public struct BistroString<TBuf> : IEquatable<BistroString<TBuf>>
     where TBuf : struct

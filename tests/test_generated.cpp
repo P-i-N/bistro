@@ -464,27 +464,23 @@ bool test_range_fixed_and_qnorm()
 	return true;
 }
 
-bool test_flags_text_clamped_truncated_sparse()
+bool test_flags_text_clamped_sparse()
 {
 	TextAndClamped tx{};
 	tx.sensor_flags = SensorFlags::ACTIVE | SensorFlags::ERROR;
 	tx.tag_fixed = { 'A', 'B', 'C', 'D' };
 	static_cast<void>( tx.label.assign( "caf\xC3\xA9" ) );
-	tx.trunc_str.assign_truncated( "abcd\xE2\x82\xAC" ); // 4 + 3 = 7 -> "abcd"
-	if ( tx.trunc_str.view() != "abcd" )
+	tx.short_str.assign_truncated( "abcd\xE2\x82\xAC" ); // 4 + 3 = 7 -> "abcd"
+	if ( tx.short_str.view() != "abcd" )
 		return false;
 
-	tx.code_fixed = { 'N', 'O', 'D', '1' };
-	static_cast<void>( tx.short_asc.assign( "ok!" ) );
-	static_cast<void>( tx.safe_asc.assign( "caf\xC3\xA9\n" ) ); // 'é' -> '?', '\n' -> '?'
-	tx.safe_trunc_asc.assign_truncated( "a\nb\tc!" ); // truncated to 5 bytes "a\nb\tc" -> "a?b?c" on encode
 	tx.c_u4 = 99u;      // clamps to 15
 	tx.c_s4 = -99;      // clamps to -8
 	tx.c_range = 3;     // clamps to 10
 	tx.c_qnorm = 2.0f;  // clamps to 1.0f
 	tx.c_fixed = 15.0f; // clamps to 10.0f
-	tx.trunc_arr = { { 1, 2, 3 } };
-	tx.trunc_bytes = { { 0xAAu, 0xBBu, 0xCCu } };
+	tx.short_arr = { { 1, 2, 3 } };
+	tx.short_bytes = { { 0xAAu, 0xBBu, 0xCCu } };
 	tx.sparse_u32 = 0x123456u;
 	tx.sparse_arr = { { 1, 2 } };
 	tx.sparse_struct = AccelVec{ -0.5f, 0.0f, 0.5f };
@@ -500,26 +496,24 @@ bool test_flags_text_clamped_truncated_sparse()
 		return false;
 	if ( rx.sensor_flags != ( SensorFlags::ACTIVE | SensorFlags::ERROR ) )
 		return false;
-	if ( rx.label.view() != "caf\xC3\xA9" || rx.trunc_str.view() != "abcd" )
-		return false;
-	if ( rx.short_asc.view() != "ok!" || rx.safe_asc.view() != "caf??" || rx.safe_trunc_asc.view() != "a?b?c" )
+	if ( rx.label.view() != "caf\xC3\xA9" || rx.short_str.view() != "abcd" )
 		return false;
 	if ( rx.c_u4 != 15u || rx.c_s4 != -8 || rx.c_range != 10u || rx.c_qnorm != 1.0f || rx.c_fixed != 10.0f )
 		return false;
 	if ( rx.sparse_u32 != 0x123456u || rx.sparse_arr.size() != 2 || rx.sparse_struct.x >= 0.0f || rx.sparse_struct.z <= 0.0f )
 		return false;
 
-	// Truncation on raw array / bytes / trunc_str exceeding Max on encode
+	// Manual container-side truncation helpers (assign_truncated)
 	{
 		TextAndClamped tr{};
 		tr.tag_fixed = { 'X', 'X', 'X', 'X' };
-		tr.code_fixed = { 'X', 'X', 'X', 'X' };
 		tr.c_range = 10u;
-		tr.trunc_str.assign_truncated( "12\xE2\x82\xACz" ); // cuts to "12€" (5 bytes <= 6)
-		// Also test trunc_str holding 6 bytes replaced with UTF-8 cut via manual array
+		tr.short_str.assign_truncated( "123\xE2\x82\xACz" ); // 3 + 3 + 1 = 7 bytes -> cuts to "123€" (6 bytes <= 6)
+		if ( tr.short_str.view() != "123\xE2\x82\xAC" )
+			return false;
 		const std::array<uint8_t, 5> src_arr{ 10, 20, 30, 40, 50 };
-		tr.trunc_arr.assign_truncated( src_arr );
-		if ( tr.trunc_arr.size() != 3 || tr.trunc_arr[2] != 30 )
+		tr.short_arr.assign_truncated( src_arr );
+		if ( tr.short_arr.size() != 3 || tr.short_arr[2] != 30 )
 			return false;
 	}
 
@@ -527,7 +521,6 @@ bool test_flags_text_clamped_truncated_sparse()
 	{
 		TextAndClamped sp{};
 		sp.tag_fixed = { '\0', '\0', '\0', '\0' };
-		sp.code_fixed = { ' ', ' ', ' ', ' ' };
 		sp.c_range = 10u;
 		sp.c_u4 = 0u;
 		sp.sparse_u32 = 0u;
@@ -552,19 +545,8 @@ bool test_flags_text_clamped_truncated_sparse()
 	{
 		TextAndClamped bu{};
 		bu.tag_fixed = { 'A', 'B', 'C', 'D' };
-		bu.code_fixed = { 'A', 'B', 'C', 'D' };
 		static_cast<void>( bu.label.assign( "\xFF\xFE" ) );
 		if ( bistro::encode( bu, wire ).error() != bistro::error::OUT_OF_RANGE )
-			return false;
-	}
-
-	// Non-printable ASCII without clamped -> OUT_OF_RANGE
-	{
-		TextAndClamped ba{};
-		ba.tag_fixed = { 'A', 'B', 'C', 'D' };
-		ba.code_fixed = { 'A', 'B', 'C', 'D' };
-		static_cast<void>( ba.short_asc.assign( "hi\n" ) );
-		if ( bistro::encode( ba, wire ).error() != bistro::error::OUT_OF_RANGE )
 			return false;
 	}
 
@@ -713,7 +695,7 @@ int main()
 	return ( test_bootloader_golden_bytes() && test_device_status_and_quantized_zero() &&
 	         test_unmasked_and_m1_messages() && test_union_packet_and_match() &&
 	         test_empty_and_single_variant() && test_kitchen_sink_compound_and_errors() &&
-	         test_range_fixed_and_qnorm() && test_flags_text_clamped_truncated_sparse() &&
+	         test_range_fixed_and_qnorm() && test_flags_text_clamped_sparse() &&
 	         test_reserved_align_and_permissive_decode() )
 	         ? 0
 	         : 1;

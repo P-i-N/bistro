@@ -574,11 +574,9 @@ def _r_fixed_bytes(r: _BitReader, size: int) -> bytes:
     return r.read_bytes(size)
 
 
-def _w_bytes(w: _BitWriter, v: bytes, cap: int, masked: bool, truncated: bool = False) -> None:
+def _w_bytes(w: _BitWriter, v: bytes, cap: int, masked: bool) -> None:
     if not isinstance(v, (bytes, bytearray, memoryview)):
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"bytes[..{cap}]")
-    if truncated and len(v) > cap:
-        v = v[:cap]
     n = len(v)
     if n < (1 if masked else 0) or n > cap:
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"bytes[..{cap}]: len={n}")
@@ -596,23 +594,17 @@ def _r_bytes(r: _BitReader, cap: int, masked: bool) -> bytes:
     return r.read_bytes(n)
 
 
-def _utf8_bytes_trunc(s: str, cap: int, truncated: bool) -> bytes:
+def _utf8_bytes(s: str) -> bytes:
     if not isinstance(s, str):
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "expected str")
     try:
-        b = s.encode("utf-8")
+        return s.encode("utf-8")
     except UnicodeEncodeError as e:
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "invalid UTF-8 string") from e
-    if truncated and len(b) > cap:
-        cut = cap
-        while cut > 0 and (b[cut] & 0xC0) == 0x80:
-            cut -= 1
-        b = b[:cut]
-    return b
 
 
-def _w_string(w: _BitWriter, v: str, cap: int, masked: bool, is_fixed: bool, truncated: bool) -> None:
-    b = _utf8_bytes_trunc(v, cap, truncated and not is_fixed)
+def _w_string(w: _BitWriter, v: str, cap: int, masked: bool, is_fixed: bool) -> None:
+    b = _utf8_bytes(v)
     n = len(b)
     if is_fixed:
         if n != cap:
@@ -636,55 +628,6 @@ def _r_string(r: _BitReader, cap: int, masked: bool, is_fixed: bool) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError as e:
         raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, "invalid UTF-8") from e
-
-
-def _ascii_codepoints_len(s: str, cap: int, truncated: bool) -> int:
-    b = _utf8_bytes_trunc(s, cap, truncated)
-    return len(b.decode("utf-8"))
-
-
-def _w_ascii(
-    w: _BitWriter, v: str, cap: int, masked: bool, is_fixed: bool, clamped: bool, truncated: bool
-) -> None:
-    b = _utf8_bytes_trunc(v, cap, truncated and not is_fixed)
-    if is_fixed:
-        if len(b) != cap or len(v) != cap:
-            raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"ascii[{cap}]: bytes={len(b)}, cps={len(v)}")
-        s_eff = v
-    else:
-        if len(b) > cap:
-            raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"ascii[..{cap}]: bytes={len(b)}")
-        s_eff = b.decode("utf-8") if truncated else v
-        n = len(s_eff)
-        if n < (1 if masked else 0) or n > cap:
-            raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"ascii[..{cap}]: len={n}")
-        lb = (cap - 1).bit_length() if masked else cap.bit_length()
-        if lb:
-            w.write_bits(n - 1 if masked else n, lb)
-    for ch in s_eff:
-        cp = ord(ch)
-        if cp < 0x20 or cp > 0x7E:
-            if not clamped:
-                raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"non-printable ascii: {cp}")
-            cp = 0x3F
-        w.write_bits(cp, 7)
-
-
-def _r_ascii(r: _BitReader, cap: int, masked: bool, is_fixed: bool) -> str:
-    if is_fixed:
-        n = cap
-    else:
-        lb = (cap - 1).bit_length() if masked else cap.bit_length()
-        n = (r.read_bits(lb) if lb else 0) + (1 if masked else 0)
-        if n > cap:
-            raise BistroCodecError(BistroErrorCode.INVALID_LENGTH, f"ascii[..{cap}]: len={n}")
-    out: list[str] = []
-    for _ in range(n):
-        cp = r.read_bits(7)
-        if cp < 0x20 or cp > 0x7E:
-            raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE, f"invalid ascii byte: {cp}")
-        out.append(chr(cp))
-    return "".join(out)
 '''
 
 
@@ -730,7 +673,7 @@ def _base_py_type(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
         return "bool"
     if b == "bytes":
         return "bytes"
-    if b in ("string", "ascii"):
+    if b == "string":
         return "str"
     if b in ("float16", "float", "double", "fixed") or parse_qnorm_prim(b) is not None:
         return "float"
@@ -740,7 +683,7 @@ def _base_py_type(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
 def _field_py_type(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str:
     if t.base == "bytes":
         inner = "bytes"
-    elif t.base in ("string", "ascii"):
+    elif t.base == "string":
         inner = "str"
     else:
         bt = _base_py_type(t, sf, fbd)
@@ -773,10 +716,9 @@ def _field_default_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) ->
         if t.array_kind == "fixed":
             return f'b"\\x00" * {t.array_size}'
         return 'b""'
-    if t.base in ("string", "ascii"):
+    if t.base == "string":
         if t.array_kind == "fixed":
-            fill = " " if t.base == "ascii" else "\\x00"
-            return f'"{fill}" * {t.array_size}'
+            return f'"\\x00" * {t.array_size}'
         return '""'
     if t.array_kind == "bounded":
         return "dataclasses.field(default_factory=list)"
@@ -811,8 +753,6 @@ def _is_zero_base_py(t: TypeRef, expr: str) -> str:
     b = t.base
     if b == "bool":
         return f"({expr} is False)"
-    if b == "ascii":
-        return "False"
     if b == "float16":
         return f"_is_zero_float({expr}, '<e')"
     if b == "float":
@@ -845,14 +785,6 @@ def _is_zero_field_py(t: TypeRef, expr: str) -> str:
     if t.base == "string":
         if t.array_kind == "fixed":
             return f"(isinstance({expr}, str) and {expr} == ('\\x00' * {t.array_size}))"
-        if t.truncated:
-            return f"(isinstance({expr}, str) and len(_utf8_bytes_trunc({expr}, {t.array_size}, True)) == 0)"
-        return f"(isinstance({expr}, str) and len({expr}) == 0)"
-    if t.base == "ascii":
-        if t.array_kind == "fixed":
-            return "False"
-        if t.truncated:
-            return f"(isinstance({expr}, str) and len(_utf8_bytes_trunc({expr}, {t.array_size}, True)) == 0)"
         return f"(isinstance({expr}, str) and len({expr}) == 0)"
     if t.array_kind == "bounded":
         return f"(isinstance({expr}, (list, tuple)) and len({expr}) == 0)"
@@ -947,8 +879,7 @@ def _emit_measure_field_py(
             lines.append(f"{ind}{pos_var} += {t.array_size * 8}")
         else:
             lb = _bounded_lb_py(t, masked_var)
-            n_expr = f"min(len({expr}), {t.array_size})" if t.truncated else f"len({expr})"
-            lines.append(f"{ind}{pos_var} += {lb} + {n_expr} * 8")
+            lines.append(f"{ind}{pos_var} += {lb} + len({expr}) * 8")
         return
     if t.base == "string":
         assert t.array_size is not None
@@ -956,22 +887,13 @@ def _emit_measure_field_py(
             lines.append(f"{ind}{pos_var} += {t.array_size * 8}")
         else:
             lb = _bounded_lb_py(t, masked_var)
-            lines.append(f"{ind}{pos_var} += {lb} + len(_utf8_bytes_trunc({expr}, {t.array_size}, {t.truncated})) * 8")
-        return
-    if t.base == "ascii":
-        assert t.array_size is not None
-        if t.array_kind == "fixed":
-            lines.append(f"{ind}{pos_var} += {t.array_size * 7}")
-        else:
-            lb = _bounded_lb_py(t, masked_var)
-            lines.append(f"{ind}{pos_var} += {lb} + _ascii_codepoints_len({expr}, {t.array_size}, {t.truncated}) * 7")
+            lines.append(f"{ind}{pos_var} += {lb} + len(_utf8_bytes({expr})) * 8")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
         lb = _bounded_lb_py(t, masked_var)
         lines.append(f"{ind}{pos_var} += {lb}")
-        seq_expr = f"{expr}[:{t.array_size}]" if t.truncated else expr
-        lines.append(f"{ind}for _e in {seq_expr}:")
+        lines.append(f"{ind}for _e in {expr}:")
         _emit_measure_elem_py(t, "_e", lines, ind + "    ", pos_var)
         return
     if t.array_kind == "fixed":
@@ -1055,17 +977,12 @@ def _emit_write_field_py(
             lines.append(f"{ind}_w_fixed_bytes(w, {expr}, {t.array_size})")
         else:
             m_arg = masked_var if masked_var is not None else "False"
-            lines.append(f"{ind}_w_bytes(w, {expr}, {t.array_size}, {m_arg}, {t.truncated})")
+            lines.append(f"{ind}_w_bytes(w, {expr}, {t.array_size}, {m_arg})")
         return
     if t.base == "string":
         is_fixed = (t.array_kind == "fixed")
         m_arg = masked_var if masked_var is not None else "False"
-        lines.append(f"{ind}_w_string(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {t.truncated})")
-        return
-    if t.base == "ascii":
-        is_fixed = (t.array_kind == "fixed")
-        m_arg = masked_var if masked_var is not None else "False"
-        lines.append(f"{ind}_w_ascii(w, {expr}, {t.array_size}, {m_arg}, {is_fixed}, {t.clamped}, {t.truncated})")
+        lines.append(f"{ind}_w_string(w, {expr}, {t.array_size}, {m_arg}, {is_fixed})")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -1075,7 +992,7 @@ def _emit_write_field_py(
         lines.append(
             f"{ind}if not isinstance({expr}, (list, tuple)): raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)"
         )
-        lines.append(f"{ind}_seq = {expr}[:{t.array_size}]" if t.truncated else f"{ind}_seq = {expr}")
+        lines.append(f"{ind}_seq = {expr}")
         lines.append(f"{ind}_off = {off_e}")
         lines.append(
             f"{ind}if not (_off <= len({seq_e}) <= {t.array_size}): raise BistroCodecError(BistroErrorCode.OUT_OF_RANGE)"
@@ -1160,11 +1077,10 @@ def _emit_read_field_py(
             m_arg = masked_var if masked_var is not None else "False"
             lines.append(f"{ind}{target} = _r_bytes(r, {t.array_size}, {m_arg})")
         return
-    if t.base in ("string", "ascii"):
+    if t.base == "string":
         is_fixed = (t.array_kind == "fixed")
         m_arg = masked_var if masked_var is not None else "False"
-        fn = "_r_string" if t.base == "string" else "_r_ascii"
-        lines.append(f"{ind}{target} = {fn}(r, {t.array_size}, {m_arg}, {is_fixed})")
+        lines.append(f"{ind}{target} = _r_string(r, {t.array_size}, {m_arg}, {is_fixed})")
         return
     if t.array_kind == "bounded":
         assert t.array_size is not None
@@ -1261,12 +1177,12 @@ def _emit_file(unit: CompiledUnit, sf: SchemaFile, fbd: dict[str, SchemaFile]) -
         "from typing import Any",
         "from bistro_runtime import (",
         "    BistroCodecError, BistroErrorCode, _BitReader, _BitWriter,",
-        "    _ascii_codepoints_len, _is_zero_fixed, _is_zero_float, _is_zero_qnorm,",
+        "    _is_zero_fixed, _is_zero_float, _is_zero_qnorm,",
         "    _is_zero_range, _is_zero_sbits, _is_zero_ubits,",
-        "    _r_align, _r_ascii, _r_bytes, _r_const_bits, _r_enum, _r_fixed, _r_fixed_bytes, _r_flags, _r_float,",
+        "    _r_align, _r_bytes, _r_const_bits, _r_enum, _r_fixed, _r_fixed_bytes, _r_flags, _r_float,",
         "    _r_qnorm, _r_range, _r_reserved, _r_sbits, _r_string, _r_ubits, _r_varsint, _r_varuint,",
-        "    _utf8_bytes_trunc, _varuint_bits,",
-        "    _w_align, _w_ascii, _w_bool, _w_bytes, _w_enum, _w_fixed, _w_fixed_bytes, _w_flags, _w_float,",
+        "    _utf8_bytes, _varuint_bits,",
+        "    _w_align, _w_bool, _w_bytes, _w_enum, _w_fixed, _w_fixed_bytes, _w_flags, _w_float,",
         "    _w_nested, _w_qnorm, _w_range, _w_reserved, _w_sbits, _w_string, _w_ubits, _w_varsint, _w_varuint,",
         "    _zigzag_enc,",
         ")",

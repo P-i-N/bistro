@@ -12,10 +12,10 @@ For the formal grammar and edge-case rules, keep [SPEC.md](SPEC.md) handy as a r
 2. [Anatomy of a `.bistro` File](#2-anatomy-of-a-bistro-file)
 3. [Choosing the Right Scalar Type](#3-choosing-the-right-scalar-type)
 4. [Domain Types: `enum` and `flags`](#4-domain-types-enum-and-flags)
-5. [Arrays, `bytes`, `string`, and `ascii`](#5-arrays-bytes-string-and-ascii)
+5. [Arrays, `bytes`, and `string`](#5-arrays-bytes-and-string)
 6. [`struct`, `message`, and Adaptive Zero-Suppression](#6-struct-message-and-adaptive-zero-suppression)
 7. [Sum Types with `union`](#7-sum-types-with-union)
-8. [Field & Element Modifiers (`optional`, `sparse`, `clamped`, `truncated`)](#8-field--element-modifiers-optional-sparse-clamped-truncated)
+8. [Field & Element Modifiers (`optional`, `sparse`, `clamped`)](#8-field--element-modifiers-optional-sparse-clamped)
 9. [Wire Directives (`reserved`, `align`, `bit`, `byte`)](#9-wire-directives-reserved-align-bit-byte)
 10. [Versioning with `SchemaHash`](#10-versioning-with-schemahash)
 11. [Strict Validation & Error Handling](#11-strict-validation--error-handling)
@@ -239,12 +239,12 @@ BISTRO computes `valid_mask = 0x0F`. If bit 4..7 is set on either encode or deco
 
 ---
 
-## 5. Arrays, `bytes`, `string`, and `ascii`
+## 5. Arrays, `bytes`, and `string`
 
 All lengths in BISTRO are statically bounded in `1 .. 254` (using a literal or `const`), using C-style suffixes:
 
 * **Fixed-length `[N]`:** Always writes exactly `N` elements with **0 length bits**.
-* **Bounded-length `[..Max]`:** Writes a length prefix `0..Max` in `ceil(log2(Max + 1))` bits, followed by `len` elements. Lengths `> Max` fail with `OutOfRange` on encode (unless `truncated`) and `InvalidLength` on decode.
+* **Bounded-length `[..Max]`:** Writes a length prefix `0..Max` in `ceil(log2(Max + 1))` bits, followed by `len` elements. Lengths `> Max` fail with `OutOfRange` on encode and `InvalidLength` on decode.
 
 ```bistro
 const MAX_HIST = 16;
@@ -253,17 +253,13 @@ struct NetworkInfo {
   bytes mac[6];                  // Always 48 bits (0 length bits)
   bytes payload[..32];           // 6-bit length (0..32) + 8*len bits
   string name[..16];             // Valid UTF-8, capacity = 16 bytes
-  ascii callsign[6];             // Always 6 printable ASCII chars = 42 bits (7b/char)
-  ascii tag[..12];               // 4-bit length (0..12) + 7*len bits
   sbits7 rssi_hist[..MAX_HIST];  // 5-bit length (0..16) + 7*len bits
 }
 ```
 
-### `string` vs. `ascii`
+### `string`
 
-* **`string[N]` / `string[..Max]`:** 8 bits per byte, capacity in UTF-8 bytes. Invalid UTF-8 is rejected with `OutOfRange` on encode and decode. With `truncated`, over-long strings are safely cut on a **UTF-8 codepoint boundary** (`<= Max` bytes) so multi-byte characters are never corrupted.
-* **`ascii[N]` / `ascii[..Max]`:** Packs printable ASCII (`0x20..0x7E`) at **7 bits per character** — saving 12.5% over UTF-8. Capacities `N` and `Max` are still UTF-8 byte capacities. Non-printable or non-ASCII characters fail with `OutOfRange` unless you add `clamped`, which replaces them with `'?'` (`0x3F`).
-* Note: Fixed `string[N]` is considered zero when all `N` bytes are `0x00`; fixed `ascii[N]` can never be zero because `0x00` is non-printable.
+* **`string[N]` / `string[..Max]`:** 8 bits per byte, capacity in UTF-8 bytes. Invalid UTF-8 is rejected with `OutOfRange` on encode and decode. Fixed `string[N]` is considered zero when all `N` bytes are `0x00`.
 
 ---
 
@@ -349,14 +345,14 @@ union Packet {
 * **Unit variants** (`Heartbeat;`) carry zero payload bits — `Packet::Heartbeat` encodes in just **2 bits** (1 byte `0x00`).
 * **Duplicate payload types are allowed** because each variant has a distinct tag (`union Action { ubits4 retry_count; ubits4 channel_id; Done; }`).
 * **Non-nullable by default:** A `union` always holds one active variant. Wrap it in `optional Packet` when absence is needed.
-* **Union variants accept modifiers:** `optional`, `clamped`, `truncated`, and parenthesized `(optional ...)` / `(clamped ...)` element modifiers on arrays (`sparse` is not needed at the union-variant level because a unit variant can represent the empty case).
+* **Union variants accept modifiers:** `optional`, `clamped`, and parenthesized `(optional ...)` / `(clamped ...)` element modifiers on arrays (`sparse` is not needed at the union-variant level because a unit variant can represent the empty case).
 * **Strict decode:** Tag values `>= K` (e.g. `3` in a 3-variant union) fail with `InvalidTag`.
 
 ---
 
-## 8. Field & Element Modifiers (`optional`, `sparse`, `clamped`, `truncated`)
+## 8. Field & Element Modifiers (`optional`, `sparse`, `clamped`)
 
-BISTRO has four orthogonal modifiers that compose cleanly and can appear in any order within a modifier group.
+BISTRO has three orthogonal modifiers that compose cleanly and can appear in any order within a modifier group.
 
 ### `optional` — Presence Bit
 
@@ -382,24 +378,20 @@ Why is `sparse` so effective on arrays? Imagine a 16-element array of `int16` de
 * Without `sparse`: `5 (len) + 16 × 8 = 133 bits` (17 B).
 * With `sparse`: `5 (len) + 13 × 1 + 3 × (1 + 8) = 45 bits` (6 B) — nearly 3× smaller!
 
-Rule: `sparse` requires the base element type `T` to be zeroable with `base_zero_bits(T) >= 2`, and is disallowed on `bytes`, `string`, and `ascii`. Non-zeroable types (such as `int<10, 20>`, or `qnorm`/`fixed` without an exact grid `0.0`) are rejected at compile time.
+Rule: `sparse` requires the base element type `T` to be zeroable with `base_zero_bits(T) >= 2`, and is disallowed on `bytes` and `string`. Non-zeroable types (such as `int<10, 20>`, or `qnorm`/`fixed` without an exact grid `0.0`) are rejected at compile time.
 
 ### `clamped` — Saturate Instead of Failing Encode
 
 By default, out-of-range values return `OutOfRange` on encode so bugs surface immediately. Adding `clamped` saturates out-of-range values to the type's valid bounds instead:
 
-* Allowed on `ubitsW`, `sbitsW`, `int<min, max>`, `qnormW<min, max>`, `fixed<min, max, step>`, and `ascii` (replaces non-printable/non-ASCII codepoints with `'?'`), plus arrays/`optional`/`sparse` thereof.
+* Allowed on `ubitsW`, `sbitsW`, `int<min, max>`, `qnormW<min, max>`, and `fixed<min, max, step>`, plus arrays/`optional`/`sparse` thereof.
 * `NaN` on `qnorm` / `fixed` is **still rejected** with `OutOfRange` (clamping `NaN` would silently invent a number).
 * Because `clamped` does not change the wire format, it does **not** affect `SchemaHash`.
-
-### `truncated` — Trim Over-Length Containers on Encode
-
-Allowed at the container level on bounded `[..Max]` fields (arrays, `bytes`, `string`, `ascii`). Instead of failing encode when `len > Max`, `truncated` emits the first `Max` elements (or the longest valid UTF-8 prefix `<= Max` bytes for `string` and `ascii`). Like `clamped`, it does **not** affect `SchemaHash`.
 
 ### Parenthesized Element Modifiers on Arrays
 
 In the flat syntax `mod1 mod2 T items[..Max];`:
-* `optional` and `truncated` apply to the **array container**.
+* `optional` applies to the **array container**.
 * `sparse` and `clamped` apply to **each element**.
 
 What if you want an array *whose individual elements* are `optional`, or an `optional` array of `optional` `sparse` elements? Parenthesize the element type:
@@ -418,12 +410,12 @@ message SensorBatch {
   //      elem Some(x) = [1][1][x]  (9 bits)
   optional (optional sparse ubits7) opt_readings[..8];
 
-  // 3. Truncated array of optional clamped fixed-point cell voltages:
-  truncated (optional clamped fixed<0.0, 5.0, 0.05>) cell_v[..8];
+  // 3. Array of optional clamped fixed-point cell voltages:
+  (optional clamped fixed<0.0, 5.0, 0.05>) cell_v[..8];
 }
 ```
 
-Parenthesized element modifiers work on any `T[N]` or `T[..Max]` array (excluding `bytes`, `string`, `ascii`).
+Parenthesized element modifiers work on any `T[N]` or `T[..Max]` array (excluding `bytes` and `string`).
 
 ---
 
@@ -465,7 +457,7 @@ Because BISTRO omits field tags on the wire, both peers must agree on the schema
 `SchemaHash` is a deterministic 32-bit **FNV-1a** hash over the canonical AST:
 
 * **Changes the hash:** renaming types/fields/variants/enums/flags, reordering fields, changing bit widths, ranges, `qnorm`/`fixed` bounds or steps, adding/removing `optional`/`sparse`/`reserved`/`align`/`bit`/`byte`.
-* **Does NOT change the hash:** whitespace, comments, `const` alias names (values are resolved), top-level declaration order, `import` structure, `clamped`, and `truncated`.
+* **Does NOT change the hash:** whitespace, comments, `const` alias names (values are resolved), top-level declaration order, `import` structure, and `clamped`.
 
 **Recommended pattern:** Exchange `SchemaHash` once during BLE/UART/CAN session setup (or burn it into a firmware version struct). If both sides match, every subsequent packet travels with zero schema-tag overhead.
 
@@ -479,12 +471,12 @@ Every target language reports the exact same 10 error codes:
 | :--- | :--- |
 | `Ok` | Success |
 | `BufferTooSmall` | Output buffer cannot hold the encoded packet |
-| `OutOfRange` | Encode value outside type/range/enum/flags/capacity bounds, `NaN` on `qnorm`/`fixed`, invalid UTF-8/ASCII, or decode out-of-bounds `int<min, max>` / `fixed` / `qnorm` (`-2^(W-1)`) / `flags` / UTF-8 / ASCII |
+| `OutOfRange` | Encode value outside type/range/enum/flags/capacity bounds, `NaN` on `qnorm`/`fixed`, invalid UTF-8, or decode out-of-bounds `int<min, max>` / `fixed` / `qnorm` (`-2^(W-1)`) / `flags` / UTF-8 |
 | `UnexpectedEof` | Input slice ends before the packet finishes decoding |
 | `InvalidPadding` | Non-zero bits found in final byte end-padding, `reserved N`, or `align A` |
 | `InvalidEnum` | Decoded integer does not match any enumerator of the `enum` |
 | `InvalidTag` | Decoded `union` tag is `>= K` |
-| `InvalidLength` | Decoded bounded array/`bytes`/`string`/`ascii` length exceeds `Max` |
+| `InvalidLength` | Decoded bounded array/`bytes`/`string` length exceeds `Max` |
 | `InvalidVarint` | Decoded Bounded LEB128 varint is overlong (non-canonical trailing zero chunk) |
 | `InvalidConstant` | Decoded `bit` or `byte` wire constant does not match the schema |
 
@@ -499,7 +491,8 @@ python3 tools/bistroc.py rover_link.bistro -I ./schemas --print-info --Werror --
   --cpp-out gen/cpp \
   --csharp-out gen/cs \
   --js-out gen/js \
-  --python-out gen/py
+  --python-out gen/py \
+  --markdown-out gen/docs
 ```
 
 Useful compiler flags:
@@ -538,7 +531,7 @@ const uint8_t seq = bistro::match(
 
 ## 13. Putting It All Together: A Multi-File Rover Link Protocol
 
-Here is a complete two-file protocol that puts almost every BISTRO feature to work — multi-file `import`, `const`, `enum`, `flags`, `struct` sync framing with `byte`/`bit`, adaptive `message`s, `qnorm`, `fixed`, `int<min, max>`, Bounded LEB128, `sparse` arrays, parenthesized `truncated (optional clamped ...)`, `ascii`, `align`, `reserved`, and a `union` payload:
+Here is a complete two-file protocol that puts almost every BISTRO feature to work — multi-file `import`, `const`, `enum`, `flags`, `struct` sync framing with `byte`/`bit`, adaptive `message`s, `qnorm`, `fixed`, `int<min, max>`, Bounded LEB128, `sparse` arrays, parenthesized `(optional clamped ...)`, UTF-8 `string`, `align`, `reserved`, and a `union` payload:
 
 ```bistro
 // common.bistro
@@ -593,8 +586,8 @@ message RoverTelemetry {
   int<-40, 85> board_temp_c;
   optional rover.common.Vec3 accel;
   sparse int16 wheel_rpm[4];
-  truncated (optional clamped fixed<0.0, 5.0, 0.05>) cell_v[..rover.common.MAX_SAMPLES];
-  clamped truncated ascii status_tag[..MAX_LABEL];
+  (optional clamped fixed<0.0, 5.0, 0.05>) cell_v[..rover.common.MAX_SAMPLES];
+  string status_tag[..MAX_LABEL];
   align 8;
   reserved 8;
 }
@@ -617,14 +610,14 @@ Compiling with `python3 tools/bistroc.py rover_link.bistro -I . --print-info`:
 
 ```text
 Package:    rover.link
-SchemaHash: 0x023F2CE5
+SchemaHash: 0xDB9110AB
   struct  rover.common.Vec3                hash=0x07648C70 max=30b (4B)
   enum    rover.link.DriveMode             hash=0xA864F5EC max=3b (1B)
   flags   rover.link.HealthFlags           hash=0x928E21D1 max=4b (1B)
   message rover.link.DriveCommand          hash=0x84B242FB max=27b (4B, mask=4b)
-  message rover.link.RoverTelemetry        hash=0x8636045D max=336b (42B, mask=6b)
-  union   rover.link.Payload               hash=0x0C81897A max=336b (42B)
-  struct  rover.link.WireFrame             hash=0x023F2CE5 max=352b (44B)
+  message rover.link.RoverTelemetry        hash=0x73036977 max=352b (44B, mask=6b)
+  union   rover.link.Payload               hash=0xF82440EC max=352b (44B)
+  struct  rover.link.WireFrame             hash=0xDB9110AB max=368b (46B)
 ```
 
 Notice how tightly real packets pack on the wire:

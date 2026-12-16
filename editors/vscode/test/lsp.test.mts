@@ -134,6 +134,18 @@ describe("BISTRO LSP Server end-to-end", () => {
       const commandsPath = path.join(SCHEMAS_DIR, "commands.bistro");
       const commandsUri = pathToFileURL(commandsPath).toString();
       const commandsText = fs.readFileSync(commandsPath, "utf8");
+      const commandsLines = commandsText.split("\n");
+      const findLine = (needle: string): number => {
+        const idx = commandsLines.findIndex((ln) => ln.includes(needle));
+        assert.notEqual(idx, -1, `Could not find ${needle} in commands.bistro`);
+        return idx;
+      };
+      const syntaxLine = findLine('syntax = "bistro1";');
+      const commandEnumLine = findLine("enum Command : ubits3");
+      const deviceStatusLine = findLine("message DeviceStatus {");
+      const accelFieldLine = findLine("optional bist.common.AccelVec accel;");
+      const valuesFieldLine = findLine("ubits4 values[..MAX_VALUES];");
+      const tempCFieldLine = findLine("fixed<-40.0, 85.0, 0.25> temp_c;");
 
       const diagPromise = lsp.waitForNotification("textDocument/publishDiagnostics");
       lsp.notify("textDocument/didOpen", {
@@ -149,22 +161,22 @@ describe("BISTRO LSP Server end-to-end", () => {
         `Unexpected errors: ${JSON.stringify(diagParams.diagnostics)}`,
       );
 
-      // 1. Go to definition on `bist.common.AccelVec` (line 34, 0-based line 33)
+      // 1. Go to definition on `bist.common.AccelVec`
       const def = await lsp.request<{ uri: string; range: { start: { line: number } } } | null>(
         "textDocument/definition",
         {
           textDocument: { uri: commandsUri },
-          position: { line: 33, character: 25 },
+          position: { line: accelFieldLine, character: 25 },
         },
       );
       assert.ok(def, "Expected definition for bist.common.AccelVec");
       assert.ok(def.uri.endsWith("common.bistro"), `Expected common.bistro, got ${def.uri}`);
       assert.equal(def.range.start.line, 6);
 
-      // 2. Hover on `fixed<-40.0, 85.0, 0.25> temp_c;` (line 103, 0-based line 102)
+      // 2. Hover on `fixed<-40.0, 85.0, 0.25> temp_c;`
       const hover = await lsp.request<{ contents: { value: string } } | null>("textDocument/hover", {
         textDocument: { uri: commandsUri },
-        position: { line: 102, character: 10 },
+        position: { line: tempCFieldLine, character: 10 },
       });
       assert.ok(hover);
       assert.match(hover.contents.value, /500.*steps|Fixed-point/);
@@ -174,7 +186,7 @@ describe("BISTRO LSP Server end-to-end", () => {
         "textDocument/codeLens",
         { textDocument: { uri: commandsUri } },
       );
-      const rootSyntaxLens = lenses.find((l) => l.range.start.line === 0);
+      const rootSyntaxLens = lenses.find((l) => l.range.start.line === syntaxLine);
       assert.ok(rootSyntaxLens?.command?.command === "bistro.copySchemaHash");
       assert.match(rootSyntaxLens.command.title, /^SchemaHash 0x[0-9A-F]{8}$/);
 
@@ -188,7 +200,7 @@ describe("BISTRO LSP Server end-to-end", () => {
             /0x[0-9A-F]{8}/.test(l.command.title),
         ),
       );
-      const dsLenses = lenses.filter((l) => l.range.start.line === 31); // message DeviceStatus
+      const dsLenses = lenses.filter((l) => l.range.start.line === deviceStatusLine); // message DeviceStatus
       assert.equal(dsLenses.length, 3);
       assert.equal(dsLenses[1].command?.command, "bistro.toggleFieldHints");
       assert.equal(dsLenses[1].command?.title, "Show field hints");
@@ -211,7 +223,7 @@ describe("BISTRO LSP Server end-to-end", () => {
         "textDocument/codeLens",
         { textDocument: { uri: commandsUri } },
       );
-      const dsHeaderExpanded = lensesExpanded.filter((l) => l.range.start.line === 31);
+      const dsHeaderExpanded = lensesExpanded.filter((l) => l.range.start.line === deviceStatusLine);
       assert.equal(dsHeaderExpanded[1].command?.title, "Hide field hints");
       const fieldHints = lensesExpanded.filter((l) => l.command?.command === "");
       assert.equal(fieldHints.length, 14); // 7 in DeviceStatus + 7 in RangeFixedStruct
@@ -254,7 +266,7 @@ describe("BISTRO LSP Server end-to-end", () => {
       // 7. Completion inside `[..` suggests visible constants
       const comp = await lsp.request<Array<{ label: string }>>("textDocument/completion", {
         textDocument: { uri: commandsUri },
-        position: { line: 38, character: 21 },
+        position: { line: valuesFieldLine, character: 21 },
       });
       assert.ok(comp.some((c) => c.label === "MAX_VALUES"));
 
@@ -263,7 +275,7 @@ describe("BISTRO LSP Server end-to-end", () => {
         "textDocument/rename",
         {
           textDocument: { uri: commandsUri },
-          position: { line: 8, character: 7 },
+          position: { line: commandEnumLine, character: 7 },
           newName: "BootCmd",
         },
       );
@@ -331,14 +343,13 @@ describe("BISTRO LSP Server end-to-end", () => {
       );
       assert.ok(elemDef?.uri.endsWith("common.bistro"));
 
-      // Context-aware completion inside `(optional ` (line 6): includes element modifiers (`sparse`, `clamped`), excludes `truncated`, `reserved`, `string`
+      // Context-aware completion inside `(optional ` (line 6): includes element modifiers (`sparse`, `clamped`), excludes `reserved`, `string`
       const parenComp = await lsp.request<Array<{ label: string; detail?: string }>>("textDocument/completion", {
         textDocument: { uri: elemUri },
         position: { line: 6, character: 12 },
       });
       assert.ok(parenComp.some((c) => c.label === "sparse" && c.detail === "element modifier"));
       assert.ok(parenComp.some((c) => c.label === "clamped" && c.detail === "element modifier"));
-      assert.ok(!parenComp.some((c) => c.label === "truncated"));
       assert.ok(!parenComp.some((c) => c.label === "reserved"));
       assert.ok(!parenComp.some((c) => c.label === "string"));
 
