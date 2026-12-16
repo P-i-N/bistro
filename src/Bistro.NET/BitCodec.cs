@@ -109,6 +109,23 @@ public static class BitCodec
         bool symmetric,
         out float value)
     {
+        return TryDequantizeQNorm(raw, width, minD, spanD, minF, maxF, maxQ, symmetric, false, 0u, out value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryDequantizeQNorm(
+        uint raw,
+        int width,
+        double minD,
+        double spanD,
+        float minF,
+        float maxF,
+        uint maxQ,
+        bool symmetric,
+        bool exactZero,
+        uint qZero,
+        out float value)
+    {
         if (symmetric)
         {
             if ((raw & (1u << (width - 1))) != 0u)
@@ -145,6 +162,11 @@ public static class BitCodec
         if (raw == maxQ)
         {
             value = maxF;
+            return true;
+        }
+        if (exactZero && raw == qZero)
+        {
+            value = 0.0f;
             return true;
         }
         value = (float)(minD + ((double)raw / (double)maxQ) * spanD);

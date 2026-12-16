@@ -326,12 +326,12 @@ def _is_zero_base(t: TypeRef, expr: str) -> str:
             return f"(global::System.Math.Clamp((long){expr}, {_cs_long_lit(t.range_min)}, {_cs_long_lit(t.range_max)}) == 0L)"
         return f"({expr} == 0)"
     if parse_qnorm_prim(b) is not None:
-        cbz = "true" if (t.qnorm_min <= 0.0 <= t.qnorm_max) else "false"
+        cbz = "true" if t.qnorm_exact_zero else "false"
         cl = "true" if t.clamped else "false"
         return f"global::Bistro.BitCodec.IsZeroQNorm({expr}, {_qnorm_args_cs(t)}, {t.qnorm_q_zero}u, {cbz}, {cl})"
     if b == "fixed":
         f_args, steps_u, _, qz_u = _fixed_args_cs(t)
-        cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
+        cbz = "true" if t.fixed_exact_zero else "false"
         cl = "true" if t.clamped else "false"
         return f"global::Bistro.BitCodec.IsZeroFixed({expr}, {f_args}, {steps_u}, {qz_u}, {cbz}, {cl})"
     return f"({expr} == 0)"
@@ -735,7 +735,10 @@ def _emit_read_base(t: TypeRef, target: str, cur_pkg: str, lines: list[str], ind
             lines.append(f"{ind}    {target} = ({ct})_rv;")
         lines.append(f"{ind}}}")
     elif parse_qnorm_prim(b) is not None:
-        lines.append(f"{ind}if ((_err = r.ReadQNorm({_qnorm_args_cs(t)}, out {target})) != BistroError.Ok) return _err;")
+        ex_z = "true" if t.qnorm_exact_zero else "false"
+        lines.append(
+            f"{ind}if ((_err = r.ReadQNorm({_qnorm_args_cs(t)}, {ex_z}, {t.qnorm_q_zero}u, out {target})) != BistroError.Ok) return _err;"
+        )
     elif b == "fixed":
         f_args, steps_u, ex_z, qz_u = _fixed_args_cs(t)
         lines.append(

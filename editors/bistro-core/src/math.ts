@@ -204,6 +204,39 @@ export function quantizeQNormVal(t: TypeRef, v: number): number | null {
   return Math.max(0, Math.min(M, q));
 }
 
+function f32ToDyadic(v: number): { mant: bigint; exp: number } {
+  const bits = f32ToBits(Math.abs(v));
+  const rawExp = (bits >>> 23) & 0xff;
+  const frac = bits & 0x7fffff;
+  if (rawExp === 0) return { mant: BigInt(frac), exp: -149 };
+  return { mant: BigInt(0x800000 | frac), exp: rawExp - 150 };
+}
+
+export function computeQnormExactZero(
+  minF: number,
+  maxF: number,
+  width: number,
+  symmetric: boolean,
+): { exact: boolean; qZero: number } {
+  if (symmetric) return { exact: true, qZero: 0 };
+  if (minF === 0) return { exact: true, qZero: 0 };
+  const M = (1 << width) - 1;
+  if (maxF === 0) return { exact: true, qZero: M };
+  if (minF < 0 && maxF > 0) {
+    const a = f32ToDyadic(minF);
+    const b = f32ToDyadic(maxF);
+    const eMin = Math.min(a.exp, b.exp);
+    const A = a.mant << BigInt(a.exp - eMin);
+    const B = b.mant << BigInt(b.exp - eMin);
+    const num = A * BigInt(M);
+    const den = A + B;
+    if (num % den === 0n) {
+      return { exact: true, qZero: Number(num / den) };
+    }
+  }
+  return { exact: false, qZero: 0 };
+}
+
 export function dequantizeQNormVal(t: TypeRef, q: number): number {
   const min = t.qnormMin!;
   const max = t.qnormMax!;
@@ -218,6 +251,7 @@ export function dequantizeQNormVal(t: TypeRef, q: number): number {
   const m = (1 << width) - 1;
   if (q === 0) return min;
   if (q === m) return max;
+  if (t.qnormExactZero && q === t.qnormQZero) return 0;
   return Math.fround(min + (q / m) * (max - min));
 }
 

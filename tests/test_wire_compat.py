@@ -4033,6 +4033,292 @@ assert.equal(pg.state.result.wireBytes[2], 0x01);
 ''', encoding="utf-8")
             subprocess.run([args.node, str(js_cd_test)], check=True)
 
+        # ------------------------------------------------------------------
+        # Exact-zero qnorm/fixed zero-ability, sparse rejection, & Mode 0/1 parity
+        # ------------------------------------------------------------------
+        qzero_bad_cases = [
+            (
+                "sparse_qnorm_out_of_range",
+                'syntax = "bistro1"; package p; struct S { sparse qnorm8<1.0, 10.0> x; }',
+                "zeroable",
+            ),
+            (
+                "sparse_qnorm_non_exact_zero",
+                'syntax = "bistro1"; package p; struct S { sparse qnorm2<-1.0, 3.0> x; }',
+                "zeroable",
+            ),
+            (
+                "sparse_qnorm_non_exact_zero_asym",
+                'syntax = "bistro1"; package p; struct S { sparse qnorm8<-10.0, 1.0> x; }',
+                "zeroable",
+            ),
+            (
+                "sparse_fixed_out_of_range",
+                'syntax = "bistro1"; package p; struct S { sparse fixed<1.0, 10.0, 0.5> x; }',
+                "zeroable",
+            ),
+            (
+                "sparse_fixed_non_exact_zero",
+                'syntax = "bistro1"; package p; struct S { sparse fixed<-1.5, 1.5, 1.0> x; }',
+                "zeroable",
+            ),
+        ]
+        for label, bad_src, needle in qzero_bad_cases:
+            bad_path = tmp / f"bad_qz_{label}.bistro"
+            bad_path.write_text(bad_src, encoding="utf-8")
+            try:
+                bistroc.compile_schema(bad_path)
+                raise AssertionError(f"Expected BistroError ({needle}) for {label}")
+            except bistroc.BistroError as exc:
+                assert needle in str(exc), f"{label}: expected {needle!r} in {exc!r}"
+
+        qzero_schema_text = '''syntax = "bistro1";
+package quant.zero;
+
+message ExactZeroMix {
+  qnorm4<-110.0, 40.0> qn_exact;
+  qnorm2<-1.0, 3.0> qn_nozero;
+  fixed<-1.5, 1.5, 1.0> fx_nozero;
+  fixed<-40.0, 85.0, 0.25> fx_exact;
+  sparse qnorm4<-110.0, 40.0> sp_qn;
+  sparse fixed<-40.0, 85.0, 0.25> sp_fx;
+}
+'''
+        qz_schema = tmp / "quant_zero.bistro"
+        qz_schema.write_text(qzero_schema_text, encoding="utf-8")
+        qz_unit = bistroc.compile_schema(qz_schema)
+        qz_decl = qz_unit.types["quant.zero.ExactZeroMix"]
+        assert isinstance(qz_decl, bistroc.MessageDecl)
+        assert qz_decl.can_be_zero is False
+        # Only qn_exact and fx_exact are maskable; qn_nozero & fx_nozero have no exact zero,
+        # and scalar sp_qn / sp_fx have 1-bit zero forms.
+        assert [f.name for f in qz_decl.named_fields if f.maskable] == ["qn_exact", "fx_exact"]
+        f_qn_exact = next(f for f in qz_decl.named_fields if f.name == "qn_exact")
+        assert f_qn_exact.type is not None and f_qn_exact.type.qnorm_exact_zero and f_qn_exact.type.qnorm_q_zero == 11
+
+        qz_cpp, qz_py, qz_cs, qz_js = tmp / "qz_cpp", tmp / "qz_py", tmp / "qz_cs", tmp / "qz_js"
+        qz_args = [str(qz_schema), "--cpp-out", str(qz_cpp), "--python-out", str(qz_py)]
+        if args.dotnet:
+            qz_args += ["--csharp-out", str(qz_cs)]
+        if args.node:
+            qz_args += ["--js-out", str(qz_js)]
+        assert bistroc.main(qz_args) == 0
+
+        sys.path.insert(0, str(qz_py))
+        import quant_zero_bistro as qz_mod
+
+        # Mode 0 (both maskable fields non-zero, sp_qn=0 suppressed, qn_nozero=0.5->q=1, fx_nozero=0.5->q=2)
+        # Wait: also test Mode 0 with qn_exact=0.0 & fx_exact=20.0 (saving 4b vs 2b mask -> Mode 1!)
+        # vs Mode 0 when qn_exact=0.0 is written inline (we check Mode 0 by forcing fx_exact != 0 AND qn_exact=0
+        # wait: 4b > 2b mask so Mode 1 wins when qn_exact=0! To test Mode 0 decoding q=11 on qn_exact=0.0,
+        # we also test a struct wrapper!).
+        qz_mode1 = qz_mod.ExactZeroMix(
+            qn_exact=0.0,
+            qn_nozero=0.33333334,
+            fx_nozero=0.5,
+            fx_exact=0.0,
+            sp_qn=0.0,
+            sp_fx=0.0,
+        )
+        qz_m1_wire = qz_mode1.encode()
+        qz_m1_dec, _ = qz_mod.ExactZeroMix.decode(qz_m1_wire)
+        assert qz_m1_dec.qn_exact == 0.0 and qz_m1_dec.fx_exact == 0.0
+        assert qz_m1_dec.sp_qn == 0.0 and qz_m1_dec.sp_fx == 0.0
+        assert qz_m1_dec.fx_nozero == 0.5  # NOT falsely suppressed to 0.0!
+
+        # Construct Mode 0 wire manually for ExactZeroMix with qn_exact=0.0 (q=11) to verify
+        # exact +0.0f decode even when unsuppressed (naive double math gives -1.42e-14!)
+        # Mode 0: hdr=0 (1b) | qn_exact=11 (4b) | qn_nozero=1 (2b) | fx_nozero=2 (2b) | fx_exact=160 (9b) | sp_qn=1,11 (5b) | sp_fx=0 (1b)
+        qz_m0_bits = (
+            (0 << 0)
+            | (11 << 1)
+            | (1 << 5)
+            | (2 << 7)
+            | (160 << 9)
+            | (1 << 18)
+            | (11 << 19)
+            | (0 << 23)
+        )
+        qz_m0_wire = qz_m0_bits.to_bytes(3, "little")
+        qz_m0_dec, qz_m0_n = qz_mod.ExactZeroMix.decode(qz_m0_wire)
+        assert qz_m0_n == 3
+        assert qz_m0_dec.qn_exact == 0.0 and qz_m0_dec.sp_qn == 0.0
+        assert qz_m0_dec.fx_exact == 0.0 and qz_m0_dec.fx_nozero == 0.5
+
+        # C++23 parity check
+        cpp_qz_src = tmp / "check_qz.cpp"
+        cpp_qz_bin = tmp / "check_qz"
+        cpp_qz_src.write_text(f'''#include <array>
+#include <bit>
+#include <cstdint>
+#include <span>
+#include "quant_zero.bistro.hpp"
+
+int main() {{
+  using namespace quant::zero;
+  static_assert( !bistro::traits<ExactZeroMix>::can_be_zero );
+  const std::array<uint8_t, {len(qz_m1_wire)}> exp_m1 = {{{", ".join(str(b) for b in qz_m1_wire)}}};
+  const std::array<uint8_t, {len(qz_m0_wire)}> exp_m0 = {{{", ".join(str(b) for b in qz_m0_wire)}}};
+
+  ExactZeroMix tx{{ .qn_exact = 0.0f, .qn_nozero = 0.33333334f, .fx_nozero = 0.5f, .fx_exact = 0.0f, .sp_qn = 0.0f, .sp_fx = 0.0f }};
+  std::array<uint8_t, bistro::traits<ExactZeroMix>::max_bytes> buf{{}};
+  auto w = bistro::encode( tx, buf );
+  if ( !w || *w != exp_m1.size() ) return 1;
+  for ( size_t i = 0; i < exp_m1.size(); ++i ) if ( buf[i] != exp_m1[i] ) return 2;
+
+  ExactZeroMix rx1{{}};
+  auto r1 = bistro::decode( exp_m1, rx1 );
+  if ( !r1 || *r1 != exp_m1.size() ) return 3;
+  if ( std::bit_cast<uint32_t>( rx1.qn_exact ) != 0u || std::bit_cast<uint32_t>( rx1.sp_qn ) != 0u ) return 4;
+  if ( rx1.fx_nozero != 0.5f || std::bit_cast<uint32_t>( rx1.fx_exact ) != 0u ) return 5;
+
+  ExactZeroMix rx0{{}};
+  auto r0 = bistro::decode( exp_m0, rx0 );
+  if ( !r0 || *r0 != exp_m0.size() ) return 6;
+  if ( std::bit_cast<uint32_t>( rx0.qn_exact ) != 0u || std::bit_cast<uint32_t>( rx0.sp_qn ) != 0u ) return 7;
+  if ( rx0.fx_nozero != 0.5f || std::bit_cast<uint32_t>( rx0.fx_exact ) != 0u ) return 8;
+  return 0;
+}}
+''', encoding="utf-8")
+        subprocess.run(
+            [args.cxx, "-std=c++23", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Werror",
+             f"-I{repo / 'src'}", f"-I{qz_cpp}", str(cpp_qz_src), "-o", str(cpp_qz_bin)],
+            check=True,
+        )
+        subprocess.run([str(cpp_qz_bin)], check=True)
+
+        if args.dotnet:
+            cs_qz_dir = tmp / "cs_qz_app"
+            cs_qz_dir.mkdir(parents=True, exist_ok=True)
+            for gcs in qz_cs.glob("*.cs"):
+                shutil.copy2(gcs, cs_qz_dir / gcs.name)
+            (cs_qz_dir / "CsQzTest.csproj").write_text(f'''<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>{tfm}</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="{(repo / 'src' / 'Bistro.NET' / 'Bistro.NET.csproj').as_posix()}" />
+  </ItemGroup>
+</Project>
+''', encoding="utf-8")
+            (cs_qz_dir / "Program.cs").write_text(f'''using System;
+using Bistro;
+using Quant.Zero;
+
+static class Program {{
+  static int Main() {{
+    byte[] expM1 = new byte[] {{ {", ".join(str(b) for b in qz_m1_wire)} }};
+    byte[] expM0 = new byte[] {{ {", ".join(str(b) for b in qz_m0_wire)} }};
+    var tx = new ExactZeroMix {{
+      QnExact = 0.0f, QnNozero = 0.33333334f, FxNozero = 0.5f, FxExact = 0.0f, SpQn = 0.0f, SpFx = 0.0f
+    }};
+    Span<byte> buf = stackalloc byte[ExactZeroMix.MaxBytes];
+    if (tx.Encode(buf, out int w) != BistroError.Ok || !buf[..w].SequenceEqual(expM1)) return 1;
+    if (ExactZeroMix.Decode(expM1, out var rx1, out int r1) != BistroError.Ok || r1 != expM1.Length) return 2;
+    if (BitConverter.SingleToUInt32Bits(rx1.QnExact) != 0u || BitConverter.SingleToUInt32Bits(rx1.SpQn) != 0u) return 3;
+    if (rx1.FxNozero != 0.5f || BitConverter.SingleToUInt32Bits(rx1.FxExact) != 0u) return 4;
+    if (ExactZeroMix.Decode(expM0, out var rx0, out int r0) != BistroError.Ok || r0 != expM0.Length) return 5;
+    if (BitConverter.SingleToUInt32Bits(rx0.QnExact) != 0u || BitConverter.SingleToUInt32Bits(rx0.SpQn) != 0u) return 6;
+    if (rx0.FxNozero != 0.5f || BitConverter.SingleToUInt32Bits(rx0.FxExact) != 0u) return 7;
+    return 0;
+  }}
+}}
+''', encoding="utf-8")
+            qz_build_cmd = [
+                args.dotnet, "build", str(cs_qz_dir / "CsQzTest.csproj"),
+                "-c", "Release",
+                f"-p:BistroTargetFramework={tfm}",
+                "-p:UseAppHost=false",
+                "-p:NuGetAudit=false",
+                f"-p:CustomAfterMicrosoftCommonTargets={offline_targets}",
+            ]
+            packs_dir = Path("/usr/share/dotnet/packs")
+            if packs_dir.is_dir():
+                qz_build_cmd.append(f"-p:RestoreSources={packs_dir}")
+            subprocess.run(qz_build_cmd, check=True, env=env)
+            subprocess.run(
+                [args.dotnet, str(cs_qz_dir / "bin" / "Release" / tfm / "CsQzTest.dll")],
+                check=True,
+                env=env,
+            )
+
+        if args.node:
+            (qz_js / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            js_qz_test = qz_js / "check_qz.mjs"
+            js_qz_test.write_text(f'''import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import {{ ExactZeroMix }} from "./quant_zero.bistro.js";
+
+const expM1 = [{", ".join(str(b) for b in qz_m1_wire)}];
+const expM0 = [{", ".join(str(b) for b in qz_m0_wire)}];
+
+const tx = new ExactZeroMix({{
+  qn_exact: 0, qn_nozero: 0.33333334, fx_nozero: 0.5, fx_exact: 0, sp_qn: 0, sp_fx: 0,
+}});
+assert.deepEqual([...tx.encode()], expM1);
+const rx1 = ExactZeroMix.decode(new Uint8Array(expM1)).value;
+assert.equal(Object.is(rx1.qn_exact, 0), true);
+assert.equal(Object.is(rx1.sp_qn, 0), true);
+assert.equal(rx1.fx_nozero, 0.5);
+const rx0 = ExactZeroMix.decode(new Uint8Array(expM0)).value;
+assert.equal(Object.is(rx0.qn_exact, 0), true);
+assert.equal(Object.is(rx0.sp_qn, 0), true);
+assert.equal(rx0.fx_nozero, 0.5);
+
+// Playground parity
+const html = fs.readFileSync({str(repo / "tools" / "playground.html")!r}, "utf8");
+const scriptMatch = html.match(/<script>([\\s\\S]*)<\\/script>/);
+assert.ok(scriptMatch);
+function makeDummyEl() {{
+  return {{
+    value: "", textContent: "", innerHTML: "", title: "", disabled: false,
+    scrollTop: 0, scrollLeft: 0, dataset: {{}}, style: {{ setProperty() {{}} }},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains() {{ return false; }} }},
+    addEventListener() {{}}, appendChild() {{}}, append() {{}},
+    querySelectorAll() {{ return []; }}, closest() {{ return null; }},
+    get firstElementChild() {{ if (!this._fc) this._fc = {{ innerHTML: "" }}; return this._fc; }},
+  }};
+}}
+const elCache = new Map();
+const ctx = vm.createContext({{
+  console, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, DataView, BigInt, Math,
+  Number, String, Boolean, Object, Array, Map, Set, Error, SyntaxError, TypeError,
+  RangeError, RegExp, JSON, parseInt, setTimeout: () => 0, clearTimeout: () => {{}},
+  navigator: {{ clipboard: {{ writeText() {{}} }} }},
+  window: {{ addEventListener() {{}}, matchMedia: () => ({{ matches: false }}) }},
+  document: {{
+    documentElement: {{ setAttribute() {{}} }}, body: {{ style: {{}} }},
+    getElementById(id) {{ if (!elCache.has(id)) elCache.set(id, makeDummyEl()); return elCache.get(id); }},
+    createElement() {{ return makeDummyEl(); }}, querySelectorAll() {{ return []; }},
+  }},
+}});
+vm.runInContext(
+  scriptMatch[1] + "\\nglobalThis.__pg = {{ compileBistroSchema, serializeAnnotated, decodeAnnotated }};",
+  ctx,
+);
+const pg = ctx.__pg;
+for (const [badSrc, needle] of {[[src, needle] for _, src, needle in qzero_bad_cases]!r}) {{
+  assert.throws(() => pg.compileBistroSchema(badSrc), (e) => e.message.includes(needle));
+}}
+const pgQz = pg.compileBistroSchema({qzero_schema_text!r});
+const pgDecl = pgQz.types.get("quant.zero.ExactZeroMix");
+assert.equal(pgDecl.canBeZero, false);
+assert.deepEqual([...pg.serializeAnnotated(pgDecl, {{
+  qn_exact: 0, qn_nozero: 0.33333334, fx_nozero: 0.5, fx_exact: 0, sp_qn: 0, sp_fx: 0,
+}}).wireBytes], expM1);
+const pgDec0 = pg.decodeAnnotated(pgDecl, new Uint8Array(expM0)).decodedValue;
+assert.equal(Object.is(pgDec0.qn_exact, 0), true);
+assert.equal(Object.is(pgDec0.sp_qn, 0), true);
+assert.equal(pgDec0.fx_nozero, 0.5);
+''', encoding="utf-8")
+            subprocess.run([args.node, str(js_qz_test)], check=True)
+
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

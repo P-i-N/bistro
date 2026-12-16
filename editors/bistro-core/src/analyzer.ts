@@ -92,10 +92,10 @@ export function typeCanBeZero(t: TypeRef): boolean {
       : false;
   }
   if (parseQnormPrim(t.base) !== null) {
-    return (t.qnormMin ?? 1) <= 0 && (t.qnormMax ?? -1) >= 0;
+    return Boolean(t.qnormExactZero);
   }
   if (t.base === "fixed") {
-    return (t.fixedMin ?? 1) <= 0 && (t.fixedMax ?? -1) >= 0;
+    return Boolean(t.fixedExactZero);
   }
   if (!t.resolved) return true;
   if (t.resolved.kind === "union") return false;

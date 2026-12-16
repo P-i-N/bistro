@@ -435,7 +435,16 @@ def _w_qnorm(
 
 
 def _r_qnorm(
-    r: _BitReader, width: int, min_d: float, span_d: float, min_f: float, max_f: float, max_q: int, sym: bool
+    r: _BitReader,
+    width: int,
+    min_d: float,
+    span_d: float,
+    min_f: float,
+    max_f: float,
+    max_q: int,
+    sym: bool,
+    exact_zero: bool = False,
+    q_zero: int = 0,
 ) -> float:
     if sym:
         q = _r_sbits(r, width)
@@ -454,6 +463,8 @@ def _r_qnorm(
         return min_f
     if q == max_q:
         return max_f
+    if exact_zero and q == q_zero:
+        return 0.0
     val = min_d + (q / max_q) * span_d
     return struct.unpack("<f", struct.pack("<f", val))[0]
 
@@ -811,10 +822,10 @@ def _is_zero_base_py(t: TypeRef, expr: str) -> str:
     if b == "int":
         return f"_is_zero_range({expr}, {t.range_min}, {t.range_max}, {t.clamped})"
     if parse_qnorm_prim(b) is not None:
-        cbz = (t.qnorm_min <= 0.0 <= t.qnorm_max)
+        cbz = t.qnorm_exact_zero
         return f"_is_zero_qnorm({expr}, {_qnorm_args_py(t).rsplit(', ', 1)[0]}, {t.qnorm_q_zero}, {t.qnorm_symmetric}, {cbz}, {t.clamped})"
     if b == "fixed":
-        cbz = (t.fixed_min <= 0.0 <= t.fixed_max)
+        cbz = t.fixed_exact_zero
         return f"_is_zero_fixed({expr}, {_fixed_args_py(t)}, {t.fixed_q_zero}, {cbz}, {t.clamped})"
     fp = parse_fixed_prim(b)
     if fp is not None:
@@ -1106,7 +1117,7 @@ def _read_base_py(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile]) -> str
         assert t.range_min is not None and t.range_max is not None
         return f"_r_range(r, {t.range_min}, {t.range_max - t.range_min}, {t.range_width})"
     if parse_qnorm_prim(b) is not None:
-        return f"_r_qnorm(r, {t.qnorm_width}, {_qnorm_args_py(t)})"
+        return f"_r_qnorm(r, {t.qnorm_width}, {_qnorm_args_py(t)}, {t.qnorm_exact_zero}, {t.qnorm_q_zero})"
     if b == "fixed":
         return f"_r_fixed(r, {t.fixed_width}, {_fixed_args_py(t)}, {t.fixed_exact_zero}, {t.fixed_q_zero})"
     if b in VARINT_BYTES:

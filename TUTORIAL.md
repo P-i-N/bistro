@@ -187,6 +187,7 @@ fixed<0.0, 100.0, 0.5> throttle; // 200 steps -> 8 bits (0..200)
 ```
 
 * The compiler checks using exact decimal arithmetic that `steps = (max - min) / step` is an exact integer in `1 .. 2^24 - 1`, and picks `W = ceil(log2(steps + 1))` bits.
+* Both `qnormW` and `fixed` always bind to 32-bit `float` (or JS `number`) on the host — matching the 24-bit wire cap to IEEE 754 binary32's 24-bit significand (`double` is used only for intermediate quantization math).
 * `min`, `max`, and exact `0.0` (when `0` falls on a step grid point) round-trip cleanly.
 * Any received `q > steps` (e.g. `501..511` in `temp_c`) is rejected on decode with `OutOfRange`.
 
@@ -324,7 +325,7 @@ message NodeCommand {
 * Integers, varints, `enum`, `flags`: `== 0` (after clamping if `clamped`).
 * `int<min, max>`: only zeroable if `min <= 0 <= max` and value `== 0`.
 * `float16` / `float` / `double`: `+0.0` or `-0.0` (suppressed `-0.0` decodes as `+0.0`).
-* `qnorm` / `fixed`: only zeroable if `min <= 0 <= max` and the quantized integer equals `q_zero` (after clamping). For example, `0.01f` in `qnorm4<0.0, 1.0>` quantizes to `0`, gets suppressed, and decodes as `+0.0f`!
+* `qnorm` / `fixed`: only zeroable if `0.0` is an exact grid point (`has_exact_zero == true`) and the quantized integer equals `q_zero` (after clamping). For example, `0.01f` in `qnorm4<0.0, 1.0>` quantizes to `q_zero = 0`, gets suppressed, and decodes as `+0.0f`; meanwhile, a type whose grid does not contain an exact `0.0` (such as `fixed<-1.5, 1.5, 1.0>` or `qnorm2<-1.0, 3.0>`) is non-zeroable (non-maskable in `message`, and rejected by `sparse`).
 * Bounded containers `[..Max]`: `len == 0`.
 * Fixed arrays / `struct` / `message`: all elements/fields are recursively zero (and no non-zero `bit`/`byte` wire constants exist inside).
 * `optional T`: absent (`nullopt` / `null`). Note that `Some(0)` and `Some([])` are **not** zero!
@@ -381,7 +382,7 @@ Why is `sparse` so effective on arrays? Imagine a 16-element array of `int16` de
 * Without `sparse`: `5 (len) + 16 × 8 = 133 bits` (17 B).
 * With `sparse`: `5 (len) + 13 × 1 + 3 × (1 + 8) = 45 bits` (6 B) — nearly 3× smaller!
 
-Rule: `sparse` requires the base element type `T` to be zeroable with `base_zero_bits(T) >= 2`, and is disallowed on `bytes`, `string`, and `ascii`.
+Rule: `sparse` requires the base element type `T` to be zeroable with `base_zero_bits(T) >= 2`, and is disallowed on `bytes`, `string`, and `ascii`. Non-zeroable types (such as `int<10, 20>`, or `qnorm`/`fixed` without an exact grid `0.0`) are rejected at compile time.
 
 ### `clamped` — Saturate Instead of Failing Encode
 

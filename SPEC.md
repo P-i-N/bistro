@@ -144,18 +144,18 @@ Let `span = max - min` and `W = ceil(log2(span + 1))`.
 * **Decode:** Read `W` bits as `raw`. If `raw > span`, return `OutOfRange`; else `v = min + raw`.
 
 ### 3.3 Quantized Normalized Floats (`qnorm2..24<min, max>`)
-Let `min_f = f32(min)`, `max_f = f32(max)`, `min_d = double(min_f)`, `max_d = double(max_f)`. Reject `NaN` with `OutOfRange` (even when `clamped`). Otherwise, if `x < min_f` or `x > max_f`: clamp to `[min_f, max_f]` if `clamped`, else return `OutOfRange`.
-* **Symmetric (`min_f == -max_f`):** `M = 2^(W-1) - 1`.
+Host fields always bind to 32-bit `float` (matching the 24-bit wire cap and IEEE 754 binary32's 24-bit significand); `double` is used only for intermediate quantization/dequantization arithmetic. Let `min_f = f32(min)`, `max_f = f32(max)`, `min_d = double(min_f)`, `max_d = double(max_f)`. Reject `NaN` with `OutOfRange` (even when `clamped`). Otherwise, if `x < min_f` or `x > max_f`: clamp to `[min_f, max_f]` if `clamped`, else return `OutOfRange`.
+* **Symmetric (`min_f == -max_f`):** `M = 2^(W-1) - 1`, `has_exact_zero = true`, `q_zero = 0`.
   * Encode: `qa = clamp(floor((|double(x)| / max_d) * M + 0.5), 0, M)`, `q = (x < 0) ? -qa : qa` written as `sbitsW`.
   * Decode: reject `q == -2^(W-1)` (`OutOfRange`). Return `+0.0f` for `q == 0`, `max_f` for `q == M`, `-max_f` for `q == -M`, else `float((double(q) / double(M)) * max_d)`.
-* **Asymmetric (`min_f != -max_f`):** `M = 2^W - 1`.
+* **Asymmetric (`min_f != -max_f`):** `M = 2^W - 1`. Using the exact rational values of `min_f` and `max_f`, `has_exact_zero = (min_f <= 0 <= max_f) && (((-min_f) * M) / (max_f - min_f) is an exact integer)`, with `q_zero = ((-min_f) * M) / (max_f - min_f)` when `has_exact_zero` (`0` if `min_f == 0`, `M` if `max_f == 0`).
   * Encode: `q = clamp(floor(((double(x) - min_d) / (max_d - min_d)) * M + 0.5), 0, M)` written as `ubitsW`.
-  * Decode: return `min_f` for `q == 0`, `max_f` for `q == M`, else `float(min_d + (double(q) / double(M)) * (max_d - min_d))`.
+  * Decode: return `min_f` for `q == 0`, `max_f` for `q == M`, `+0.0f` when `has_exact_zero && q == q_zero`, else `float(min_d + (double(q) / double(M)) * (max_d - min_d))`.
 
 ### 3.4 Linearly Scaled Fixed-Point (`fixed<min, max, step>`)
-Let `steps = (max - min) / step` (exact integer in `1 .. 2^24 - 1`) and `W = ceil(log2(steps + 1))`. Let `min_d = double(min)`, `max_d = double(max)`, `step_d = double(step)`, `min_f = f32(min_d)`, `max_f = f32(max_d)`, and `has_exact_zero = (min <= 0 <= max) && ((-min) % step == 0)`.
+Host fields always bind to 32-bit `float`; `double` is used only for intermediate quantization/dequantization arithmetic. Let `steps = (max - min) / step` (exact integer in `1 .. 2^24 - 1`) and `W = ceil(log2(steps + 1))`. Let `min_d = double(min)`, `max_d = double(max)`, `step_d = double(step)`, `min_f = f32(min_d)`, `max_f = f32(max_d)`, and using exact decimal arithmetic `has_exact_zero = (min <= 0 <= max) && ((-min) % step == 0)` with `q_zero = (-min) / step` when `has_exact_zero`.
 * **Encode:** Reject `NaN` (`OutOfRange`). Clamp or reject out-of-`[min_f, max_f]`. `q = clamp(floor((double(x) - min_d) / step_d + 0.5), 0, steps)` written in `W` bits.
-* **Decode:** Read `W` bits as `q`; if `q > steps` return `OutOfRange`. Return `min_f` for `q == 0`, `max_f` for `q == steps`, `+0.0f` when `has_exact_zero && q == (-min) / step`, else `float(min_d + double(q) * step_d)`.
+* **Decode:** Read `W` bits as `q`; if `q > steps` return `OutOfRange`. Return `min_f` for `q == 0`, `max_f` for `q == steps`, `+0.0f` when `has_exact_zero && q == q_zero`, else `float(min_d + double(q) * step_d)`.
 
 ### 3.5 Printable ASCII (`ascii`)
 `N` and `Max` on `ascii[N]` and `ascii[..Max]` are **UTF-8 byte** capacities (`1..254` bytes, matching `string[N]` and `string[..Max]`).
@@ -177,7 +177,7 @@ A named field (`M <= 32` total) is **maskable** iff it can be zero **and** its z
 * `ubitsW`, `sbitsW`, varints, `enum`, `flags`: `== 0` (after clamping if `clamped`).
 * `int<min, max>`: `min <= 0 <= max` and value (after clamping if `clamped`) `== 0`.
 * `float16` / `float` / `double`: `== +0.0` or `-0.0` *(suppressed `-0.0` decodes as `+0.0`)*.
-* `qnormW<min, max>` / `fixed<min, max, step>`: `min <= 0 <= max`, non-NaN, and quantized integer `q == q_zero` (after clamping if `clamped`) *(suppressed near-zero values decode as `+0.0`)*.
+* `qnormW<min, max>` / `fixed<min, max, step>`: `has_exact_zero == true` (§3.3, §3.4), non-NaN, and quantized integer `q == q_zero` (after clamping if `clamped`) *(suppressed near-zero values that quantize to `q_zero` decode as `+0.0f`; types without an exact grid zero have `can_be_zero == false`, are non-maskable in `message`, and are rejected by `sparse`)*.
 * `T[..Max]` / `bytes[..Max]` / `string[..Max]` / `ascii[..Max]`: `len == 0`.
 * `string[N]`: all `N` bytes are `0x00`. *(Fixed `ascii[N]` cannot be zero because `0x00` is non-printable.)*
 * `T[N]` / `(optional T)[N]` / `bytes[N]` / `struct` / `message`: all elements/fields are zero (recursively; for `(optional T)[N]`, all `N` elements are absent `nullopt`/`null`), and the `struct`/`message` contains no non-zero `bit` (`1`) or non-zero `byte` (`!= 0x00`) directive (any non-zero `bit`/`byte` makes the enclosing `struct`/`message` non-zeroable so wire constants are never omitted unless wrapped in `optional`).

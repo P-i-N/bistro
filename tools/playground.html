@@ -1468,6 +1468,34 @@ function quantizeQNormVal(t, v) {
   return Math.max(0, Math.min(M, q));
 }
 
+function f32ToDyadic(v) {
+  const bits = f32ToBits(Math.abs(v));
+  const rawExp = (bits >>> 23) & 0xff;
+  const frac = bits & 0x7fffff;
+  if (rawExp === 0) return { mant: BigInt(frac), exp: -149 };
+  return { mant: BigInt(0x800000 | frac), exp: rawExp - 150 };
+}
+
+function computeQnormExactZero(minF, maxF, width, symmetric) {
+  if (symmetric) return { exact: true, qZero: 0 };
+  if (minF === 0) return { exact: true, qZero: 0 };
+  const M = (1 << width) - 1;
+  if (maxF === 0) return { exact: true, qZero: M };
+  if (minF < 0 && maxF > 0) {
+    const a = f32ToDyadic(minF);
+    const b = f32ToDyadic(maxF);
+    const eMin = Math.min(a.exp, b.exp);
+    const A = a.mant << BigInt(a.exp - eMin);
+    const B = b.mant << BigInt(b.exp - eMin);
+    const num = A * BigInt(M);
+    const den = A + B;
+    if (num % den === 0n) {
+      return { exact: true, qZero: Number(num / den) };
+    }
+  }
+  return { exact: false, qZero: 0 };
+}
+
 function dequantizeQNormVal(t, q) {
   if (t.qnormSymmetric) {
     const m = (1 << (t.qnormWidth - 1)) - 1;
@@ -1479,6 +1507,7 @@ function dequantizeQNormVal(t, q) {
   const m = (1 << t.qnormWidth) - 1;
   if (q === 0) return t.qnormMin;
   if (q === m) return t.qnormMax;
+  if (t.qnormExactZero && q === t.qnormQZero) return 0;
   return Math.fround(t.qnormMin + (q / m) * (t.qnormMax - t.qnormMin));
 }
 
@@ -1756,11 +1785,9 @@ function compileBistroSchema(text) {
       t.qnormMinHex = f32BitsCanonHex(minF);
       t.qnormMaxHex = f32BitsCanonHex(maxF);
       t.qnormSymmetric = (minF === -maxF);
-      t.qnormQZero = 0;
-      if (!t.qnormSymmetric && minF <= 0 && maxF >= 0) {
-        const M = (1 << w) - 1;
-        t.qnormQZero = Math.min(M, Math.max(0, Math.floor(((0 - minF) / (maxF - minF)) * M + 0.5)));
-      }
+      const qzInfo = computeQnormExactZero(minF, maxF, w, t.qnormSymmetric);
+      t.qnormExactZero = qzInfo.exact;
+      t.qnormQZero = qzInfo.qZero;
       t.rawBase = `${q.name}<${normalizeDecimalStr(dmin.dec)}, ${normalizeDecimalStr(dmax.dec)}>`;
     } else if (q.name === "fixed") {
       expect("<");
@@ -1803,8 +1830,6 @@ function compileBistroSchema(text) {
         if ((-sMin) % sStep === 0n) {
           t.fixedExactZero = true;
           t.fixedQZero = Number((-sMin) / sStep);
-        } else {
-          t.fixedQZero = Math.min(t.fixedSteps, Math.max(0, Math.floor((0 - t.fixedMin) / t.fixedStep + 0.5)));
         }
       }
       t.rawBase = `fixed<${t.fixedMinDec}, ${t.fixedMaxDec}, ${t.fixedStepDec}>`;
@@ -2255,8 +2280,8 @@ function compileBistroSchema(text) {
     if (t.optional || t.elemOptional || t.sparse || t.arrayKind === "bounded") return true;
     if (t.base === "ascii") return false;
     if (t.base === "int") return t.rangeMin <= 0n && t.rangeMax >= 0n;
-    if (parseQnormPrim(t.base) !== null) return t.qnormMin <= 0 && t.qnormMax >= 0;
-    if (t.base === "fixed") return t.fixedMin <= 0 && t.fixedMax >= 0;
+    if (parseQnormPrim(t.base) !== null) return Boolean(t.qnormExactZero);
+    if (t.base === "fixed") return Boolean(t.fixedExactZero);
     if (!t.resolved) return true;
     if (t.resolved.kind === "union") return false;
     if (t.resolved.kind === "flags") return true;
@@ -2746,12 +2771,12 @@ function isZeroBaseVal(t, val, path) {
     } catch { return false; }
   }
   if (parseQnormPrim(t.base) !== null) {
-    if (t.qnormMin > 0 || t.qnormMax < 0) return false;
+    if (!t.qnormExactZero) return false;
     const q = quantizeQNormVal(t, val ?? 0);
     return q !== null && q === t.qnormQZero;
   }
   if (t.base === "fixed") {
-    if (t.fixedMin > 0 || t.fixedMax < 0) return false;
+    if (!t.fixedExactZero) return false;
     const q = quantizeFixedVal(t, val ?? 0);
     return q !== null && q === t.fixedQZero;
   }

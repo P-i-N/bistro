@@ -394,7 +394,7 @@ function formatTypeRefHover(t: TypeRef, field?: StructField): string {
     const m = t.qnormSymmetric ? (1 << (t.qnormWidth - 1)) - 1 : (1 << t.qnormWidth) - 1;
     const step = t.qnormSymmetric ? t.qnormMax! / m : (t.qnormMax! - t.qnormMin!) / m;
     details.push(
-      `**Quantized float:** \`${t.qnormWidth}b\` (${t.qnormSymmetric ? "symmetric signed" : "asymmetric unsigned"}, \`M=${m}\`, resolution ≈ \`${Number(step.toPrecision(4))}\`)`,
+      `**Quantized float:** \`${t.qnormWidth}b\` (${t.qnormSymmetric ? "symmetric signed" : "asymmetric unsigned"}, \`M=${m}\`, resolution ≈ \`${Number(step.toPrecision(4))}\`${t.qnormExactZero ? ` · exact zero at \`q=${t.qnormQZero}\`` : ""})`,
     );
   } else if (t.base in LEB128_MAX_BITS) {
     details.push(`**Bounded LEB128:** \`8..${LEB128_MAX_BITS[t.base]}b\`${t.base.startsWith("i") ? " (ZigZag signed)" : ""}`);

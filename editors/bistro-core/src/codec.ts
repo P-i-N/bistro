@@ -380,12 +380,12 @@ function isZeroBaseVal(t: TypeRef, val: unknown, path: string): boolean {
     }
   }
   if (parseQnormPrim(t.base) !== null) {
-    if (t.qnormMin! > 0 || t.qnormMax! < 0) return false;
+    if (!t.qnormExactZero) return false;
     const q = quantizeQNormVal(t, (val as number) ?? 0);
     return q !== null && q === t.qnormQZero;
   }
   if (t.base === "fixed") {
-    if (t.fixedMin! > 0 || t.fixedMax! < 0) return false;
+    if (!t.fixedExactZero) return false;
     const q = quantizeFixedVal(t, (val as number) ?? 0);
     return q !== null && q === t.fixedQZero;
   }

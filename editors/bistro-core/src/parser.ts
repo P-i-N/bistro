@@ -1,6 +1,7 @@
 import { tokenizeBistro } from "./lexer.ts";
 import {
   ceilLog2,
+  computeQnormExactZero,
   f32BitsCanonHex,
   hasLeadingZeroPrim,
   normalizeDecimalStr,
@@ -317,11 +318,12 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
       t.qnormMinHex = f32BitsCanonHex(minF);
       t.qnormMaxHex = f32BitsCanonHex(maxF);
       t.qnormSymmetric = minF === -maxF;
-      t.qnormQZero = 0;
-      if (!t.qnormSymmetric && minF <= 0 && maxF >= 0 && maxF > minF) {
-        const M = (1 << t.qnormWidth) - 1;
-        t.qnormQZero = Math.min(M, Math.max(0, Math.floor(((0 - minF) / (maxF - minF)) * M + 0.5)));
-      }
+      const qzInfo =
+        Number.isFinite(minF) && Number.isFinite(maxF) && minF < maxF
+          ? computeQnormExactZero(minF, maxF, t.qnormWidth, t.qnormSymmetric)
+          : { exact: false, qZero: 0 };
+      t.qnormExactZero = qzInfo.exact;
+      t.qnormQZero = qzInfo.qZero;
       t.rawBase = `${q.name}<${normalizeDecimalStr(dmin.dec)}, ${normalizeDecimalStr(dmax.dec)}>`;
     } else if (q.name === "fixed") {
       expect("<");
@@ -393,11 +395,6 @@ export function parseBistroFile(text: string, file = "<memory>"): SchemaFile {
         if (-sMin % sStep === 0n) {
           t.fixedExactZero = true;
           t.fixedQZero = Number(-sMin / sStep);
-        } else {
-          t.fixedQZero = Math.min(
-            t.fixedSteps,
-            Math.max(0, Math.floor((0 - t.fixedMin) / t.fixedStep + 0.5)),
-          );
         }
       }
       t.rawBase = `fixed<${t.fixedMinDec}, ${t.fixedMaxDec}, ${t.fixedStepDec}>`;

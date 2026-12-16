@@ -358,6 +358,11 @@ inline void store_le( uint8_t* p, size_t sz, uint64_t v ) noexcept
 		out_x = qd.max_f;
 		return true;
 	}
+	if ( ( qd.qflags & QF_EXACT_ZERO ) != 0u && raw == qd.q_zero )
+	{
+		out_x = 0.0f;
+		return true;
+	}
 	out_x = static_cast<float>( qd.min_d + ( static_cast<double>( raw ) / static_cast<double>( qd.max_q ) ) * qd.span_or_step_d );
 	return true;
 }

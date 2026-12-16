@@ -760,7 +760,7 @@ export function _wQNorm(w, v, width, minD, spanD, minF, maxF, maxQ, sym, clamped
   w.writeBits(sym ? ((q & mask) >>> 0) : (q >>> 0), width);
 }
 
-export function _rQNorm(r, width, minD, spanD, minF, maxF, maxQ, sym) {
+export function _rQNorm(r, width, minD, spanD, minF, maxF, maxQ, sym, exactZero = false, qZero = 0) {
   if (sym) {
     const q = _rSbits(r, width);
     if (q === -(1 << (width - 1))) {
@@ -774,6 +774,7 @@ export function _rQNorm(r, width, minD, spanD, minF, maxF, maxQ, sym) {
   const q = r.readBits(width);
   if (q === 0) return minF;
   if (q === maxQ) return maxF;
+  if (exactZero && q === qZero) return 0;
   return Math.fround(minD + (q / maxQ) * spanD);
 }
 
@@ -1195,11 +1196,11 @@ def _is_zero_base_js(t: TypeRef, expr: str) -> str:
             return f"_isZeroRangeBig({expr}, {t.range_min}n, {t.range_max}n, {cl})"
         return f"_isZeroRange({expr}, {t.range_min}, {t.range_max}, {cl})"
     if parse_qnorm_prim(b) is not None:
-        cbz = "true" if (t.qnorm_min <= 0.0 <= t.qnorm_max) else "false"
+        cbz = "true" if t.qnorm_exact_zero else "false"
         cl = "true" if t.clamped else "false"
         return f"_isZeroQNorm({expr}, {_qnorm_args_js(t).rsplit(', ', 1)[0]}, {t.qnorm_q_zero}, {'true' if t.qnorm_symmetric else 'false'}, {cbz}, {cl})"
     if b == "fixed":
-        cbz = "true" if (t.fixed_min <= 0.0 <= t.fixed_max) else "false"
+        cbz = "true" if t.fixed_exact_zero else "false"
         cl = "true" if t.clamped else "false"
         return f"_isZeroFixed({expr}, {_fixed_args_js(t)}, {t.fixed_q_zero}, {cbz}, {cl})"
     fp = parse_fixed_prim(b)
@@ -1542,7 +1543,8 @@ def _read_base_js(t: TypeRef, sf: SchemaFile, fbd: dict[str, SchemaFile], imp_al
             return f"_rRangeBig(r, {t.range_min}n, {span}n, {t.range_width}, {safe_num})"
         return f"_rRange(r, {t.range_min}, {span}, {t.range_width})"
     if parse_qnorm_prim(b) is not None:
-        return f"_rQNorm(r, {t.qnorm_width}, {_qnorm_args_js(t)})"
+        ex_z = "true" if t.qnorm_exact_zero else "false"
+        return f"_rQNorm(r, {t.qnorm_width}, {_qnorm_args_js(t)}, {ex_z}, {t.qnorm_q_zero})"
     if b == "fixed":
         ex_z = "true" if t.fixed_exact_zero else "false"
         return f"_rFixed(r, {t.fixed_width}, {_fixed_args_js(t)}, {ex_z}, {t.fixed_q_zero})"

@@ -222,6 +222,7 @@ export interface TypeRef {
   qnormMinHex?: string;
   qnormMaxHex?: string;
   qnormSymmetric?: boolean;
+  qnormExactZero?: boolean;
   qnormQZero?: number;
 
   // fixed<min, max, step>

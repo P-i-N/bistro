@@ -110,6 +110,7 @@ class TypeRef:
     qnorm_min_bits: int = 0
     qnorm_max_bits: int = 0
     qnorm_symmetric: bool = False
+    qnorm_exact_zero: bool = False
     qnorm_q_zero: int = 0
 
     # fixed<min, max, step>
@@ -1087,11 +1088,28 @@ class Parser:
             t.qnorm_max_bits = f32_bits_canon(t.qnorm_max)
             t.qnorm_symmetric = (t.qnorm_min == -t.qnorm_max)
             if t.qnorm_symmetric:
+                t.qnorm_exact_zero = True
                 t.qnorm_q_zero = 0
-            elif t.qnorm_min <= 0.0 <= t.qnorm_max:
+            elif t.qnorm_min == 0.0:
+                t.qnorm_exact_zero = True
+                t.qnorm_q_zero = 0
+            elif t.qnorm_max == 0.0:
+                t.qnorm_exact_zero = True
+                t.qnorm_q_zero = (1 << w) - 1
+            elif t.qnorm_min < 0.0 < t.qnorm_max:
                 m = (1 << w) - 1
-                q_z = math.floor(((0.0 - t.qnorm_min) / (t.qnorm_max - t.qnorm_min)) * m + 0.5)
-                t.qnorm_q_zero = min(m, max(0, q_z))
+                fmin = fractions.Fraction(t.qnorm_min)
+                fmax = fractions.Fraction(t.qnorm_max)
+                r0 = (-fmin * m) / (fmax - fmin)
+                if r0.denominator == 1:
+                    t.qnorm_exact_zero = True
+                    t.qnorm_q_zero = r0.numerator
+                else:
+                    t.qnorm_exact_zero = False
+                    t.qnorm_q_zero = 0
+            else:
+                t.qnorm_exact_zero = False
+                t.qnorm_q_zero = 0
         elif base == "fixed":
             self.expect("<")
             dmin, dmin_loc = self.parse_decimal_number()
@@ -1137,7 +1155,7 @@ class Parser:
                     t.fixed_q_zero = r0.numerator
                 else:
                     t.fixed_exact_zero = False
-                    t.fixed_q_zero = min(steps, max(0, math.floor((0.0 - t.fixed_min) / t.fixed_step + 0.5)))
+                    t.fixed_q_zero = 0
 
         if parenthesized:
             self.expect(")")
@@ -1414,9 +1432,9 @@ def _type_can_be_zero(t: TypeRef) -> bool:
         assert t.range_min is not None and t.range_max is not None
         return t.range_min <= 0 <= t.range_max
     if parse_qnorm_prim(t.base) is not None:
-        return t.qnorm_min <= 0.0 <= t.qnorm_max
+        return t.qnorm_exact_zero
     if t.base == "fixed":
-        return t.fixed_min <= 0.0 <= t.fixed_max
+        return t.fixed_exact_zero
     if t.resolved is None:
         return True
     if isinstance(t.resolved, UnionDecl):

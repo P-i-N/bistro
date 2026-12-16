@@ -229,6 +229,12 @@ public ref struct BitReader
     public BistroError ReadQNorm(
         int width, double minD, double spanD, float minF, float maxF, uint maxQ, bool symmetric, out float value)
     {
+        return ReadQNorm(width, minD, spanD, minF, maxF, maxQ, symmetric, false, 0u, out value);
+    }
+
+    public BistroError ReadQNorm(
+        int width, double minD, double spanD, float minF, float maxF, uint maxQ, bool symmetric, bool exactZero, uint qZero, out float value)
+    {
         if (width < 2 || width > 24)
         {
             value = 0;
@@ -240,7 +246,7 @@ public ref struct BitReader
             value = 0;
             return err;
         }
-        if (!BitCodec.TryDequantizeQNorm((uint)raw, width, minD, spanD, minF, maxF, maxQ, symmetric, out value))
+        if (!BitCodec.TryDequantizeQNorm((uint)raw, width, minD, spanD, minF, maxF, maxQ, symmetric, exactZero, qZero, out value))
             return BistroError.OutOfRange;
         return BistroError.Ok;
     }

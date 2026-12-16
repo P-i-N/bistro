@@ -354,4 +354,55 @@ describe("bistro-core multi-file & error recovery", () => {
       );
     }
   });
+
+  it("enforces exact-zero grid alignment for qnorm and fixed zero-ability and sparse", () => {
+    const schema = `
+      syntax = "bistro1";
+      package quant.zero;
+
+      message ExactZeroMix {
+        qnorm4<-110.0, 40.0> qn_exact;
+        qnorm2<-1.0, 3.0> qn_nozero;
+        fixed<-1.5, 1.5, 1.0> fx_nozero;
+        fixed<-40.0, 85.0, 0.25> fx_exact;
+        sparse qnorm4<-110.0, 40.0> sp_qn;
+        sparse fixed<-40.0, 85.0, 0.25> sp_fx;
+      }
+    `;
+    const unit = compileBistroProject(schema, { namingWarnings: false });
+    assert.equal(unit.diagnostics.length, 0, JSON.stringify(unit.diagnostics));
+    const msg = unit.types.get("quant.zero.ExactZeroMix");
+    assert.ok(msg && msg.kind === "message");
+    assert.equal(msg.canBeZero, false);
+    assert.deepEqual(
+      msg.fields.filter((f) => f.kind === "field" && f.maskable).map((f) => f.name),
+      ["qn_exact", "fx_exact"],
+    );
+    const fQnExact = msg.fields.find((f) => f.kind === "field" && f.name === "qn_exact");
+    assert.equal(fQnExact?.type?.qnormExactZero, true);
+    assert.equal(fQnExact?.type?.qnormQZero, 11);
+
+    // Mode 0 decode of q=11 on qnorm4<-110.0, 40.0> must return exact +0 (not -1.42e-14)
+    const m0Bits = (0 << 0) | (11 << 1) | (1 << 5) | (2 << 7) | (160 << 9) | (1 << 18) | (11 << 19) | (0 << 23);
+    const m0Bytes = new Uint8Array([m0Bits & 0xff, (m0Bits >>> 8) & 0xff, (m0Bits >>> 16) & 0xff]);
+    const dec0 = decodeAnnotated(msg, m0Bytes).decodedValue as Record<string, number>;
+    assert.equal(Object.is(dec0.qn_exact, 0), true);
+    assert.equal(Object.is(dec0.sp_qn, 0), true);
+    assert.equal(Object.is(dec0.fx_exact, 0), true);
+    assert.equal(dec0.fx_nozero, 0.5);
+
+    const badSparse: string[] = [
+      'syntax = "bistro1"; package p; struct S { sparse qnorm8<1.0, 10.0> x; }',
+      'syntax = "bistro1"; package p; struct S { sparse qnorm2<-1.0, 3.0> x; }',
+      'syntax = "bistro1"; package p; struct S { sparse fixed<1.0, 10.0, 0.5> x; }',
+      'syntax = "bistro1"; package p; struct S { sparse fixed<-1.5, 1.5, 1.0> x; }',
+    ];
+    for (const src of badSparse) {
+      const u = compileBistroProject(src, { namingWarnings: false });
+      assert.ok(
+        u.diagnostics.some((d) => d.severity === "error" && /zeroable/i.test(d.message)),
+        `Expected sparse zeroable error on: ${src}`,
+      );
+    }
+  });
 });

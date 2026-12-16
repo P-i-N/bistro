@@ -493,7 +493,7 @@ def _field_op_info(
             qname = f"kQuant_{len(aux_decls)}"
             max_q = (1 << (t.qnorm_width - 1)) - 1 if t.qnorm_symmetric else (1 << t.qnorm_width) - 1
             span_d = t.qnorm_max if t.qnorm_symmetric else (t.qnorm_max - t.qnorm_min)
-            qflags = (1 if t.qnorm_symmetric else 0) | (4 if (t.qnorm_min <= 0.0 <= t.qnorm_max) else 0)
+            qflags = (1 if t.qnorm_symmetric else 0) | ((2 | 4) if t.qnorm_exact_zero else 0)
             aux_decls.append(
                 f"  static inline constexpr detail::quant_desc {qname} = {{ "
                 f"{_cpp_f64_lit(t.qnorm_min)}, {_cpp_f64_lit(span_d)}, "
@@ -508,7 +508,7 @@ def _field_op_info(
             qname = f"kQuant_{len(aux_decls)}"
             min_f = struct.unpack("<f", struct.pack("<f", t.fixed_min))[0]
             max_f = struct.unpack("<f", struct.pack("<f", t.fixed_max))[0]
-            qflags = (2 if t.fixed_exact_zero else 0) | (4 if (t.fixed_min <= 0.0 <= t.fixed_max) else 0)
+            qflags = (2 | 4) if t.fixed_exact_zero else 0
             aux_decls.append(
                 f"  static inline constexpr detail::quant_desc {qname} = {{ "
                 f"{_cpp_f64_lit(t.fixed_min)}, {_cpp_f64_lit(t.fixed_step)}, "
